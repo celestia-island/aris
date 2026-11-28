@@ -17725,7 +17725,7 @@ mod node_props_tests {
     //! unnoticed by every shipped behavior bin).
 
     use super::{collect_ids, collect_node_props};
-    use blitz_dom::{BaseDocument, DocumentConfig};
+    use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
 
     fn test_doc() -> HtmlDocument {
@@ -17802,7 +17802,7 @@ mod bridge_flow_tests {
     //! through the real bridge: script → ops → replay → DOM/compositor.
 
     use super::JsRuntime;
-    use blitz_dom::{BaseDocument, DocumentConfig};
+    use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
     use blitz_traits::NodeId;
 
@@ -17814,7 +17814,7 @@ mod bridge_flow_tests {
     }
 
     #[test]
-    fn addEventListener_registration_reaches_fire_click() {
+    fn add_event_listener_registration_reaches_fire_click() {
         let mut doc = HtmlDocument::from_html(
             r#"<html><body><button id="btn">go</button><div id="out">empty</div></body></html>"#,
             DocumentConfig::default(),
@@ -18008,7 +18008,7 @@ mod listener_registry_tests {
     //! dispatchEvent surface must reset currentTarget after dispatch.
 
     use super::JsRuntime;
-    use blitz_dom::{BaseDocument, DocumentConfig};
+    use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
     use blitz_traits::NodeId;
 
@@ -18053,7 +18053,7 @@ mod listener_registry_tests {
     }
 
     #[test]
-    fn removeEventListener_stops_firing_only_for_the_matching_handler() {
+    fn remove_event_listener_stops_firing_only_for_the_matching_handler() {
         // Register #b's handler under a named global so the script can pass
         // the SAME function object to removeEventListener (handler identity
         // is what the untrack is gated on).
@@ -19932,7 +19932,6 @@ mod pending_write_shape_tests {
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
-    use blitz_traits::NodeId;
 
     #[test]
     fn repeated_attribute_writes_are_last_wins_with_one_entry() {
@@ -22722,7 +22721,6 @@ mod document_listener_dedup_tests {
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
     use blitz_html::HtmlDocument;
-    use blitz_traits::NodeId;
 
     #[test]
     fn document_duplicate_add_does_not_stack() {
