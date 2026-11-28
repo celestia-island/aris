@@ -2241,34 +2241,14 @@ fn populate_props(
     let _ = obj.insert_property(boa_engine::js_string!("attributes"), pd(attrs_arr.into()));
 
     // Build childNodes array with real child handles.
-    let child_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-    for (i, &cid) in s.child_ids.iter().enumerate() {
-        // Create a lightweight handle for each child — we can't call
-        // make_element_handle here (it needs the bridge), so create a
-        // minimal object with _arisId and basic properties.
-        let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ =
-            child_obj.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
-        // Set nodeType based on whether it's a text node (we don't have the
-        // snapshot here, but tag_name empty means text node).
-        let _ = child_obj.insert_property(
-            boa_engine::js_string!("_childIndex"),
-            pd(JsValue::from(i as u32)),
-        );
-        let _ = child_arr.insert_property(i as u32, pd(child_obj.into()));
-    }
-    // `childNodes` is an array-like: without `length` the page reads
-    // `undefined` and the whole collection is unusable (L940 F3 — a fresh
-    // handle had `childNodes.length === undefined` while the parsed tree did
-    // have children).
-    let _ = child_arr.insert_property(
-        boa_engine::js_string!("length"),
-        pd(JsValue::from(s.child_ids.len() as u32)),
-    );
-    let _ = obj.insert_property(
-        boa_engine::js_string!("childNodes"),
-        pd(child_arr.clone().into()),
-    );
+    // NOTE (round-2, PR #121): childNodes / firstChild / lastChild are NOT
+    // re-installed here. make_element_handle already installs them as
+    // ACCESSORS over the live `_children` mirror, and this function's
+    // `pd(...)` snapshot copies used to SHADOW those accessors — the root
+    // cause of "appendChild left childNodes.length stale" (L940 c6). The
+    // mirror is seeded from the same snapshot below, so the accessors read
+    // identical content at bind time and stay LIVE across mirror writes.
+
     // SEED the `_children` mirror from the SAME tree snapshot (round-3 S1 of
     // PR #100): the mirror used to exist only after a mirror write, so
     // `replaceChild`'s membership guard — which reads it — fell through to
@@ -2354,21 +2334,8 @@ fn populate_props(
         boa_engine::js_string!("previousElementSibling"),
         pd(JsValue::null()),
     );
-    // firstChild / lastChild
-    if let Some(&first) = s.child_ids.first() {
-        let fc = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ = fc.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(first)));
-        let _ = obj.insert_property(boa_engine::js_string!("firstChild"), pd(fc.into()));
-    } else {
-        let _ = obj.insert_property(boa_engine::js_string!("firstChild"), pd(JsValue::null()));
-    }
-    if let Some(&last) = s.child_ids.last() {
-        let lc = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ = lc.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(last)));
-        let _ = obj.insert_property(boa_engine::js_string!("lastChild"), pd(lc.into()));
-    } else {
-        let _ = obj.insert_property(boa_engine::js_string!("lastChild"), pd(JsValue::null()));
-    }
+    // firstChild / lastChild: also left to the make_element_handle accessors
+    // (live mirror reads) — same shadowing root cause as childNodes above.
 
     // parentNode / parentElement
     if s.parent_id > 0 {
@@ -25167,7 +25134,7 @@ mod populate_props_enumerable_tests {
         "#);
         assert_eq!(
             out,
-            "text=X id=d cls=c dx=1 attrs=3 kids=1 parent=1 pe=1 append=1 rm=1 \
+            "text=X id=d cls=c dx=1 attrs=3 kids=1 parent=1 pe=1 append=2 rm=1 \
              hasAttr=true clone=d accBad= accAbsent=",
             "every member must keep working after the enumerable sweep"
         );
@@ -25333,6 +25300,90 @@ mod first_last_element_child_tests {
         assert_eq!(
             out, "fec=true lec=true count=0",
             "a text-only node must yield null element children"
+        );
+    }
+}
+
+#[cfg(test)]
+mod childnodes_snapshot_sync_tests {
+    //! PR #121 (c6): appendChild/removeChild updated the `_children` mirror
+    //! but NOT the `childNodes` SNAPSHOT array — `childNodes.length` showed
+    //! the stale count and `lastChild` the stale tail after every mirror
+    //! write (verified byte-identical on the unpatched base).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="b">B</b>tail<div id="out">i</div></div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn append_and_remove_keep_childnodes_in_step() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            // Normalize: strip the parsed children so the arithmetic is exact.
+            while (d.firstChild) { d.removeChild(d.firstChild); }
+            var r = [];
+            r.push('k0=' + d.childNodes.length);
+            var s1 = document.createElement('span');
+            s1.id = 's1';
+            d.appendChild(s1);
+            r.push('a1=' + d.childNodes.length);
+            var s2 = document.createElement('em');
+            s2.id = 's2';
+            d.appendChild(s2);
+            r.push('a2=' + d.childNodes.length);
+            r.push('last=' + (d.lastChild && d.lastChild.id));
+            d.removeChild(s2);
+            r.push('r1=' + d.childNodes.length);
+            r.push('last2=' + (d.lastChild && d.lastChild.id));
+            d.removeChild(s1);
+            r.push('r2=' + d.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "k0=0 a1=1 a2=2 last=s2 r1=1 last2=s1 r2=0",
+            "mirror writes must keep the childNodes snapshot in step"
+        );
+    }
+
+    /// querySelectorAll-style consumers read the same array — after the
+    /// append the new child must be reachable through childNodes entries.
+    #[test]
+    fn appended_child_is_readable_through_childnodes() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var s1 = document.createElement('span');
+            s1.id = 'fresh';
+            d.appendChild(s1);
+            // lastChild is synced from the mirror on append — the appended
+            // child must be reachable through it (the fixture already has
+            // 3 children, so childNodes.length goes to 4).
+            var r = [];
+            r.push('lastId=' + (d.lastChild && d.lastChild.id));
+            r.push('entryLen=' + d.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "lastId=fresh entryLen=4",
+            "the appended child must be readable through the childNodes array"
         );
     }
 }
