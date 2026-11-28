@@ -10363,6 +10363,13 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
         if let Some(o) = this.as_object() {
             if let Ok(v) = o.get(boa_engine::js_string!(name), ctx) {
                 if !v.is_undefined() && !v.is_null() {
+                    // Attributes are strings — see the element-surface note.
+                    if let Some(vo) = v.as_object() {
+                        if let Ok(ct) = vo.get(boa_engine::js_string!("cssText"), ctx) {
+                            return Ok(ct);
+                        }
+                        return Ok(JsValue::null());
+                    }
                     return Ok(v);
                 }
             }
@@ -14541,6 +14548,16 @@ fn make_element_handle(
             None => JsValue::null(),
         };
         if !v.is_undefined() && !v.is_null() {
+            // HTML attributes are STRINGS. `style` is an own property holding
+            // a CSSStyleDeclaration object, so returning it made
+            // `getAttribute('style')` stringify to "[object Object]"
+            // (L940, PR #127). Its string form is cssText.
+            if let Some(vo) = v.as_object() {
+                if let Ok(ct) = vo.get(boa_engine::js_string!("cssText"), ctx) {
+                    return Ok(ct);
+                }
+                return Ok(JsValue::null());
+            }
             // For "class", empty string means attribute was removed — fall through.
             if name != "class" || v.as_string().map_or(true, |s| !s.is_empty()) {
                 return Ok(v);
@@ -26507,6 +26524,64 @@ mod classlist_byid_tests {
              remPresent=false has3=false flip1=true flip2=false cn=a b",
             "toggle must honour `force` (true keeps/adds, false removes) and \
              still flip when it is omitted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod get_attribute_string_tests {
+    //! L940 (PR #127): `getAttribute(name)` returned the element's own
+    //! property of that name. Attributes are STRINGS, but `style` holds a
+    //! CSSStyleDeclaration object, so
+    //! `d.getAttribute('style')` stringified to "[object Object]" — on BOTH
+    //! the by-id and createElement handles.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d" style="color:red" class="a b" data-x="1">T</div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn style_attribute_reads_as_its_css_text() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var c = document.createElement('div');
+            c.setAttribute('style', 'color:blue');
+            var r = [];
+            r.push('byid=' + d.getAttribute('style'));
+            r.push('ce=' + c.getAttribute('style'));
+            r.push('has=' + d.hasAttribute('style'));
+            // Ordinary string attributes are untouched.
+            r.push('class=' + d.getAttribute('class'));
+            r.push('data-x=' + d.getAttribute('data-x'));
+            r.push('missing=' + String(d.getAttribute('nope')));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "byid=color:red ce=color:blue has=true class=a b data-x=1 missing=null",
+            "getAttribute must report the attribute STRING (style → cssText), \
+             on both the by-id and createElement handles"
         );
     }
 }
