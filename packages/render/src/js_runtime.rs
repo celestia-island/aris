@@ -9958,8 +9958,9 @@ fn insert_into_children(
         }
         // DOM move semantics (round-2, PR #122): a child already in the
         // mirror is MOVED — remove it from its current slot first (shifting
-        // the anchor if needed), then insert at the anchor. The bare splice
-        // used to DUPLICATE the child: [b, a, b] after insertBefore(b, a).
+        // the anchor if the old slot was at or before it), then insert at
+        // the anchor. The bare splice used to DUPLICATE the child: on
+        // [b, i, u], `insertBefore(i, b)` left [i, b, i, u] (n=4).
         let child_id = read_handle_id(&JsValue::from(child.clone()));
         let mut old_idx: Option<u32> = None;
         for i in 0..len {
@@ -25473,18 +25474,36 @@ mod insertbefore_move_tests {
             r.push('m3fc=' + (ari(d.firstChild) === ari(u)));
             r.push('m3lc=' + (ari(d.lastChild) === ari(b)));
             r.push('m3n=' + d.childNodes.length);
-            // fresh element inserted before u → [s, u, i, b]
-            var s = document.createElement('span');
-            s.id = 's';
-            d.insertBefore(s, u);
-            r.push('m4fc=' + (ari(d.firstChild) === ari(s)));
+            // BACKWARD move (round-2 S2): [u, i, b] --insertBefore(b, i)-->
+            // [u, b, i]. This is the shape where the old slot (2) is AFTER
+            // the anchor (1): the anchor must NOT shift. The reverse —
+            // old slot BEFORE the anchor — shifts. Both are asserted below.
+            d.insertBefore(b, i);
+            r.push('m4fc=' + (ari(d.firstChild) === ari(u)));
+            r.push('m4lc=' + (ari(d.lastChild) === ari(i)));
             r.push('m4n=' + d.childNodes.length);
+            // FORWARD move with shift: [u, b, i] --insertBefore(u, i)-->
+            // [b, u, i]; the old slot (0) is BEFORE the anchor (2), so the
+            // anchor must shift to 1 after the removal.
+            d.insertBefore(u, i);
+            r.push('m5o=' + (ari(d.childNodes[0]) === ari(b)) +
+                '/' + (ari(d.childNodes[1]) === ari(u)) +
+                '/' + (ari(d.childNodes[2]) === ari(i)));
+            r.push('m5n=' + d.childNodes.length);
+            // fresh element inserted before the new head
+            var sp = document.createElement('span');
+            sp.id = 'sp';
+            d.insertBefore(sp, b);
+            r.push('m6fc=' + (ari(d.firstChild) === ari(sp)));
+            r.push('m6n=' + d.childNodes.length);
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
             out,
             "m1fc=true m1lc=true m1n=3 m2fc=true m2n=3 \
-             m3fc=true m3lc=true m3n=3 m4fc=true m4n=4",
+             m3fc=true m3lc=true m3n=3 \
+             m4fc=true m4lc=true m4n=3 m5o=true/true/true m5n=3 \
+             m6fc=true m6n=4",
             "insertBefore must MOVE an existing child (no duplicates), keep \
              same-position no-ops in place, and place new children correctly"
         );
