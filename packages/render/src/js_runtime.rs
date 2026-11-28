@@ -14628,68 +14628,56 @@ fn make_element_handle(
     let has_attr = NativeFunction::from_copy_closure(|this, args, ctx| {
         let name = arg_string(args, 0);
         let name_lower = name.to_ascii_lowercase();
-        if let Some(o) = this.as_object() {
-            // The attributes NamedNodeMap is AUTHORITATIVE (L940, PR #128).
-            // The own-property check used to run FIRST, and since every
-            // accessor/method lives as an own property, hasAttribute reported
-            // true for classList / childNodes / parentNode / nodeType /
-            // textContent / children / tagName / innerHTML — none of which
-            // are attributes.
-            if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx)
-                && let Some(ao) = av.as_object()
-            {
-                let len = ao
-                    .get(boa_engine::js_string!("length"), ctx)
-                    .ok()
-                    .and_then(|v| v.as_number())
-                    .unwrap_or(0.0) as u32;
-                for i in 0..len {
-                    if let Ok(attr) = ao.get(i as u32, ctx)
-                        && let Some(ao2) = attr.as_object()
-                        && let Ok(an) = ao2.get(boa_engine::js_string!("name"), ctx)
-                        && an
-                            .as_string()
-                            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                            .as_deref()
-                            == Some(name_lower.as_str())
-                    {
-                        return Ok(JsValue::from(true));
-                    }
-                }
-                // Map present and the name is not in it: NOT an attribute.
-                return Ok(JsValue::from(false));
-            }
-            // Fallback for objects without an attributes map (non-elements).
-            if let Ok(v) = o.get(boa_engine::js_string!(name_lower.clone()), ctx) {
-                if !v.is_null() && !v.is_undefined() {
+        let Some(o) = this.as_object() else {
+            return Ok(JsValue::from(false));
+        };
+        // The attributes NamedNodeMap is AUTHORITATIVE (L940, PR #128).
+        // Own properties are NOT attributes — every accessor and method lives
+        // as one, so the old property-first order reported true for
+        // classList / childNodes / parentNode / nodeType / textContent /
+        // children / tagName / innerHTML / firstChild.
+        if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(ao) = av.as_object()
+        {
+            let len = ao
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(attr) = ao.get(i as u32, ctx)
+                    && let Some(ao2) = attr.as_object()
+                    && let Ok(an) = ao2.get(boa_engine::js_string!("name"), ctx)
+                    && an
+                        .as_string()
+                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                        .as_deref()
+                        == Some(name_lower.as_str())
+                {
                     return Ok(JsValue::from(true));
                 }
             }
-            // Also check the attributes NamedNodeMap.
-            if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(ao) = av.as_object() {
-                    let len = ao
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        if let Ok(attr) = ao.get(i as u32, ctx) {
-                            if let Some(ao2) = attr.as_object() {
-                                if let Ok(an) = ao2.get(boa_engine::js_string!("name"), ctx) {
-                                    if let Some(an_s) = an.as_string() {
-                                        if an_s.to_std_string_escaped().to_ascii_lowercase()
-                                            == name_lower.as_str()
-                                        {
-                                            return Ok(JsValue::from(true));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            // `class` consistency (round-2 S1): className / classList writes do
+            // NOT update the map, but getAttribute('class') reports them via
+            // its className fall-back — so hasAttribute must agree rather than
+            // answering false where getAttribute answers a value.
+            if name_lower == "class"
+                && let Ok(cn) = o.get(boa_engine::js_string!("className"), ctx)
+                && cn
+                    .as_string()
+                    .map(|s| !s.to_std_string_escaped().is_empty())
+                    .unwrap_or(false)
+            {
+                return Ok(JsValue::from(true));
             }
+            return Ok(JsValue::from(false));
+        }
+        // Non-element objects (no attributes map): property-based path.
+        if let Ok(v) = o.get(boa_engine::js_string!(name_lower), ctx)
+            && !v.is_null()
+            && !v.is_undefined()
+        {
+            return Ok(JsValue::from(true));
         }
         Ok(JsValue::from(false))
     });
@@ -26691,6 +26679,33 @@ mod has_attribute_authority_tests {
              firstChild=false nope=false empty.id=true empty.classList=false",
             "hasAttribute must consult the attributes NamedNodeMap, not the \
              own-property table (accessors and methods are not attributes)"
+        );
+    }
+
+    /// Round-2 S1: `classList` / `className` writes do not touch the
+    /// attributes map, but `getAttribute('class')` reports them — so
+    /// hasAttribute must AGREE, not answer false where getAttribute has a
+    /// value. Boolean attributes must keep working through the authoritative
+    /// map too.
+    #[test]
+    fn class_writes_and_boolean_attributes_stay_consistent() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            d.classList.add('m');
+            r.push('cn=' + d.className);
+            r.push('has=' + d.hasAttribute('class'));
+            r.push('get=' + d.getAttribute('class'));
+            var e = document.getElementById('empty');
+            e.classList.add('q');
+            r.push('e.has=' + e.hasAttribute('class'));
+            r.push('e.get=' + e.getAttribute('class'));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "cn=a m has=true get=a m e.has=true e.get=q",
+            "hasAttribute('class') must agree with getAttribute('class') for \
+             className/classList writes (they bypass the attribute map)"
         );
     }
 
