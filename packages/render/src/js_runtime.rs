@@ -2241,34 +2241,14 @@ fn populate_props(
     let _ = obj.insert_property(boa_engine::js_string!("attributes"), pd(attrs_arr.into()));
 
     // Build childNodes array with real child handles.
-    let child_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-    for (i, &cid) in s.child_ids.iter().enumerate() {
-        // Create a lightweight handle for each child — we can't call
-        // make_element_handle here (it needs the bridge), so create a
-        // minimal object with _arisId and basic properties.
-        let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ =
-            child_obj.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
-        // Set nodeType based on whether it's a text node (we don't have the
-        // snapshot here, but tag_name empty means text node).
-        let _ = child_obj.insert_property(
-            boa_engine::js_string!("_childIndex"),
-            pd(JsValue::from(i as u32)),
-        );
-        let _ = child_arr.insert_property(i as u32, pd(child_obj.into()));
-    }
-    // `childNodes` is an array-like: without `length` the page reads
-    // `undefined` and the whole collection is unusable (L940 F3 — a fresh
-    // handle had `childNodes.length === undefined` while the parsed tree did
-    // have children).
-    let _ = child_arr.insert_property(
-        boa_engine::js_string!("length"),
-        pd(JsValue::from(s.child_ids.len() as u32)),
-    );
-    let _ = obj.insert_property(
-        boa_engine::js_string!("childNodes"),
-        pd(child_arr.clone().into()),
-    );
+    // NOTE (round-2, PR #121): childNodes / firstChild / lastChild are NOT
+    // re-installed here. make_element_handle already installs them as
+    // ACCESSORS over the live `_children` mirror, and this function's
+    // `pd(...)` snapshot copies used to SHADOW those accessors — the root
+    // cause of "appendChild left childNodes.length stale" (L940 c6). The
+    // mirror is seeded from the same snapshot below, so the accessors read
+    // identical content at bind time and stay LIVE across mirror writes.
+
     // SEED the `_children` mirror from the SAME tree snapshot (round-3 S1 of
     // PR #100): the mirror used to exist only after a mirror write, so
     // `replaceChild`'s membership guard — which reads it — fell through to
@@ -2354,21 +2334,8 @@ fn populate_props(
         boa_engine::js_string!("previousElementSibling"),
         pd(JsValue::null()),
     );
-    // firstChild / lastChild
-    if let Some(&first) = s.child_ids.first() {
-        let fc = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ = fc.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(first)));
-        let _ = obj.insert_property(boa_engine::js_string!("firstChild"), pd(fc.into()));
-    } else {
-        let _ = obj.insert_property(boa_engine::js_string!("firstChild"), pd(JsValue::null()));
-    }
-    if let Some(&last) = s.child_ids.last() {
-        let lc = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ = lc.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(last)));
-        let _ = obj.insert_property(boa_engine::js_string!("lastChild"), pd(lc.into()));
-    } else {
-        let _ = obj.insert_property(boa_engine::js_string!("lastChild"), pd(JsValue::null()));
-    }
+    // firstChild / lastChild: also left to the make_element_handle accessors
+    // (live mirror reads) — same shadowing root cause as childNodes above.
 
     // parentNode / parentElement
     if s.parent_id > 0 {
@@ -9896,136 +9863,6 @@ fn snapshot_is_descendant_of(
     false
 }
 
-/// Keep the `childNodes` SNAPSHOT array on the handle in step with the
-/// `_children` mirror after a mirror write (PR #121, c6: the mirror
-/// push/splice used to leave `childNodes.length` stale until the next full
-/// re-populate — append showed the old count and lastChild the old tail).
-/// `op` = "push" appends `child`; "remove" drops the first entry matching
-/// `child` by identity then `_arisId` (same matching order as the mirror).
-/// The snapshot may be a REAL JsArray (fragments) or a PLAIN object with
-/// numeric keys + `length` (populate_props-built element handles) — both
-/// paths keep firstChild / lastChild (snapshot stubs on the handle) synced
-/// from the post-op mirror, NON-enumerably to keep the element surface at
-/// for..in = 0 (PR #118).
-fn sync_child_nodes_snapshot(parent: &JsObject, child: &JsObject, op: &str, ctx: &mut Context) {
-    let Ok(cn_val) = parent.get(boa_engine::js_string!("childNodes"), ctx) else {
-        return;
-    };
-    let Some(cn_obj) = cn_val.as_object() else {
-        return;
-    };
-    // REAL array path: native push/splice keep the array invariants intact.
-    if let Ok(cn_arr) = JsArray::from_object(cn_obj.clone()) {
-        if op == "push" {
-            let _ = cn_arr.push(JsValue::from(child.clone()), ctx);
-        } else {
-            let len = cn_arr.length(ctx).ok().unwrap_or(0) as u32;
-            let child_id = read_handle_id(&JsValue::from(child.clone()));
-            for i in 0..len {
-                if let Ok(v) = cn_arr.at(i, ctx) {
-                    if let Some(o) = v.as_object() {
-                        if JsObject::equals(&o, child) {
-                            let _ = cn_arr.splice(i, Some(1u32), &[], ctx);
-                            break;
-                        }
-                        if let Some(cid) = child_id
-                            && read_handle_id(&v) == Some(cid)
-                        {
-                            let _ = cn_arr.splice(i, Some(1u32), &[], ctx);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // PLAIN object path: numeric keys + a `length` data property.
-        let mut num = |o: &JsObject, key: &str| -> u32 {
-            o.get(boa_engine::js_string!(key), ctx)
-                .ok()
-                .and_then(|v| v.as_number())
-                .unwrap_or(0.0) as u32
-        };
-        let pd_e = |val: JsValue| {
-            boa_engine::property::PropertyDescriptor::builder()
-                .value(val)
-                .writable(true)
-                .enumerable(false)
-                .configurable(true)
-                .build()
-        };
-        if op == "push" {
-            let len = num(&cn_obj, "length");
-            let _ = cn_obj.insert_property(len, pd_e(JsValue::from(child.clone())));
-            let _ = cn_obj.insert_property(
-                boa_engine::js_string!("length"),
-                pd_e(JsValue::from(len + 1)),
-            );
-        } else {
-            let len = num(&cn_obj, "length");
-            let child_id = read_handle_id(&JsValue::from(child.clone()));
-            let mut found: Option<u32> = None;
-            for i in 0..len {
-                if let Ok(v) = cn_obj.get(i, ctx) {
-                    if let Some(o) = v.as_object() {
-                        if JsObject::equals(&o, child) {
-                            found = Some(i);
-                            break;
-                        }
-                        if let Some(cid) = child_id
-                            && read_handle_id(&v) == Some(cid)
-                        {
-                            found = Some(i);
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(idx) = found {
-                let fresh = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-                let mut out = 0u32;
-                for i in 0..len {
-                    if i == idx {
-                        continue;
-                    }
-                    if let Ok(v) = cn_obj.get(i, ctx) {
-                        let _ = fresh.insert_property(out, pd_e(v));
-                        out += 1;
-                    }
-                }
-                let _ = fresh
-                    .insert_property(boa_engine::js_string!("length"), pd_e(JsValue::from(out)));
-                let _ = parent
-                    .insert_property(boa_engine::js_string!("childNodes"), pd_e(fresh.into()));
-            }
-        }
-    }
-    // Sync firstChild / lastChild from the post-op mirror (snapshot stubs
-    // on the handle; installed non-enumerably so for..in stays at 0).
-    let arr = get_or_create_children(parent, ctx);
-    let mlen = arr.length(ctx).ok().unwrap_or(0) as u32;
-    let pd_ne = |val: JsValue| {
-        boa_engine::property::PropertyDescriptor::builder()
-            .value(val)
-            .writable(true)
-            .enumerable(false)
-            .configurable(true)
-            .build()
-    };
-    if mlen == 0 {
-        let _ =
-            parent.insert_property(boa_engine::js_string!("firstChild"), pd_ne(JsValue::null()));
-        let _ = parent.insert_property(boa_engine::js_string!("lastChild"), pd_ne(JsValue::null()));
-        return;
-    }
-    if let Ok(first) = arr.at(0, ctx) {
-        let _ = parent.insert_property(boa_engine::js_string!("firstChild"), pd_ne(first));
-    }
-    if let Ok(last) = arr.at(mlen - 1, ctx) {
-        let _ = parent.insert_property(boa_engine::js_string!("lastChild"), pd_ne(last));
-    }
-}
-
 fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) {
     let arr = get_or_create_children(parent, ctx);
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
@@ -10067,8 +9904,6 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
                     &[JsValue::from(idx as i32), JsValue::from(1i32)],
                     ctx,
                 );
-                // Keep the childNodes snapshot array in step (round-2, PR #121).
-                sync_child_nodes_snapshot(parent, child, "remove", ctx);
             }
         }
     }
@@ -10092,8 +9927,6 @@ fn insert_into_children(
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     if before.is_none() {
         let _ = arr.push(JsValue::from(child.clone()), ctx);
-        // Keep the childNodes snapshot array in step (round-2, PR #121).
-        sync_child_nodes_snapshot(parent, child, "push", ctx);
     } else {
         let ref_node = before.unwrap();
         // Same identity-then-`_arisId` matching as remove_from_children
