@@ -3261,7 +3261,8 @@ fn composite_canvases(
     doc: &blitz_dom::BaseDocument,
     scale: f64,
 ) {
-    use anyrender::PaintScene;
+    // `PaintScene` is already named in the `impl anyrender::PaintScene`
+    // parameter above; importing it again was unused.
     use kurbo::Affine;
 
     // Find all <canvas> elements and their layout positions.

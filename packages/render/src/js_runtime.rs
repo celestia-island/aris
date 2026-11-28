@@ -110,7 +110,7 @@ struct Timer {
 }
 
 #[derive(Default, Trace, Finalize)]
-struct Bridge {
+pub(crate) struct Bridge {
     ids: HashMap<String, u64>,
     ops: Vec<Op>,
     next_pending: u32,
@@ -472,11 +472,10 @@ impl JsRuntime {
             // DOM: an inline handler's `this` is the element. Evaluate it as a
             // function invoked with the element handle, not as bare global
             // script (where `this` would be the global object).
-            let mut handle =
-                make_element_handle(&mut self.ctx, Gc::clone(&self.bridge), node_id, None)
-                    .unwrap_or_else(|_| {
-                        boa_engine::object::JsObject::with_object_proto(self.ctx.intrinsics())
-                    });
+            let handle = make_element_handle(&mut self.ctx, Gc::clone(&self.bridge), node_id, None)
+                .unwrap_or_else(|_| {
+                    boa_engine::object::JsObject::with_object_proto(self.ctx.intrinsics())
+                });
             if let Some(snap) = self.bridge.borrow().node_props.get(&node_id).cloned() {
                 populate_props(&handle, &snap, Gc::clone(&self.bridge), &mut self.ctx);
             }
@@ -1208,7 +1207,10 @@ impl JsRuntime {
         &mut self.ctx
     }
 
-    pub fn bridge(&self) -> &Gc<GcRefCell<Bridge>> {
+    /// Crate-internal: `Bridge` is not part of the public API, so exposing it
+    /// through a `pub` accessor leaked a private type into the public
+    /// signature (`private_interfaces`). No caller outside this crate uses it.
+    pub(crate) fn bridge(&self) -> &Gc<GcRefCell<Bridge>> {
         &self.bridge
     }
 
@@ -3896,7 +3898,7 @@ fn install_dom_globals(ctx: &mut Context) {
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), collapse_fn).build(),
             )),
         );
-        let select_node = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let select_node = NativeFunction::from_copy_closure(|this, args, _ctx| {
             let node = args.first().cloned().unwrap_or(JsValue::null());
             if let Some(o) = this.as_object() {
                 let _ =
@@ -3919,7 +3921,7 @@ fn install_dom_globals(ctx: &mut Context) {
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), select_node).build(),
             )),
         );
-        let select_node_contents = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let select_node_contents = NativeFunction::from_copy_closure(|this, args, _ctx| {
             let node = args.first().cloned().unwrap_or(JsValue::null());
             if let Some(o) = this.as_object() {
                 let _ =
@@ -5187,7 +5189,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     pd2(JsValue::from(doc_for_cr.clone())),
                 );
                 // setStart/setEnd
-                let ss_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+                let ss_fn = NativeFunction::from_copy_closure(|this, args, _ctx| {
                     if let Some(o) = this.as_object() {
                         let pd3 = |val: JsValue| {
                             boa_engine::property::PropertyDescriptor::builder()
@@ -5210,7 +5212,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     }
                     Ok(JsValue::undefined())
                 });
-                let se_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+                let se_fn = NativeFunction::from_copy_closure(|this, args, _ctx| {
                     if let Some(o) = this.as_object() {
                         let pd3 = |val: JsValue| {
                             boa_engine::property::PropertyDescriptor::builder()
@@ -5422,7 +5424,7 @@ fn install_dom_globals(ctx: &mut Context) {
                 );
             }
             // setText for consistency
-            let set_text = NativeFunction::from_copy_closure(|this, args, ctx| {
+            let set_text = NativeFunction::from_copy_closure(|this, args, _ctx| {
                 let v = arg_string(args, 0);
                 if let Some(o) = this.as_object() {
                     let _ = o.insert_property(
@@ -6402,7 +6404,7 @@ fn install_dom_globals(ctx: &mut Context) {
         );
 
         // document.importNode(node, deep?) — returns a clone of the node.
-        let import_node = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let import_node = NativeFunction::from_copy_closure(|_this, args, ctx| {
             let node = args.first().cloned().unwrap_or(JsValue::null());
             let deep = args.get(1).and_then(|v| v.as_boolean()).unwrap_or(false);
             // Use cloneNode on the node if available.
@@ -6517,7 +6519,7 @@ fn install_dom_globals(ctx: &mut Context) {
             }
 
             // initEvent(type, bubbles, cancelable)
-            let init_ev = NativeFunction::from_copy_closure(|this, args, ctx| {
+            let init_ev = NativeFunction::from_copy_closure(|this, args, _ctx| {
                 // First parameter (type) is mandatory.
                 if args.is_empty() || args.first().map(|v| v.is_undefined()).unwrap_or(true) {
                     return Err(boa_engine::JsNativeError::typ()
@@ -6656,7 +6658,7 @@ fn install_dom_globals(ctx: &mut Context) {
             // For CustomEvent: add detail property and initCustomEvent method.
             if iface_name == "CustomEvent" {
                 let _ = obj.insert_property(boa_engine::js_string!("detail"), pd(JsValue::null()));
-                let ice_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+                let ice_fn = NativeFunction::from_copy_closure(|this, args, _ctx| {
                     // First parameter (type) is mandatory.
                     if args.is_empty() || args.first().map(|v| v.is_undefined()).unwrap_or(true) {
                         return Err(boa_engine::JsNativeError::typ()
@@ -8732,7 +8734,7 @@ fn install_dom_globals(ctx: &mut Context) {
             )),
         );
         // disconnect() — clears stored references.
-        let disconnect_fn = NativeFunction::from_copy_closure(|this, _a, ctx| {
+        let disconnect_fn = NativeFunction::from_copy_closure(|this, _a, _ctx| {
             if let Some(o) = this.as_object() {
                 let pd2 = |v: JsValue| {
                     boa_engine::property::PropertyDescriptor::builder()
@@ -9020,7 +9022,7 @@ fn install_dom_globals(ctx: &mut Context) {
             boa_engine::object::JsObject::with_object_proto(ctx.intrinsics()),
         )),
     );
-    let get_random = NativeFunction::from_copy_closure(|_t, args, ctx| {
+    let get_random = NativeFunction::from_copy_closure(|_t, _args, ctx| {
         let arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
         let pd3 = |v: JsValue| {
             boa_engine::property::PropertyDescriptor::builder()
@@ -9044,7 +9046,7 @@ fn install_dom_globals(ctx: &mut Context) {
         crypto_pd(JsValue::from(
             boa_engine::object::FunctionObjectBuilder::new(
                 ctx.realm(),
-                NativeFunction::from_copy_closure(|_t, _a, ctx| {
+                NativeFunction::from_copy_closure(|_t, _a, _ctx| {
                     Ok(JsValue::from(boa_engine::js_string!(
                         "00000000-0000-0000-0000-000000000000"
                     )))
@@ -9118,7 +9120,7 @@ fn install_dom_globals(ctx: &mut Context) {
     let css_supports = NativeFunction::from_copy_closure(|_t, args, ctx| {
         // Simple check: just look for basic property:value format support.
         let prop = arg_string(args, 0);
-        let val = args
+        let _val = args
             .get(1)
             .map(|_| arg_to_string(args, 1, ctx))
             .unwrap_or_default();
@@ -9522,7 +9524,7 @@ fn read_data_utf16(this: &boa_engine::JsValue, ctx: &mut Context) -> Vec<u16> {
 }
 
 /// Write UTF-16 code units to _data/data and update textContent/length.
-fn write_data_utf16(this: &boa_engine::JsValue, units: &[u16], ctx: &mut Context) {
+fn write_data_utf16(this: &boa_engine::JsValue, units: &[u16], _ctx: &mut Context) {
     if let Some(o) = this.as_object() {
         let pd = |val: JsValue| {
             boa_engine::property::PropertyDescriptor::builder()
@@ -10089,7 +10091,7 @@ fn insert_into_children(
             .get(boa_engine::js_string!("splice"), ctx)
             .ok()
             .and_then(|v| v.as_object());
-        let mut do_splice = |args: &[JsValue], ctx: &mut Context| -> bool {
+        let do_splice = |args: &[JsValue], ctx: &mut Context| -> bool {
             if let Some(sf) = splice_fn.as_ref() {
                 if sf.is_callable() {
                     let arr_obj2: &JsObject = &*arr;
@@ -10536,7 +10538,7 @@ fn collect_text_content(o: &boa_engine::object::JsObject, ctx: &mut Context, dep
         return String::new();
     }
     // Element/Document/DocumentFragment: concatenate children's text.
-    let children_html = serialize_children(o, ctx);
+    let _children_html = serialize_children(o, ctx);
     // serialize_children returns HTML serialization; for text content we need raw text.
     // Use the same JsArray iteration but collect text only.
     let mut result = String::new();
@@ -10614,7 +10616,7 @@ fn serialize_node_depth(val: &JsValue, ctx: &mut Context, depth: u32) -> String 
         return String::new();
     } // Prevent stack overflow from cycles.
     if let Some(o) = val.as_object() {
-        let nt = o
+        let _nt = o
             .get(boa_engine::js_string!("nodeType"), ctx)
             .ok()
             .and_then(|v| v.as_number())
@@ -10987,7 +10989,7 @@ fn element_matches_single_selector(
 }
 
 /// Throw an IndexSizeError DOMException-like error.
-fn throw_index_size(ctx: &mut Context) -> JsResult<JsValue> {
+fn throw_index_size(_ctx: &mut Context) -> JsResult<JsValue> {
     Err(boa_engine::JsNativeError::typ()
         .with_message("IndexSizeError: The index is not in the allowed range.")
         .into())
@@ -13536,7 +13538,7 @@ fn install_webrtc_stubs(ctx: &mut Context) {
             boa_engine::js_string!("cssFloat"),
             pd(JsValue::from(boa_engine::js_string!(""))),
         );
-        let get_pv = NativeFunction::from_copy_closure(|_t, _a, ctx| {
+        let get_pv = NativeFunction::from_copy_closure(|_t, _a, _ctx| {
             Ok(JsValue::from(boa_engine::js_string!("")))
         });
         let _ = obj.insert_property(
@@ -16064,7 +16066,7 @@ fn make_element_handle(
                     // which is stable.
                     let ref_id = read_handle_id(&old_child);
                     let this_id = read_handle_id(&JsValue::from(parent_obj.clone()));
-                    if let (Some(rid), Some(tid)) = (ref_id, this_id) {
+                    if let (Some(rid), Some(_tid)) = (ref_id, this_id) {
                         let old_is_child = match parent_obj
                             .get(boa_engine::js_string!("_children"), ctx)
                             .ok()
@@ -17040,7 +17042,7 @@ fn make_element_handle(
     // Simplified: matches by localName (namespace check omitted).
     let by_tag_ns = NativeFunction::from_copy_closure(|_this, args, ctx| {
         let _ns = arg_string(args, 0);
-        let local = arg_string(args, 1).to_ascii_lowercase();
+        let _local = arg_string(args, 1).to_ascii_lowercase();
         let arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
         let pd = |val: JsValue| {
             boa_engine::property::PropertyDescriptor::builder()
@@ -17464,7 +17466,7 @@ fn make_element_handle(
                         .unwrap_or_default()
                 };
                 let s_for_op = s.clone();
-                let pd = |v: JsValue| {
+                let _pd = |v: JsValue| {
                     boa_engine::property::PropertyDescriptor::builder()
                         .value(v)
                         .writable(true)
@@ -17626,7 +17628,7 @@ fn make_element_handle(
             let Some(ca) = cv.as_object() else {
                 return Ok(JsValue::null());
             };
-            let len = ca
+            let _len = ca
                 .get(boa_engine::js_string!("length"), ctx)
                 .ok()
                 .and_then(|v| v.as_number())
@@ -17672,7 +17674,7 @@ fn make_element_handle(
             let Some(ca) = cv.as_object() else {
                 return Ok(JsValue::null());
             };
-            let len = ca
+            let _len = ca
                 .get(boa_engine::js_string!("length"), ctx)
                 .ok()
                 .and_then(|v| v.as_number())
