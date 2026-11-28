@@ -601,9 +601,10 @@ fn js_globals_tests() -> Vec<TestResult> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rt.bind_and_run(&mut doc, &scripts.join("\n;\n"));
                 }));
-                // Detail is a plain literal: `format!` with no
-                // interpolation was a `useless_format` lint, and this
-                // keeps the emitted JSON identical.
+                // Detail is a plain literal. `format!` with no
+                // interpolation only ever produced this same string, which
+                // was a `useless_format` lint; the emitted JSON is verified
+                // identical either way.
                 (result.is_ok(), "console.log ran without crash".to_string())
             }
         ),
