@@ -14629,13 +14629,37 @@ fn make_element_handle(
         let name = arg_string(args, 0);
         let name_lower = name.to_ascii_lowercase();
         if let Some(o) = this.as_object() {
-            // Try exact match first.
-            if let Ok(v) = o.get(boa_engine::js_string!(name.clone()), ctx) {
-                if !v.is_null() && !v.is_undefined() {
-                    return Ok(JsValue::from(true));
+            // The attributes NamedNodeMap is AUTHORITATIVE (L940, PR #128).
+            // The own-property check used to run FIRST, and since every
+            // accessor/method lives as an own property, hasAttribute reported
+            // true for classList / childNodes / parentNode / nodeType /
+            // textContent / children / tagName / innerHTML — none of which
+            // are attributes.
+            if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx)
+                && let Some(ao) = av.as_object()
+            {
+                let len = ao
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                for i in 0..len {
+                    if let Ok(attr) = ao.get(i as u32, ctx)
+                        && let Some(ao2) = attr.as_object()
+                        && let Ok(an) = ao2.get(boa_engine::js_string!("name"), ctx)
+                        && an
+                            .as_string()
+                            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                            .as_deref()
+                            == Some(name_lower.as_str())
+                    {
+                        return Ok(JsValue::from(true));
+                    }
                 }
+                // Map present and the name is not in it: NOT an attribute.
+                return Ok(JsValue::from(false));
             }
-            // Try lowercase (HTML case-insensitivity).
+            // Fallback for objects without an attributes map (non-elements).
             if let Ok(v) = o.get(boa_engine::js_string!(name_lower.clone()), ctx) {
                 if !v.is_null() && !v.is_undefined() {
                     return Ok(JsValue::from(true));
@@ -26600,6 +26624,93 @@ mod get_attribute_string_tests {
             "getAttribute must report the attribute STRING (style → cssText) on \
              both handle kinds, must NOT change other object-valued properties, \
              and must agree with hasAttribute"
+        );
+    }
+}
+
+#[cfg(test)]
+mod has_attribute_authority_tests {
+    //! L940 (PR #128): `hasAttribute` checked the element's OWN PROPERTY of
+    //! that name first. Every accessor and method lives as an own property,
+    //! so `hasAttribute('classList')` / `('childNodes')` / `('parentNode')` /
+    //! `('nodeType')` / `('textContent')` / `('children')` / `('tagName')` /
+    //! `('innerHTML')` all reported TRUE on an element that has none of those
+    //! attributes. The attributes NamedNodeMap is authoritative.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d" class="a" data-x="1" style="color:red"></div>
+            <div id="empty"></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn real_attributes_are_true_and_properties_are_not() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            ['id', 'class', 'data-x', 'style'].forEach(function (n) {
+                r.push(n + '=' + d.hasAttribute(n));
+            });
+            // None of these are attributes — every one used to report true.
+            ['classList', 'childNodes', 'parentNode', 'nodeType', 'textContent',
+             'children', 'tagName', 'innerHTML', 'firstChild', 'nope'].forEach(function (n) {
+                r.push(n + '=' + d.hasAttribute(n));
+            });
+            // An element with NO attributes at all.
+            var e = document.getElementById('empty');
+            r.push('empty.id=' + e.hasAttribute('id'));
+            r.push('empty.classList=' + e.hasAttribute('classList'));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "id=true class=true data-x=true style=true \
+             classList=false childNodes=false parentNode=false nodeType=false \
+             textContent=false children=false tagName=false innerHTML=false \
+             firstChild=false nope=false empty.id=true empty.classList=false",
+            "hasAttribute must consult the attributes NamedNodeMap, not the \
+             own-property table (accessors and methods are not attributes)"
+        );
+    }
+
+    /// The mutation target: after `setAttribute` / `removeAttribute` the
+    /// answer must follow the attribute map.
+    #[test]
+    fn mutations_are_reflected() {
+        let out = run(r#"
+            var e = document.getElementById('empty');
+            var r = [];
+            r.push('before=' + e.hasAttribute('data-k'));
+            e.setAttribute('data-k', 'v');
+            r.push('afterSet=' + e.hasAttribute('data-k'));
+            e.removeAttribute('data-k');
+            r.push('afterRemove=' + e.hasAttribute('data-k'));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "before=false afterSet=true afterRemove=false",
+            "hasAttribute must track setAttribute/removeAttribute"
         );
     }
 }
