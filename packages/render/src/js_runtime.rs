@@ -14541,6 +14541,22 @@ fn make_element_handle(
             None => JsValue::null(),
         };
         if !v.is_undefined() && !v.is_null() {
+            // HTML attributes are STRINGS. `style` is the ONE own property
+            // that holds an object (a CSSStyleDeclaration), so returning it
+            // made `getAttribute('style')` stringify to "[object Object]"
+            // (L940, PR #127). Report its cssText instead.
+            //
+            // Deliberately narrower than "any object": other object-valued
+            // properties (dataset / children / attributes) must keep their
+            // previous return path — a broad branch silently turned them into
+            // `undefined` (round-2 S1).
+            if name == "style"
+                && let Some(vo) = v.as_object()
+            {
+                return Ok(vo
+                    .get(boa_engine::js_string!("cssText"), ctx)
+                    .unwrap_or(JsValue::null()));
+            }
             // For "class", empty string means attribute was removed — fall through.
             if name != "class" || v.as_string().map_or(true, |s| !s.is_empty()) {
                 return Ok(v);
@@ -26507,6 +26523,83 @@ mod classlist_byid_tests {
              remPresent=false has3=false flip1=true flip2=false cn=a b",
             "toggle must honour `force` (true keeps/adds, false removes) and \
              still flip when it is omitted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod get_attribute_string_tests {
+    //! L940 (PR #127): `getAttribute(name)` returned the element's own
+    //! property of that name. Attributes are STRINGS, but `style` holds a
+    //! CSSStyleDeclaration object, so
+    //! `d.getAttribute('style')` stringified to "[object Object]" — on BOTH
+    //! the by-id and createElement handles.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d" style="color:red" class="a b" data-x="1">T</div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn style_attribute_reads_as_its_css_text() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var c = document.createElement('div');
+            c.setAttribute('style', 'color:blue');
+            var r = [];
+            r.push('byid=' + d.getAttribute('style'));
+            r.push('ce=' + c.getAttribute('style'));
+            r.push('has=' + d.hasAttribute('style'));
+            // Ordinary string attributes are untouched.
+            r.push('class=' + d.getAttribute('class'));
+            r.push('data-x=' + d.getAttribute('data-x'));
+            r.push('missing=' + String(d.getAttribute('nope')));
+            // Round-2 S1: the fix must be STYLE-ONLY. Other object-valued own
+            // properties have to keep their previous return path — a broad
+            // object branch silently turned them into `undefined`.
+            r.push('datasetType=' + typeof d.getAttribute('dataset'));
+            r.push('childrenType=' + typeof d.getAttribute('children'));
+            r.push('attributesType=' + typeof d.getAttribute('attributes'));
+            // hasAttribute / getAttribute agreement. NOTE (round-3 S3): on the
+            // `style` path this is TAUTOLOGICAL — hasAttribute reads the same
+            // own property, so the two can never disagree there. It only has
+            // teeth on the ABSENT path (`nope`), where both must report
+            // "not present". Do not credit the style assertion as independent
+            // coverage of the cssText conversion; the two mutations in the
+            // commit message are what pin that.
+            r.push('styleAgrees=' + String(d.hasAttribute('style') === (d.getAttribute('style') !== null)));
+            r.push('nopeAgrees=' + String(d.hasAttribute('nope') === (d.getAttribute('nope') !== null)));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "byid=color:red ce=color:blue has=true class=a b data-x=1 missing=null \
+             datasetType=object childrenType=object attributesType=object \
+             styleAgrees=true nopeAgrees=true",
+            "getAttribute must report the attribute STRING (style → cssText) on \
+             both handle kinds, must NOT change other object-valued properties, \
+             and must agree with hasAttribute"
         );
     }
 }
