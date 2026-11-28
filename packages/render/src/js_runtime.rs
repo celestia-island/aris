@@ -2628,6 +2628,11 @@ fn cached_element_handle(
         // paths call set_element_prototype directly; the prototype objects
         // themselves were only just created).
         set_element_prototype(&handle, &snap.tag_name, ctx);
+        // Element members that only the `createElement` branch used to
+        // install. Without this, EVERY handle from `getElementById` /
+        // `querySelector` / the collections lacked `classList` entirely and
+        // `d.classList.length` threw TypeError (L940, PR #131).
+        install_class_list(&handle, ctx);
     }
     Ok(handle)
 }
@@ -13686,6 +13691,291 @@ fn rebuild_children_mirror(o: &JsObject, s: &str, ctx: &mut Context) {
         let _ = new_arr.push(JsValue::from(text_node), ctx);
         let _ = o.insert_property(boa_engine::js_string!("_children"), pd(new_arr.into()));
     }
+}
+
+/// Attach a live `classList` (DOMTokenList) to a handle.
+///
+/// L940: `classList` used to be installed ONLY by the `createElement`
+/// branch of `install_document`, so a handle from `getElementById` /
+/// `querySelector` / the collections had none at all —
+/// `d.classList.length` threw `TypeError: cannot convert 'null' or
+/// 'undefined' to object`. Installing it in `make_element_handle` covers
+/// every mint path, because `cached_element_handle` and the `createElement`
+/// branch both go through that function.
+///
+/// The token list reads `className` from `_element` on every access, so it
+/// stays live without needing to be rebuilt.
+fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) {
+    let cl_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    let pd = |v: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(v)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    // Internal back-reference: non-enumerable so the #118 element-surface
+    // contract (`for..in` / Object.keys yield nothing) still holds — this
+    // helper runs AFTER populate_enumerable_sweep, so it must install
+    // already-non-enumerable members itself.
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("_element"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(handle.clone())
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+
+    let tokens_of = |this: &JsValue, ctx: &mut Context| -> Vec<String> {
+        this.as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
+            .unwrap_or_default()
+    };
+    let write_tokens = |this: &JsValue, toks: &[String], ctx: &mut Context| {
+        if let Some(o) = this.as_object()
+            && let Ok(el) = o.get(boa_engine::js_string!("_element"), ctx)
+            && let Some(el) = el.as_object()
+        {
+            let _ = el.set(
+                boa_engine::js_string!("className"),
+                JsValue::from(boa_engine::js_string!(toks.join(" "))),
+                true,
+                ctx,
+            );
+        }
+    };
+
+    let len_get = NativeFunction::from_copy_closure(|this, _a, ctx| {
+        let o = this.as_object();
+        let n = o
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().count())
+            .unwrap_or(0);
+        Ok(JsValue::from(n as u32))
+    });
+    let len_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), len_get).build();
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("length"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(len_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+
+    let contains_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let want = args
+            .first()
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .unwrap_or_default();
+        let has = this
+            .as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().any(|t| t == want))
+            .unwrap_or(false);
+        Ok(JsValue::from(has))
+    });
+    let item_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+        // WebIDL: `item(index)` takes an `unsigned long` → ToUint32, so
+        // `item(1.7)` is `item(1)` and `item('1')` is `item(1)` (round-2 S3).
+        let idx: u32 = match args.first() {
+            Some(v) => {
+                let n = match v.as_number() {
+                    Some(n) => n,
+                    None => v.to_number(ctx).unwrap_or(f64::NAN),
+                };
+                if n.is_nan() || n < 0.0 {
+                    u32::MAX
+                } else {
+                    n as u32
+                }
+            }
+            None => u32::MAX,
+        };
+        let toks: Vec<String> = this
+            .as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
+            .unwrap_or_default();
+        match toks.get(idx as usize) {
+            Some(t) => Ok(JsValue::from(boa_engine::js_string!(t.clone()))),
+            None => Ok(JsValue::null()),
+        }
+    });
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("contains"),
+        pd(JsValue::from(
+            boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), contains_fn).build(),
+        )),
+    );
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("item"),
+        pd(JsValue::from(
+            boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), item_fn).build(),
+        )),
+    );
+    // add / remove / toggle mutate className through the handle.
+    //
+    // Round-2 S1/S2: args must be COERCED (`add(1)` used to be a silent
+    // no-op because `as_string()` rejects numbers) and VALIDATED — WebIDL
+    // throws InvalidCharacterError for an empty token or one containing
+    // ASCII whitespace, instead of letting `add('x y')` corrupt className.
+    let mutate = |this: &JsValue,
+                  args: &[JsValue],
+                  ctx: &mut Context,
+                  mode: u8|
+     -> JsResult<JsValue> {
+        // `toggle(token, force)` (round-3 S2): the sibling createElement
+        // implementation honours the optional `force` boolean; this one used
+        // to always flip, so `toggle('x', true)` on a present token REMOVED
+        // it and returned false.
+        let force: Option<bool> = if mode == 2 {
+            args.get(1).and_then(|v| v.as_boolean())
+        } else {
+            None
+        };
+        // For toggle, only the FIRST arg is a token — the second is `force`.
+        let token_args: &[JsValue] = if mode == 2 {
+            match args.first() {
+                Some(a) => std::slice::from_ref(a),
+                None => &[],
+            }
+        } else {
+            args
+        };
+        let mut want: Vec<String> = Vec::new();
+        for a in token_args.iter() {
+            let t = match a.as_string() {
+                Some(s) => s.to_std_string_escaped(),
+                None => a.to_string(ctx)?.to_std_string_escaped(),
+            };
+            if t.is_empty() || t.chars().any(|c| c.is_ascii_whitespace()) {
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message(
+                        "InvalidCharacterError: The token must not be empty or contain ASCII whitespace.",
+                    )
+                    .into());
+            }
+            want.push(t);
+        }
+        let mut toks: Vec<String> = this
+            .as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
+            .unwrap_or_default();
+        let mut present = true;
+        for t in &want {
+            match mode {
+                0 => {
+                    // add
+                    if !toks.iter().any(|x| x == t) {
+                        toks.push(t.clone());
+                    }
+                }
+                1 => toks.retain(|x| x != t),
+                _ => {
+                    // toggle: honour `force` when supplied, else flip.
+                    let is_present = toks.iter().any(|x| x == t);
+                    let should_add = force.unwrap_or(!is_present);
+                    if should_add && !is_present {
+                        toks.push(t.clone());
+                    } else if !should_add && is_present {
+                        toks.retain(|x| x != t);
+                    }
+                    present = should_add;
+                }
+            }
+        }
+        if let Some(o) = this.as_object()
+            && let Ok(el) = o.get(boa_engine::js_string!("_element"), ctx)
+            && let Some(el) = el.as_object()
+        {
+            let joined = toks.join(" ");
+            let _ = el.set(
+                boa_engine::js_string!("className"),
+                JsValue::from(boa_engine::js_string!(joined.clone())),
+                true,
+                ctx,
+            );
+            // Keep the own `class` property in step: `getAttribute('class')`
+            // reads it, and the createElement path's classList already does
+            // this (round-2 S3 — the by-id path left getAttribute stale).
+            let _ = el.set(
+                boa_engine::js_string!("class"),
+                JsValue::from(boa_engine::js_string!(joined)),
+                true,
+                ctx,
+            );
+        }
+        if mode == 2 {
+            return Ok(JsValue::from(present));
+        }
+        Ok(JsValue::undefined())
+    };
+    for (name, mode) in [("add", 0u8), ("remove", 1u8), ("toggle", 2u8)] {
+        let f = NativeFunction::from_copy_closure(move |this, args, ctx| {
+            mutate(&this, args, ctx, mode)
+        });
+        let _ = cl_obj.insert_property(
+            boa_engine::js_string!(name),
+            pd(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), f).build(),
+            )),
+        );
+    }
+    let _ = &tokens_of;
+    let _ = &write_tokens;
+
+    let _ = handle.insert_property(
+        boa_engine::js_string!("_classListCache"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(cl_obj))
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+    let cl_getter = NativeFunction::from_copy_closure(|this, _a, ctx| {
+        if let Some(o) = this.as_object()
+            && let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx)
+            && !cl.is_null()
+            && !cl.is_undefined()
+        {
+            return Ok(cl);
+        }
+        Ok(JsValue::null())
+    });
+    let cl_get = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cl_getter).build();
+    let noop = NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::undefined()));
+    let cl_set = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), noop).build();
+    let _ = handle.insert_property(
+        boa_engine::js_string!("classList"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(cl_get)
+            .set(cl_set)
+            .enumerable(false) // see the _element note above
+            .configurable(true)
+            .build(),
+    );
 }
 
 fn make_element_handle(
@@ -26089,6 +26379,134 @@ mod capture_toboolean_tests {
             out, "bub,zero,empty,null,omitted",
             "falsy capture members must not capture: target bubble first, then \
              the ancestor's bubble listeners in registration order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod classlist_byid_tests {
+    //! L940 (PR #131): `classList` was installed ONLY by the `createElement`
+    //! branch of `install_document`. Every handle minted through
+    //! `cached_element_handle` — `getElementById`, `querySelector`, all the
+    //! collections — had no `classList` at all, so `d.classList.length`
+    //! threw `TypeError: cannot convert 'null' or 'undefined' to object`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d" class="a b"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn by_id_handle_has_a_working_classlist() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('len=' + d.classList.length);
+            r.push('item0=' + d.classList.item(0));
+            r.push('has=' + d.classList.contains('a'));
+            r.push('hasNot=' + d.classList.contains('zz'));
+            r.push('outOfRange=' + d.classList.item(9));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "len=2 item0=a has=true hasNot=false outOfRange=null",
+            "a by-id handle must carry a working classList"
+        );
+    }
+
+    /// Same handle must still yield nothing to `for..in` (#118 contract) —
+    /// this helper runs AFTER populate_enumerable_sweep, so it installs
+    /// non-enumerable members itself.
+    #[test]
+    fn by_id_handle_still_leaks_nothing_to_for_in() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var n = 0;
+            for (var k in d) { n++; }
+            var keys = Object.keys(d).length;
+            document.getElementById('out').setText('forin=' + n + ' keys=' + keys);
+        "#);
+        assert_eq!(
+            out, "forin=0 keys=0",
+            "the new classList members must not re-open the #118 leak"
+        );
+    }
+
+    /// Parity with the pre-existing `createElement` classList (round-2
+    /// S1/S2/S3): args are coerced, tokens validated, indexes are ToUint32,
+    /// `toggle` exists, and `getAttribute('class')` follows mutations.
+    #[test]
+    fn by_id_classlist_matches_the_create_element_semantics() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            function T(n, f) { try { r.push(n + '=' + f()); } catch (e) { r.push(n + '=ERR'); } }
+            T('addNum', function () { d.classList.add(1); return d.className; });
+            T('itemFrac', function () { return d.classList.item(1.7); });
+            T('itemStr', function () { return d.classList.item('0'); });
+            T('ws', function () {
+                try { d.classList.add('x y'); return 'noThrow'; } catch (e) { return 'threw'; }
+            });
+            T('empty', function () {
+                try { d.classList.add(''); return 'noThrow'; } catch (e) { return 'threw'; }
+            });
+            T('toggleOn', function () { return d.classList.toggle('q'); });
+            T('toggleOff', function () { return d.classList.toggle('q'); });
+            T('getAttr', function () { d.classList.add('zz'); return d.getAttribute('class'); });
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "addNum=a b 1 itemFrac=b itemStr=a ws=threw empty=threw \
+             toggleOn=true toggleOff=false getAttr=a b 1 zz",
+            "by-id classList must coerce args, reject bad tokens, ToUint32 \
+             its index, support toggle, and keep getAttribute('class') in step"
+        );
+    }
+
+    /// `toggle(token, force)` must honour the optional boolean (round-3 S2):
+    /// the sibling createElement implementation does, and without it
+    /// `toggle('x', true)` on a PRESENT token removed it and returned false.
+    #[test]
+    fn by_id_toggle_honours_the_force_argument() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('addAbsent=' + d.classList.toggle('y', true));
+            r.push('has1=' + d.classList.contains('y'));
+            r.push('addPresent=' + d.classList.toggle('y', true));
+            r.push('has2=' + d.classList.contains('y'));
+            r.push('remPresent=' + d.classList.toggle('y', false));
+            r.push('has3=' + d.classList.contains('y'));
+            r.push('flip1=' + d.classList.toggle('z'));
+            r.push('flip2=' + d.classList.toggle('z'));
+            r.push('cn=' + d.className);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "addAbsent=true has1=true addPresent=true has2=true \
+             remPresent=false has3=false flip1=true flip2=false cn=a b",
+            "toggle must honour `force` (true keeps/adds, false removes) and \
+             still flip when it is omitted"
         );
     }
 }
