@@ -25421,9 +25421,10 @@ mod childnodes_snapshot_sync_tests {
 #[cfg(test)]
 mod insertbefore_move_tests {
     //! PR #122 (c7): insertBefore on a child ALREADY in the mirror used to
-    //! DUPLICATE it (bare splice, no removal) — [b, a, b] after
-    //! `d.insertBefore(b, a)`. DOM move semantics: remove from the old slot
-    //! first, shift the anchor, insert at the anchor.
+    //! DUPLICATE it (bare splice, no removal) — on [b, i, u],
+    //! `d.insertBefore(i, b)` left [i, b, i, u] (n=4). DOM move semantics:
+    //! remove from the old slot first (shifting the anchor when the old slot
+    //! was at or before it), then insert at the anchor.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
