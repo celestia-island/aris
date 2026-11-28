@@ -80,6 +80,9 @@ struct ListenerEntry {
     /// the lookup key and as the `this` for the call, so an ancestor's
     /// handler sees its own node, not the click target (DOM currentTarget).
     node_id: u64,
+    /// `addEventListener(..., true)` / `{capture: true}`: run in the CAPTURE
+    /// phase (root → target) instead of the bubble phase (target → root).
+    capture: bool,
 }
 
 /// A persistent JS runtime bound to one document.
@@ -194,6 +197,7 @@ enum ListenerAction {
         name: String,
         event_type: String,
         handler: JsValue,
+        capture: bool,
     },
     Remove {
         node_id: u64,
@@ -495,12 +499,12 @@ impl JsRuntime {
         // `document.addEventListener('click', fn)` never fired on a real
         // click (L940 follow-up).
         //
-        // Phase note: only the BUBBLE phase exists here. A handler registered
-        // with `capture: true` is dispatched at its bubble position (target
-        // first, then outward), not before the target — DOM would run it in
-        // the capture phase. `capture` is not read anywhere in this runtime;
-        // implementing real capture/`stopPropagation` is a separate item
-        // (L940), not a regression introduced by this walk.
+        // PHASES (PR #125): both are now implemented. The walk collects the
+        // ancestor chain target→root, then dispatches
+        //   capture: root → target   (capture:true entries)
+        //   bubble:  target → root   (capture:false entries)
+        // which is DOM's ordering. Previously `capture` was ignored and every
+        // handler ran at its bubble position (L940: "capture: true 落在冒泡位").
         // Mint a click event object for the walk: handlers can call
         // stopPropagation / stopImmediatePropagation on it (previously no
         // event argument was passed at all, so a handler could neither see
@@ -511,12 +515,15 @@ impl JsRuntime {
         // stopPropagation; later entries on other nodes are skipped.
         let mut stop_node: Option<u64> = None;
         let click_event_value = JsValue::from(click_event);
-        let mut entries: Vec<ListenerEntry> = Vec::new();
+        // Collect the chain target→root ONCE, then split by phase. Ordering
+        // inside a node preserves registration order (DOM); the cross-node
+        // order is reversed for capture and kept for bubble.
+        let mut chain: Vec<ListenerEntry> = Vec::new();
         {
             let mut cur = Some(blitz_traits::NodeId::from_u64(node_id));
             while let Some(id) = cur {
                 if let Some(list) = self.listeners.get(&id.as_u64()) {
-                    entries.extend(
+                    chain.extend(
                         list.iter()
                             .filter(|e| e.event_type.is_empty() || e.event_type == "click")
                             .cloned(),
@@ -525,6 +532,31 @@ impl JsRuntime {
                 cur = doc.get_node(id).and_then(|n| n.parent);
             }
         }
+        let entries: Vec<ListenerEntry> = {
+            // Split the chain into per-node runs (target→root), then emit
+            // capture runs in REVERSE node order (root→target) followed by
+            // the bubble runs in target→root. Within a node, registration
+            // order is preserved for both phases (DOM).
+            let mut runs: Vec<Vec<ListenerEntry>> = Vec::new();
+            let mut i = 0usize;
+            while i < chain.len() {
+                let nid = chain[i].node_id;
+                let mut j = i;
+                while j < chain.len() && chain[j].node_id == nid {
+                    j += 1;
+                }
+                runs.push(chain[i..j].to_vec());
+                i = j;
+            }
+            let mut out: Vec<ListenerEntry> = Vec::new();
+            for run in runs.iter().rev() {
+                out.extend(run.iter().filter(|e| e.capture).cloned());
+            }
+            for run in runs.iter() {
+                out.extend(run.iter().filter(|e| !e.capture).cloned());
+            }
+            out
+        };
         if entries.is_empty() {
             // Even with no node-level listener the document may have one.
             // Mint the same click event object (round-2 of PR #111).
@@ -1019,11 +1051,13 @@ impl JsRuntime {
                     name,
                     event_type,
                     handler,
+                    capture,
                 } => {
                     let node_id = *node_id;
                     let name = name.clone();
                     let event_type = event_type.clone();
                     let handler = handler.clone();
+                    let capture = *capture;
                     let handler_for_stash = handler.clone();
                     // Re-stash when an earlier removal in this window deleted
                     // the global (remove → re-add in one ticket).
@@ -1052,6 +1086,7 @@ impl JsRuntime {
                             event_type: event_type.clone(),
                             name: name.clone(),
                             node_id,
+                            capture,
                         });
                     }
                     {
@@ -14831,6 +14866,7 @@ fn make_element_handle(
                             name,
                             event_type: ty,
                             handler,
+                            ..
                         } if *node_id == nid && ty == &event_type && ident(handler) => {
                             live.push(name.clone());
                         }
@@ -14991,11 +15027,29 @@ fn make_element_handle(
                     }
                 };
                 let name = format!("__aris_listener_{nid}_{event_type}_{seq}");
+                // Phase flag: `addEventListener(type, fn, true)` or
+                // `{capture: true}` (PR #125). Previously `capture` was not
+                // read anywhere, so every handler ran in the bubble walk.
+                let capture = args
+                    .get(2)
+                    .map(|v| {
+                        v.as_boolean().unwrap_or_else(|| {
+                            v.as_object()
+                                .and_then(|o| {
+                                    o.get(boa_engine::js_string!("capture"), ctx)
+                                        .ok()
+                                        .and_then(|c| c.as_boolean())
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
                 b.borrow_mut().listener_actions.push(ListenerAction::Add {
                     node_id: nid,
                     name: name.clone(),
                     event_type: event_type.clone(),
                     handler: handler.clone(),
+                    capture,
                 });
                 let _ = ctx.global_object().insert_property(
                     boa_engine::js_string!(name),
@@ -15252,6 +15306,7 @@ fn make_element_handle(
                                     name,
                                     event_type: ty,
                                     handler,
+                                    ..
                                 } if *node_id == nid
                                     && ty == &event_type
                                     && match (&handler_obj, handler.as_object()) {
@@ -25681,6 +25736,90 @@ mod append_move_tests {
             out, "n0=3 n1=3 lc=true moved=true seq=true/true/true n2=4 lc2=true",
             "appendChild must MOVE an existing child to the end (no duplicate) \
              and still append fresh children"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capture_phase_tests {
+    //! L940: `capture: true` was ignored — every handler ran at its BUBBLE
+    //! position, so an ancestor's capture listener fired AFTER the target's
+    //! bubble listener. DOM ordering is capture root→target, then bubble
+    //! target→root.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn click_host_and_read(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="host"><div id="btn">B</div></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        let btn = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("btn"))
+            .map(|(i, _)| i.as_u64())
+            .expect("missing #btn");
+        rt.fire_click(&mut doc, btn);
+        rt.bind_and_run(
+            &mut doc,
+            r#"document.getElementById('out').setText(window.__log.join(','));"#,
+        );
+        out_of(&doc)
+    }
+
+    #[test]
+    fn capture_runs_root_to_target_then_bubble_target_to_root() {
+        let out = click_host_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            host.addEventListener('click', function () { log.push('host-cap'); }, true);
+            host.addEventListener('click', function () { log.push('host-bub'); }, false);
+            btn.addEventListener('click', function () { log.push('btn-bub'); }, false);
+            btn.addEventListener('click', function () { log.push('btn-cap'); }, true);
+        "#,
+        );
+        assert_eq!(
+            out, "host-cap,btn-cap,btn-bub,host-bub",
+            "DOM order: capture root→target, then bubble target→root"
+        );
+    }
+
+    /// `{capture: true}` in the options object works the same way.
+    #[test]
+    fn capture_option_object_is_read() {
+        let out = click_host_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            host.addEventListener('click', function () { log.push('h-cap'); }, { capture: true });
+            btn.addEventListener('click', function () { log.push('b-bub'); }, { capture: false });
+        "#,
+        );
+        assert_eq!(
+            out, "h-cap,b-bub",
+            "the options-object form of capture must be honoured too"
         );
     }
 }
