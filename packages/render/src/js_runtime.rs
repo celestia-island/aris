@@ -2310,9 +2310,15 @@ fn populate_props(
     // element_child_ids the `children` array uses (L940 ⑤: both were
     // hardcoded null). Stub objects carrying `_arisId`, matching the
     // children-entry style; null when the node has no element children.
-    // (A cached_element_handle here would recurse populate_props ->
-    // cached_element_handle down the subtree — stack overflow on cyclic
-    // snapshot data; the round-1 attempt aborted on exactly that.)
+    // Round-2 S2 correction of this comment: a cached_element_handle here
+    // would NOT recurse unboundedly — the element_handle_cache terminates
+    // the recursion in one frame (the earlier stack overflow came from
+    // `make_element_handle` on cyclic snapshot data, not from the cache).
+    // Stubs are kept for consistency with the `children` entries; upgrading
+    // them to full cached handles is the recorded handle-model refactor.
+    // KNOWN LIMIT: the stub is NOT a live element — no DOM surface, not
+    // identical to `children[0]`, stale after mutation (shared with
+    // `children`, pre-existing).
     let mk_elem_stub = |nid: u64| {
         let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
         let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(nid)));
@@ -25290,22 +25296,30 @@ mod first_last_element_child_tests {
     fn first_and_last_element_child_derive_from_the_snapshot() {
         let out = run(r#"
             var d = document.getElementById('d');
+            var b = document.getElementById('b');
+            var i = document.getElementById('i');
             var r = [];
-            // Stubs carry `_arisId` (children-entry style — bare stubs
-            // without DOM methods are the recorded family limitation).
-            r.push('fec=' + (d.firstElementChild && d.firstElementChild._arisId !== undefined));
-            r.push('lec=' + (d.lastElementChild && d.lastElementChild._arisId !== undefined));
+            // Round-2 S1: IDENTITY via getElementById cross-reference —
+            // `!== undefined` + `first !== last` let a stub pointing at a
+            // nonexistent node pass (R2's mutant-C with fabricated ids
+            // 12345/99999 was green under that weak form).
+            r.push('fecId=' + (d.firstElementChild._arisId === b._arisId));
+            r.push('lecId=' + (d.lastElementChild._arisId === i._arisId));
             r.push('diff=' + (d.firstElementChild._arisId !== d.lastElementChild._arisId));
             r.push('count=' + d.childElementCount);
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
-            out, "fec=true lec=true diff=true count=2",
-            "first/lastElementChild must derive from the element children"
+            out, "fecId=true lecId=true diff=true count=2",
+            "first/lastElementChild must derive by identity with the tree"
         );
     }
 
-    /// A node with NO element children (text only) yields null.
+    /// Pins the ELSE-branch contract: a node with no element children
+    /// yields null. (Round-2 S1 honestly notes: this fixture cannot detect
+    /// the recorded null-install regression — that is test 1's job. What it
+    /// DOES catch is the inverse mutation, a stub emitted even when
+    /// element_child_ids is empty.)
     #[test]
     fn text_only_node_yields_null_element_children() {
         let out = run(r#"
