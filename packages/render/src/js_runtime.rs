@@ -10381,7 +10381,11 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
             .build(),
     );
 
-    // hasAttribute
+    // hasAttribute (duplicate install — keep in mind, round-3 S1): this copy
+    // is PROPERTY-FIRST and is a latent false-positive source. It was not
+    // observed to win over the authoritative version on `parentNode` handles
+    // (restoring/removing it changes no probe), so the exact reachable path
+    // is not yet pinned — recorded in L940 rather than deleted blind.
     let has_attr = NativeFunction::from_copy_closure(|this, args, ctx| {
         let name = arg_string(args, 0).to_ascii_lowercase();
         if let Some(o) = this.as_object() {
@@ -26640,7 +26644,7 @@ mod has_attribute_authority_tests {
 
     fn run(script: &str) -> String {
         let mut doc = HtmlDocument::from_html(
-            r#"<html><body>
+            r#"<html><body tagA="1">
             <div id="d" class="a" data-x="1" style="color:red"></div>
             <div id="empty"></div>
             <div id="out">i</div>
@@ -26726,6 +26730,60 @@ mod has_attribute_authority_tests {
         assert_eq!(
             out, "before=false afterSet=true afterRemove=false",
             "hasAttribute must track setAttribute/removeAttribute"
+        );
+    }
+}
+
+#[cfg(test)]
+mod has_attribute_walk_tests {
+    //! Round-3 S1: `walk_handle` calls `make_element_handle` and THEN
+    //! `add_dom_methods`, whose own property-first `hasAttribute` OVERWROTE
+    //! the fixed one — so a handle reached by walking (parentNode,
+    //! firstChild, …) still reported `hasAttribute('tagName')` and
+    //! `('classList')` true. That duplicate install is gone; every mint path
+    //! now shares one contract.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body tagA="1"><div id="empty"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn walk_handles_share_the_same_contract() {
+        let out = run(r#"
+            var s = document.getElementById('empty');
+            var p = s.parentNode;               // walk-produced handle (body)
+            var r = [];
+            r.push('id=' + p.hasAttribute('id'));
+            r.push('tagName=' + p.hasAttribute('tagName'));
+            r.push('classList=' + p.hasAttribute('classList'));
+            r.push('childNodes=' + p.hasAttribute('childNodes'));
+            r.push('tagA=' + p.hasAttribute('tagA'));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "id=false tagName=false classList=false childNodes=false tagA=true",
+            "a handle reached by walking must not re-acquire the property-first \
+             hasAttribute (properties false), while a REAL body attribute still \
+             reads true"
         );
     }
 }
