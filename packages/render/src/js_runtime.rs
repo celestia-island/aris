@@ -439,7 +439,7 @@ impl JsRuntime {
             match self.ctx.eval(Source::from_bytes(script_src)) {
                 Ok(_v) => {}
                 Err(e) => {
-                    eprintln!("[aris-js] eval error: {}", e.to_string());
+                    eprintln!("[aris-js] eval error: {}", e);
                 }
             }
         }
@@ -714,7 +714,7 @@ impl JsRuntime {
         // separately at the end of the bubble path. stopPropagation halts the
         // bubble here (DOM: the document is the last bubble target).
         if !stop_propagation {
-            self.dispatch_document_click(&click_event_value.into(), false);
+            self.dispatch_document_click(&click_event_value, false);
         } else {
             self.apply_ops(doc);
             self.harvest_listeners();
@@ -908,7 +908,11 @@ impl JsRuntime {
             let Some(f) = cb.as_object() else { continue };
             // DOM: function or object with `handleEvent`.
             if f.is_callable() {
-                let _ = f.call(&this_val, &[click_event_value.clone()], &mut self.ctx);
+                let _ = f.call(
+                    &this_val,
+                    std::slice::from_ref(click_event_value),
+                    &mut self.ctx,
+                );
             } else if let Ok(h) = f.get(boa_engine::js_string!("handleEvent"), &mut self.ctx)
                 && let Some(hf) = h.as_object()
                 && hf.is_callable()
@@ -916,7 +920,11 @@ impl JsRuntime {
                 // DOM: inside `handleEvent`, `this` is the listener object
                 // (not the document).
                 let listener = JsValue::from(f.clone());
-                let _ = hf.call(&listener, &[click_event_value.clone()], &mut self.ctx);
+                let _ = hf.call(
+                    &listener,
+                    std::slice::from_ref(click_event_value),
+                    &mut self.ctx,
+                );
             }
             // stopImmediatePropagation halts the remaining document listeners
             // (round-2 S1 of PR #111: document listeners could neither see
@@ -1264,24 +1272,23 @@ impl JsRuntime {
             handle.into()
         };
 
-        if let Some(nid) = html_id {
-            if let Some(s) = snapshot.get(&nid) {
-                let handle = mk(nid, s, &mut self.ctx);
-                let _ =
-                    doc_obj.insert_property(boa_engine::js_string!("documentElement"), pd(handle));
-            }
+        if let Some(nid) = html_id
+            && let Some(s) = snapshot.get(&nid)
+        {
+            let handle = mk(nid, s, &mut self.ctx);
+            let _ = doc_obj.insert_property(boa_engine::js_string!("documentElement"), pd(handle));
         }
-        if let Some(nid) = head_id {
-            if let Some(s) = snapshot.get(&nid) {
-                let handle = mk(nid, s, &mut self.ctx);
-                let _ = doc_obj.insert_property(boa_engine::js_string!("head"), pd(handle));
-            }
+        if let Some(nid) = head_id
+            && let Some(s) = snapshot.get(&nid)
+        {
+            let handle = mk(nid, s, &mut self.ctx);
+            let _ = doc_obj.insert_property(boa_engine::js_string!("head"), pd(handle));
         }
-        if let Some(nid) = body_id {
-            if let Some(s) = snapshot.get(&nid) {
-                let handle = mk(nid, s, &mut self.ctx);
-                let _ = doc_obj.insert_property(boa_engine::js_string!("body"), pd(handle));
-            }
+        if let Some(nid) = body_id
+            && let Some(s) = snapshot.get(&nid)
+        {
+            let handle = mk(nid, s, &mut self.ctx);
+            let _ = doc_obj.insert_property(boa_engine::js_string!("body"), pd(handle));
         }
         // The re-installed documentElement/head/body handles (and everything
         // else on the document object) must stay non-enumerable — sweep the
@@ -1941,10 +1948,10 @@ fn materialize_pending(
     pending_id: u32,
 ) -> Option<u64> {
     // Already materialized in this run: reuse (a repeat insert MOVES).
-    if let Some(nid) = already {
-        if node_is_live(doc, nid) {
-            return Some(nid);
-        }
+    if let Some(nid) = already
+        && node_is_live(doc, nid)
+    {
+        return Some(nid);
     }
     let (tag, text, attrs) = pending.get(&pending_id)?;
     let attrs_vec = attrs
@@ -2014,14 +2021,11 @@ fn set_element_prototype(handle: &JsObject, tag: &str, ctx: &mut Context) {
     if let Ok(ctor_val) = ctx
         .global_object()
         .get(boa_engine::js_string!(ctor_name), ctx)
+        && let Some(ctor_obj) = ctor_val.as_object()
+        && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+        && let Some(proto) = proto_val.as_object()
     {
-        if let Some(ctor_obj) = ctor_val.as_object() {
-            if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                if let Some(proto) = proto_val.as_object() {
-                    let _ = handle.set_prototype(Some(proto));
-                }
-            }
-        }
+        let _ = handle.set_prototype(Some(proto));
     }
 }
 
@@ -2575,10 +2579,7 @@ fn walk_handle(nid: u64, bridge: &Gc<GcRefCell<Bridge>>, ctx: &mut Context) -> O
             };
             let _ =
                 handle.insert_property(boa_engine::js_string!("parentNode"), pd(parent.clone()));
-            let _ = handle.insert_property(
-                boa_engine::js_string!("parentElement"),
-                pd(JsValue::from(parent)),
-            );
+            let _ = handle.insert_property(boa_engine::js_string!("parentElement"), pd(parent));
         } else {
             let _ =
                 handle.insert_property(boa_engine::js_string!("parentNode"), pd(JsValue::null()));
@@ -2730,36 +2731,37 @@ fn clone_node_js(src: Option<&JsObject>, deep: bool, ctx: &mut Context) -> JsRes
             Err(_) => continue,
         };
         // If deep and this is childNodes, recurse.
-        if deep && (key_str.contains("childNodes") || key_str.contains("children")) {
-            if let Some(arr) = val.as_object() {
-                let new_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-                let arr_keys = arr.own_property_keys(ctx).unwrap_or_default();
-                // Copy each entry under the SAME numeric key it had, and carry
-                // `length` across explicitly: `length` is a number, so the
-                // object-only filter below silently dropped it, leaving a clone
-                // whose `childNodes.length` was `undefined` and whose
-                // `hasChildNodes()` therefore reported false for a node that
-                // demonstrably had children (round-4 S1).
-                for ak in arr_keys.iter() {
-                    let Ok(child_val) = arr.get(ak.clone(), ctx) else {
-                        continue;
-                    };
-                    if let Some(child_obj) = child_val.as_object() {
-                        let child_clone = clone_node_js(Some(&child_obj), true, ctx)?;
-                        let _ = new_arr.insert_property(ak.clone(), pd(child_clone));
-                    }
+        if deep
+            && (key_str.contains("childNodes") || key_str.contains("children"))
+            && let Some(arr) = val.as_object()
+        {
+            let new_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+            let arr_keys = arr.own_property_keys(ctx).unwrap_or_default();
+            // Copy each entry under the SAME numeric key it had, and carry
+            // `length` across explicitly: `length` is a number, so the
+            // object-only filter below silently dropped it, leaving a clone
+            // whose `childNodes.length` was `undefined` and whose
+            // `hasChildNodes()` therefore reported false for a node that
+            // demonstrably had children (round-4 S1).
+            for ak in arr_keys.iter() {
+                let Ok(child_val) = arr.get(ak.clone(), ctx) else {
+                    continue;
+                };
+                if let Some(child_obj) = child_val.as_object() {
+                    let child_clone = clone_node_js(Some(&child_obj), true, ctx)?;
+                    let _ = new_arr.insert_property(ak.clone(), pd(child_clone));
                 }
-                if let Ok(len_val) = arr.get(boa_engine::js_string!("length"), ctx)
-                    && let Some(len) = len_val.as_number()
-                {
-                    let _ = new_arr.insert_property(
-                        boa_engine::js_string!("length"),
-                        pd(JsValue::from(len as u32)),
-                    );
-                }
-                let _ = clone.insert_property(key, pd(new_arr.into()));
-                continue;
             }
+            if let Ok(len_val) = arr.get(boa_engine::js_string!("length"), ctx)
+                && let Some(len) = len_val.as_number()
+            {
+                let _ = new_arr.insert_property(
+                    boa_engine::js_string!("length"),
+                    pd(JsValue::from(len as u32)),
+                );
+            }
+            let _ = clone.insert_property(key, pd(new_arr.into()));
+            continue;
         }
         // Functions are shared (not cloned).
         if val.as_object().is_some_and(|o| o.is_callable()) {
@@ -4050,11 +4052,10 @@ fn install_dom_globals(ctx: &mut Context) {
                 .get(boa_engine::js_string!("Range"), ctx)
                 .ok();
             let ctor_obj = range_ctor.as_ref().and_then(|v| v.as_object());
-            if let Some(ctor) = ctor_obj {
-                match ctor.construct(&[], None, ctx) {
-                    Ok(v) => return Ok(v.into()),
-                    Err(_) => {}
-                }
+            if let Some(ctor) = ctor_obj
+                && let Ok(v) = ctor.construct(&[], None, ctx)
+            {
+                return Ok(v.into());
             }
             Ok(JsValue::null())
         });
@@ -4446,14 +4447,11 @@ fn install_dom_globals(ctx: &mut Context) {
         if let Ok(ctor_val) = ctx
             .global_object()
             .get(boa_engine::js_string!("Document"), ctx)
+            && let Some(ctor_obj) = ctor_val.as_object()
+            && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(proto) = proto_val.as_object()
         {
-            if let Some(ctor_obj) = ctor_val.as_object() {
-                if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(proto) = proto_val.as_object() {
-                        let _ = d.set_prototype(Some(proto));
-                    }
-                }
-            }
+            let _ = d.set_prototype(Some(proto));
         }
         // append/prepend (ParentNode interface).
         let doc_ref_app = d.clone();
@@ -4509,10 +4507,11 @@ fn install_dom_globals(ctx: &mut Context) {
             )),
         );
         // Handle doctype argument (3rd arg) — set as doctype property.
-        if let Some(dt) = args.get(2) {
-            if !dt.is_null() && !dt.is_undefined() {
-                let _ = d.insert_property(boa_engine::js_string!("doctype"), pd2(dt.clone()));
-            }
+        if let Some(dt) = args.get(2)
+            && !dt.is_null()
+            && !dt.is_undefined()
+        {
+            let _ = d.insert_property(boa_engine::js_string!("doctype"), pd2(dt.clone()));
         }
         Ok(d.into())
     });
@@ -4662,16 +4661,11 @@ fn install_dom_globals(ctx: &mut Context) {
                 if let Ok(ctor_val) = ctx
                     .global_object()
                     .get(boa_engine::js_string!("DocumentType"), ctx)
+                    && let Some(ctor_obj) = ctor_val.as_object()
+                    && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                    && let Some(proto) = proto_val.as_object()
                 {
-                    if let Some(ctor_obj) = ctor_val.as_object() {
-                        if let Ok(proto_val) =
-                            ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
-                        {
-                            if let Some(proto) = proto_val.as_object() {
-                                let _ = dt.set_prototype(Some(proto));
-                            }
-                        }
-                    }
+                    let _ = dt.set_prototype(Some(proto));
                 }
                 Ok(dt.into())
             },
@@ -4961,7 +4955,7 @@ fn install_dom_globals(ctx: &mut Context) {
             });
             let df_tc_set = NativeFunction::from_copy_closure(|this, args, ctx| {
                 if let Some(o) = this.as_object() {
-                    let val = args.first().map(|v| v.clone()).unwrap_or(JsValue::null());
+                    let val = args.first().cloned().unwrap_or(JsValue::null());
                     let s = if val.is_null() {
                         String::new()
                     } else {
@@ -5016,16 +5010,11 @@ fn install_dom_globals(ctx: &mut Context) {
                         );
                         if let Ok(text_ctor) =
                             ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+                            && let Some(tc) = text_ctor.as_object()
+                            && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
+                            && let Some(proto) = proto_val.as_object()
                         {
-                            if let Some(tc) = text_ctor.as_object() {
-                                if let Ok(proto_val) =
-                                    tc.get(boa_engine::js_string!("prototype"), ctx)
-                                {
-                                    if let Some(proto) = proto_val.as_object() {
-                                        let _ = text_node.set_prototype(Some(proto));
-                                    }
-                                }
-                            }
+                            let _ = text_node.set_prototype(Some(proto));
                         }
                         let new_arr = new_array(ctx);
                         let _ = new_arr.push(JsValue::from(text_node), ctx);
@@ -5052,48 +5041,45 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // firstChild/lastChild/childNodes as accessors on _children.
             let fc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if let Some(ca) = cv.as_object() {
-                            let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
-                            if v.is_undefined() {
-                                return Ok(JsValue::null());
-                            }
-                            return Ok(v);
-                        }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                {
+                    let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
+                    if v.is_undefined() {
+                        return Ok(JsValue::null());
                     }
+                    return Ok(v);
                 }
                 Ok(JsValue::null())
             });
             let cn_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if cv.is_object() {
-                            return Ok(cv);
-                        }
-                    }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && cv.is_object()
+                {
+                    return Ok(cv);
                 }
                 Ok(JsValue::from(new_array(ctx)))
             });
             let lc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if let Some(ca) = cv.as_object() {
-                            let len = ca
-                                .get(boa_engine::js_string!("length"), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            if len == 0 {
-                                return Ok(JsValue::null());
-                            }
-                            let v = ca.get(len - 1, ctx).unwrap_or(JsValue::null());
-                            if v.is_undefined() {
-                                return Ok(JsValue::null());
-                            }
-                            return Ok(v);
-                        }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                {
+                    let len = ca
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    if len == 0 {
+                        return Ok(JsValue::null());
                     }
+                    let v = ca.get(len - 1, ctx).unwrap_or(JsValue::null());
+                    if v.is_undefined() {
+                        return Ok(JsValue::null());
+                    }
+                    return Ok(v);
                 }
                 Ok(JsValue::null())
             });
@@ -5131,14 +5117,11 @@ fn install_dom_globals(ctx: &mut Context) {
             if let Ok(ctor_val) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("DocumentFragment"), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
             {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = df.set_prototype(Some(proto));
-                        }
-                    }
-                }
+                let _ = df.set_prototype(Some(proto));
             }
             add_dom_methods(&df, ctx);
             Ok(df.into())
@@ -5249,28 +5232,26 @@ fn install_dom_globals(ctx: &mut Context) {
                 );
                 // Register in __active_ranges: clear first, then push (only track current range).
                 let global = ctx.global_object();
-                if let Ok(ar) = global.get(boa_engine::js_string!("__active_ranges"), ctx) {
-                    if let Some(arr) = ar.as_object() {
-                        // Clear first.
-                        if let Ok(clear_val) = arr.get(boa_engine::js_string!("clear"), ctx) {
-                            if let Some(clear_fn) = clear_val.as_object() {
-                                if clear_fn.is_callable() {
-                                    let _ = clear_fn.call(&JsValue::from(arr.clone()), &[], ctx);
-                                }
-                            }
-                        }
-                        // Then push.
-                        if let Ok(push_val) = arr.get(boa_engine::js_string!("push"), ctx) {
-                            if let Some(push_fn) = push_val.as_object() {
-                                if push_fn.is_callable() {
-                                    let _ = push_fn.call(
-                                        &JsValue::from(arr.clone()),
-                                        &[JsValue::from(r.clone())],
-                                        ctx,
-                                    );
-                                }
-                            }
-                        }
+                if let Ok(ar) = global.get(boa_engine::js_string!("__active_ranges"), ctx)
+                    && let Some(arr) = ar.as_object()
+                {
+                    // Clear first.
+                    if let Ok(clear_val) = arr.get(boa_engine::js_string!("clear"), ctx)
+                        && let Some(clear_fn) = clear_val.as_object()
+                        && clear_fn.is_callable()
+                    {
+                        let _ = clear_fn.call(&JsValue::from(arr.clone()), &[], ctx);
+                    }
+                    // Then push.
+                    if let Ok(push_val) = arr.get(boa_engine::js_string!("push"), ctx)
+                        && let Some(push_fn) = push_val.as_object()
+                        && push_fn.is_callable()
+                    {
+                        let _ = push_fn.call(
+                            &JsValue::from(arr.clone()),
+                            &[JsValue::from(r.clone())],
+                            ctx,
+                        );
                     }
                 }
                 Ok(r.into())
@@ -5355,14 +5336,11 @@ fn install_dom_globals(ctx: &mut Context) {
         if let Ok(ctor_val) = ctx
             .global_object()
             .get(boa_engine::js_string!("DocumentType"), ctx)
+            && let Some(ctor_obj) = ctor_val.as_object()
+            && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(proto) = proto_val.as_object()
         {
-            if let Some(ctor_obj) = ctor_val.as_object() {
-                if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(proto) = proto_val.as_object() {
-                        let _ = d.set_prototype(Some(proto));
-                    }
-                }
-            }
+            let _ = d.set_prototype(Some(proto));
         }
         Ok(d.into())
     });
@@ -5448,14 +5426,14 @@ fn install_dom_globals(ctx: &mut Context) {
             // returns a new Text node with the second half.
             let split_text = NativeFunction::from_copy_closure(|this, args, ctx| {
                 let offset = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 let len = units.len() as u32;
                 if offset > len {
                     return throw_index_size(ctx);
                 }
                 let first: Vec<u16> = units[..offset as usize].to_vec();
                 let second: Vec<u16> = units[offset as usize..].to_vec();
-                write_data_utf16(&this, &first, ctx);
+                write_data_utf16(this, &first, ctx);
                 // Create a new Text node with the second half.
                 let new_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
                 let pd = |val: JsValue| {
@@ -5505,7 +5483,7 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // wholeText — returns the concatenation of all adjacent text nodes (simplified: just data).
             let whole_text = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let _ = obj.insert_property(
@@ -5516,7 +5494,7 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // nodeValue as accessor: getter returns _data, setter updates _data.
             let nv_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let nv_set = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -5529,7 +5507,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     None => String::new(),
                 };
                 let units: Vec<u16> = val.encode_utf16().collect();
-                write_data_utf16(&this, &units, ctx);
+                write_data_utf16(this, &units, ctx);
                 Ok(JsValue::undefined())
             });
             let nv_get_fn =
@@ -5547,7 +5525,7 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // data as accessor (same get/set as nodeValue).
             let data_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let data_set = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -5560,7 +5538,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     None => String::new(),
                 };
                 let units: Vec<u16> = val.encode_utf16().collect();
-                write_data_utf16(&this, &units, ctx);
+                write_data_utf16(this, &units, ctx);
                 Ok(JsValue::undefined())
             });
             let dg_fn =
@@ -5578,7 +5556,7 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // textContent as accessor (same get/set as data/nodeValue).
             let tc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let tc_set = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -5591,7 +5569,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     None => String::new(),
                 };
                 let units: Vec<u16> = val.encode_utf16().collect();
-                write_data_utf16(&this, &units, ctx);
+                write_data_utf16(this, &units, ctx);
                 Ok(JsValue::undefined())
             });
             let tcg_fn =
@@ -5609,14 +5587,12 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // Set prototype to Text.prototype → CharacterData.prototype → Node.prototype
             // so Node constants are inherited.
-            if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx) {
-                if let Some(tc) = text_ctor.as_object() {
-                    if let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+            if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+                && let Some(tc) = text_ctor.as_object()
+                && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
+            {
+                let _ = obj.set_prototype(Some(proto));
             }
             // ownerDocument — the global document object.
             if let Ok(doc_val) = ctx
@@ -5680,7 +5656,7 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // data and nodeValue as accessors (same as Text nodes).
             let cd_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let cd_set = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -5693,7 +5669,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     None => String::new(),
                 };
                 let units: Vec<u16> = val.encode_utf16().collect();
-                write_data_utf16(&this, &units, ctx);
+                write_data_utf16(this, &units, ctx);
                 Ok(JsValue::undefined())
             });
             let cd_get_fn =
@@ -5744,14 +5720,11 @@ fn install_dom_globals(ctx: &mut Context) {
             if let Ok(ctor_val) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("Comment"), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
             {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+                let _ = obj.set_prototype(Some(proto));
             }
             // ownerDocument — the global document object.
             if let Ok(doc_val) = ctx
@@ -5827,7 +5800,7 @@ fn install_dom_globals(ctx: &mut Context) {
             });
             let df_tc_set = NativeFunction::from_copy_closure(|this, args, ctx| {
                 if let Some(o) = this.as_object() {
-                    let val = args.first().map(|v| v.clone()).unwrap_or(JsValue::null());
+                    let val = args.first().cloned().unwrap_or(JsValue::null());
                     let s = if val.is_null() {
                         String::new()
                     } else {
@@ -5881,14 +5854,11 @@ fn install_dom_globals(ctx: &mut Context) {
                         );
                         if let Ok(text_ctor) =
                             ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+                            && let Some(tc) = text_ctor.as_object()
+                            && let Ok(pv) = tc.get(boa_engine::js_string!("prototype"), ctx)
+                            && let Some(p) = pv.as_object()
                         {
-                            if let Some(tc) = text_ctor.as_object() {
-                                if let Ok(pv) = tc.get(boa_engine::js_string!("prototype"), ctx) {
-                                    if let Some(p) = pv.as_object() {
-                                        let _ = tn.set_prototype(Some(p));
-                                    }
-                                }
-                            }
+                            let _ = tn.set_prototype(Some(p));
                         }
                         let new_arr = new_array(ctx);
                         let _ = new_arr.push(JsValue::from(tn), ctx);
@@ -5915,50 +5885,47 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             // firstChild/lastChild/childNodes accessors.
             let fc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if let Some(ca) = cv.as_object() {
-                            let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
-                            if v.is_undefined() {
-                                return Ok(JsValue::null());
-                            }
-                            return Ok(v);
-                        }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                {
+                    let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
+                    if v.is_undefined() {
+                        return Ok(JsValue::null());
                     }
+                    return Ok(v);
                 }
                 Ok(JsValue::null())
             });
             let cn_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if cv.is_object() {
-                            return Ok(cv);
-                        }
-                    }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && cv.is_object()
+                {
+                    return Ok(cv);
                 }
                 Ok(JsValue::from(new_array(ctx)))
             });
             let fc_fn3 =
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), fc_get).build();
             let lc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                        if let Some(ca) = cv.as_object() {
-                            let len = ca
-                                .get(boa_engine::js_string!("length"), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            if len == 0 {
-                                return Ok(JsValue::null());
-                            }
-                            let v = ca.get(len - 1, ctx).unwrap_or(JsValue::null());
-                            if v.is_undefined() {
-                                return Ok(JsValue::null());
-                            }
-                            return Ok(v);
-                        }
+                if let Some(o) = this.as_object()
+                    && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                {
+                    let len = ca
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    if len == 0 {
+                        return Ok(JsValue::null());
                     }
+                    let v = ca.get(len - 1, ctx).unwrap_or(JsValue::null());
+                    if v.is_undefined() {
+                        return Ok(JsValue::null());
+                    }
+                    return Ok(v);
                 }
                 Ok(JsValue::null())
             });
@@ -5994,14 +5961,11 @@ fn install_dom_globals(ctx: &mut Context) {
             if let Ok(ctor_val) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("DocumentFragment"), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
             {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+                let _ = obj.set_prototype(Some(proto));
             }
             add_dom_methods(&obj, ctx);
             Ok(obj.into())
@@ -6086,7 +6050,7 @@ fn install_dom_globals(ctx: &mut Context) {
                 pd(JsValue::from(boa_engine::js_string!(data))),
             );
             let pi_data_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                let units = read_data_utf16(&this, ctx);
+                let units = read_data_utf16(this, ctx);
                 Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
             });
             let pi_data_set = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -6099,7 +6063,7 @@ fn install_dom_globals(ctx: &mut Context) {
                     None => String::new(),
                 };
                 let units: Vec<u16> = val.encode_utf16().collect();
-                write_data_utf16(&this, &units, ctx);
+                write_data_utf16(this, &units, ctx);
                 Ok(JsValue::undefined())
             });
             let pi_dg =
@@ -6226,14 +6190,12 @@ fn install_dom_globals(ctx: &mut Context) {
             let _ =
                 obj.insert_property(boa_engine::js_string!("nodeType"), pd2(JsValue::from(2u32)));
             // Set Attr.prototype as the prototype.
-            if let Ok(ctor_val) = ctx.global_object().get(boa_engine::js_string!("Attr"), ctx) {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+            if let Ok(ctor_val) = ctx.global_object().get(boa_engine::js_string!("Attr"), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
+            {
+                let _ = obj.set_prototype(Some(proto));
             }
             Ok(obj.into())
         });
@@ -6294,14 +6256,11 @@ fn install_dom_globals(ctx: &mut Context) {
             if let Ok(ctor_val) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("TreeWalker"), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
             {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+                let _ = obj.set_prototype(Some(proto));
             }
             Ok(obj.into())
         });
@@ -6408,14 +6367,12 @@ fn install_dom_globals(ctx: &mut Context) {
             let node = args.first().cloned().unwrap_or(JsValue::null());
             let deep = args.get(1).and_then(|v| v.as_boolean()).unwrap_or(false);
             // Use cloneNode on the node if available.
-            if let Some(o) = node.as_object() {
-                if let Ok(cn) = o.get(boa_engine::js_string!("cloneNode"), ctx) {
-                    if let Some(cn_fn) = cn.as_object() {
-                        if cn_fn.is_callable() {
-                            return cn_fn.call(&node, &[JsValue::from(deep)], ctx);
-                        }
-                    }
-                }
+            if let Some(o) = node.as_object()
+                && let Ok(cn) = o.get(boa_engine::js_string!("cloneNode"), ctx)
+                && let Some(cn_fn) = cn.as_object()
+                && cn_fn.is_callable()
+            {
+                return cn_fn.call(&node, &[JsValue::from(deep)], ctx);
             }
             Ok(node)
         });
@@ -6508,14 +6465,11 @@ fn install_dom_globals(ctx: &mut Context) {
             if let Ok(ctor_val) = ctx
                 .global_object()
                 .get(boa_engine::js_string!(iface_name), ctx)
+                && let Some(ctor_obj) = ctor_val.as_object()
+                && let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
             {
-                if let Some(ctor_obj) = ctor_val.as_object() {
-                    if let Ok(proto_val) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(proto) = proto_val.as_object() {
-                            let _ = obj.set_prototype(Some(proto));
-                        }
-                    }
-                }
+                let _ = obj.set_prototype(Some(proto));
             }
 
             // initEvent(type, bubbles, cancelable)
@@ -6969,7 +6923,6 @@ fn install_dom_globals(ctx: &mut Context) {
         ("ShadowRoot", 11),
     ];
     for (name, nt) in all_types {
-        let nt = nt.clone();
         let name_for_proto = name.to_string();
         let ctor_fn = NativeFunction::from_copy_closure_with_captures(
             move |this, _a, name_for_proto, ctx| {
@@ -6983,16 +6936,12 @@ fn install_dom_globals(ctx: &mut Context) {
                 if let Ok(ctor_val) = global.get(
                     boa_engine::JsString::from(name_for_proto.as_str()),
                     &mut *ctx,
-                ) {
-                    if let Some(ctor_obj) = ctor_val.as_object() {
-                        if let Ok(proto_val) =
-                            ctor_obj.get(boa_engine::js_string!("prototype"), &mut *ctx)
-                        {
-                            if let Some(proto) = proto_val.as_object() {
-                                let _ = obj.set_prototype(Some(proto));
-                            }
-                        }
-                    }
+                ) && let Some(ctor_obj) = ctor_val.as_object()
+                    && let Ok(proto_val) =
+                        ctor_obj.get(boa_engine::js_string!("prototype"), &mut *ctx)
+                    && let Some(proto) = proto_val.as_object()
+                {
+                    let _ = obj.set_prototype(Some(proto));
                 }
                 let _ =
                     obj.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(nt)));
@@ -7103,16 +7052,12 @@ fn install_dom_globals(ctx: &mut Context) {
                             let global = ctx.global_object();
                             if let Ok(elem_ctor_val) =
                                 global.get(boa_engine::js_string!("Element"), &mut *ctx)
+                                && let Some(elem_ctor) = elem_ctor_val.as_object()
+                                && let Ok(elem_proto_val) =
+                                    elem_ctor.get(boa_engine::js_string!("prototype"), &mut *ctx)
+                                && let Some(elem_proto) = elem_proto_val.as_object()
                             {
-                                if let Some(elem_ctor) = elem_ctor_val.as_object() {
-                                    if let Ok(elem_proto_val) = elem_ctor
-                                        .get(boa_engine::js_string!("prototype"), &mut *ctx)
-                                    {
-                                        if let Some(elem_proto) = elem_proto_val.as_object() {
-                                            let _ = el.set_prototype(Some(elem_proto));
-                                        }
-                                    }
-                                }
+                                let _ = el.set_prototype(Some(elem_proto));
                             }
                             add_dom_methods(&el, ctx);
                             Ok(el.into())
@@ -7538,31 +7483,31 @@ fn install_dom_globals(ctx: &mut Context) {
         );
 
         // Also add constants to the Node constructor itself (Node.ELEMENT_NODE).
-        if let Ok(node_ctor_val) = ctx.global_object().get(boa_engine::js_string!("Node"), ctx) {
-            if let Some(node_ctor) = node_ctor_val.as_object() {
-                for (name, val) in &[
-                    ("ELEMENT_NODE", 1u32),
-                    ("ATTRIBUTE_NODE", 2u32),
-                    ("TEXT_NODE", 3u32),
-                    ("CDATA_SECTION_NODE", 4u32),
-                    ("ENTITY_REFERENCE_NODE", 5u32),
-                    ("ENTITY_NODE", 6u32),
-                    ("PROCESSING_INSTRUCTION_NODE", 7u32),
-                    ("COMMENT_NODE", 8u32),
-                    ("DOCUMENT_NODE", 9u32),
-                    ("DOCUMENT_TYPE_NODE", 10u32),
-                    ("DOCUMENT_FRAGMENT_NODE", 11u32),
-                    ("NOTATION_NODE", 12u32),
-                    ("DOCUMENT_POSITION_DISCONNECTED", 0x01u32),
-                    ("DOCUMENT_POSITION_PRECEDING", 0x02u32),
-                    ("DOCUMENT_POSITION_FOLLOWING", 0x04u32),
-                    ("DOCUMENT_POSITION_CONTAINS", 0x08u32),
-                    ("DOCUMENT_POSITION_CONTAINED_BY", 0x10u32),
-                    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 0x20u32),
-                ] {
-                    let _ = node_ctor
-                        .insert_property(boa_engine::js_string!(*name), pd(JsValue::from(*val)));
-                }
+        if let Ok(node_ctor_val) = ctx.global_object().get(boa_engine::js_string!("Node"), ctx)
+            && let Some(node_ctor) = node_ctor_val.as_object()
+        {
+            for (name, val) in &[
+                ("ELEMENT_NODE", 1u32),
+                ("ATTRIBUTE_NODE", 2u32),
+                ("TEXT_NODE", 3u32),
+                ("CDATA_SECTION_NODE", 4u32),
+                ("ENTITY_REFERENCE_NODE", 5u32),
+                ("ENTITY_NODE", 6u32),
+                ("PROCESSING_INSTRUCTION_NODE", 7u32),
+                ("COMMENT_NODE", 8u32),
+                ("DOCUMENT_NODE", 9u32),
+                ("DOCUMENT_TYPE_NODE", 10u32),
+                ("DOCUMENT_FRAGMENT_NODE", 11u32),
+                ("NOTATION_NODE", 12u32),
+                ("DOCUMENT_POSITION_DISCONNECTED", 0x01u32),
+                ("DOCUMENT_POSITION_PRECEDING", 0x02u32),
+                ("DOCUMENT_POSITION_FOLLOWING", 0x04u32),
+                ("DOCUMENT_POSITION_CONTAINS", 0x08u32),
+                ("DOCUMENT_POSITION_CONTAINED_BY", 0x10u32),
+                ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 0x20u32),
+            ] {
+                let _ = node_ctor
+                    .insert_property(boa_engine::js_string!(*name), pd(JsValue::from(*val)));
             }
         }
 
@@ -7765,25 +7710,25 @@ fn install_dom_globals(ctx: &mut Context) {
         // Add hasChildNodes to Node.prototype.
         let hcn_fn = NativeFunction::from_copy_closure(|this, _args, ctx| {
             if let Some(o) = this.as_object() {
-                if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                    if let Some(ca) = cv.as_object() {
-                        let len = ca
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0);
-                        return Ok(JsValue::from(len > 0.0));
-                    }
+                if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                {
+                    let len = ca
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    return Ok(JsValue::from(len > 0.0));
                 }
-                if let Ok(cn) = o.get(boa_engine::js_string!("childNodes"), ctx) {
-                    if let Some(ca) = cn.as_object() {
-                        let len = ca
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0);
-                        return Ok(JsValue::from(len > 0.0));
-                    }
+                if let Ok(cn) = o.get(boa_engine::js_string!("childNodes"), ctx)
+                    && let Some(ca) = cn.as_object()
+                {
+                    let len = ca
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    return Ok(JsValue::from(len > 0.0));
                 }
             }
             Ok(JsValue::from(false))
@@ -7800,16 +7745,13 @@ fn install_dom_globals(ctx: &mut Context) {
 
         // Add parentElement getter to Node.prototype — returns parent if it's an Element, else null.
         let pe_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-            if let Some(o) = this.as_object() {
-                if let Ok(pn) = o.get(boa_engine::js_string!("parentNode"), ctx) {
-                    if let Some(p) = pn.as_object() {
-                        if let Ok(nt) = p.get(boa_engine::js_string!("nodeType"), ctx) {
-                            if nt.as_number().map(|n| n as u32 == 1).unwrap_or(false) {
-                                return Ok(JsValue::from(p.clone()));
-                            }
-                        }
-                    }
-                }
+            if let Some(o) = this.as_object()
+                && let Ok(pn) = o.get(boa_engine::js_string!("parentNode"), ctx)
+                && let Some(p) = pn.as_object()
+                && let Ok(nt) = p.get(boa_engine::js_string!("nodeType"), ctx)
+                && nt.as_number().map(|n| n as u32 == 1).unwrap_or(false)
+            {
+                return Ok(JsValue::from(p.clone()));
             }
             Ok(JsValue::null())
         });
@@ -7824,140 +7766,125 @@ fn install_dom_globals(ctx: &mut Context) {
 
         // Add normalize to Node.prototype — merges adjacent text nodes.
         let normalize_fn = NativeFunction::from_copy_closure(|this, _args, ctx| {
-            if let Some(o) = this.as_object() {
-                if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                    if let Some(ca) = cv.as_object() {
-                        let len = ca
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        // Merge adjacent text nodes.
-                        let pd = |v: JsValue| {
-                            boa_engine::property::PropertyDescriptor::builder()
-                                .value(v)
-                                .writable(true)
-                                .enumerable(true)
-                                .configurable(true)
-                                .build()
-                        };
-                        let mut i = 0u32;
-                        let mut new_children: Vec<JsValue> = Vec::new();
-                        while i < len {
-                            if let Ok(child) = ca.get(i, ctx) {
-                                if let Some(co) = child.as_object() {
-                                    let nt = co
-                                        .get(boa_engine::js_string!("nodeType"), ctx)
-                                        .ok()
-                                        .and_then(|v| v.as_number())
-                                        .unwrap_or(0.0)
-                                        as u32;
-                                    if nt == 3 {
-                                        // Text node — merge with following text nodes.
-                                        let mut combined = read_data_utf16(&child, ctx);
-                                        let mut j = i + 1;
-                                        while j < len {
-                                            if let Ok(next) = ca.get(j, ctx) {
-                                                if let Some(no) = next.as_object() {
-                                                    let nnt = no
-                                                        .get(
-                                                            boa_engine::js_string!("nodeType"),
-                                                            ctx,
-                                                        )
-                                                        .ok()
-                                                        .and_then(|v| v.as_number())
-                                                        .unwrap_or(0.0)
-                                                        as u32;
-                                                    if nnt == 3 {
-                                                        combined
-                                                            .extend(read_data_utf16(&next, ctx));
-                                                        j += 1;
-                                                    } else {
-                                                        break;
-                                                    }
-                                                } else {
-                                                    break;
-                                                }
+            if let Some(o) = this.as_object()
+                && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                && let Some(ca) = cv.as_object()
+            {
+                let len = ca
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                // Merge adjacent text nodes.
+                let pd = |v: JsValue| {
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(v)
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build()
+                };
+                let mut i = 0u32;
+                let mut new_children: Vec<JsValue> = Vec::new();
+                while i < len {
+                    if let Ok(child) = ca.get(i, ctx) {
+                        if let Some(co) = child.as_object() {
+                            let nt = co
+                                .get(boa_engine::js_string!("nodeType"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(0.0) as u32;
+                            if nt == 3 {
+                                // Text node — merge with following text nodes.
+                                let mut combined = read_data_utf16(&child, ctx);
+                                let mut j = i + 1;
+                                while j < len {
+                                    if let Ok(next) = ca.get(j, ctx) {
+                                        if let Some(no) = next.as_object() {
+                                            let nnt = no
+                                                .get(boa_engine::js_string!("nodeType"), ctx)
+                                                .ok()
+                                                .and_then(|v| v.as_number())
+                                                .unwrap_or(0.0)
+                                                as u32;
+                                            if nnt == 3 {
+                                                combined.extend(read_data_utf16(&next, ctx));
+                                                j += 1;
                                             } else {
                                                 break;
                                             }
+                                        } else {
+                                            break;
                                         }
-                                        if j > i + 1 {
-                                            // Create merged text node.
-                                            let tn =
-                                                boa_engine::object::JsObject::with_object_proto(
-                                                    ctx.intrinsics(),
-                                                );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("nodeType"),
-                                                pd(JsValue::from(3u32)),
-                                            );
-                                            let js_str = boa_engine::JsString::from(&combined[..]);
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("_data"),
-                                                pd(JsValue::from(js_str.clone())),
-                                            );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("data"),
-                                                pd(JsValue::from(js_str.clone())),
-                                            );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("nodeValue"),
-                                                pd(JsValue::from(js_str.clone())),
-                                            );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("textContent"),
-                                                pd(JsValue::from(js_str)),
-                                            );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("nodeName"),
-                                                pd(JsValue::from(boa_engine::js_string!("#text"))),
-                                            );
-                                            let _ = tn.insert_property(
-                                                boa_engine::js_string!("parentNode"),
-                                                pd(JsValue::from(o.clone())),
-                                            );
-                                            if let Ok(tc) = ctx
-                                                .global_object()
-                                                .get(boa_engine::js_string!("Text"), ctx)
-                                            {
-                                                if let Some(tco) = tc.as_object() {
-                                                    if let Ok(pv) = tco.get(
-                                                        boa_engine::js_string!("prototype"),
-                                                        ctx,
-                                                    ) {
-                                                        if let Some(p) = pv.as_object() {
-                                                            let _ = tn.set_prototype(Some(p));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            new_children.push(tn.into());
-                                            i = j;
-                                            continue;
-                                        }
+                                    } else {
+                                        break;
                                     }
-                                    new_children.push(child);
-                                    i += 1;
-                                } else {
-                                    i += 1;
                                 }
-                            } else {
-                                i += 1;
+                                if j > i + 1 {
+                                    // Create merged text node.
+                                    let tn = boa_engine::object::JsObject::with_object_proto(
+                                        ctx.intrinsics(),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("nodeType"),
+                                        pd(JsValue::from(3u32)),
+                                    );
+                                    let js_str = boa_engine::JsString::from(&combined[..]);
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("_data"),
+                                        pd(JsValue::from(js_str.clone())),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("data"),
+                                        pd(JsValue::from(js_str.clone())),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("nodeValue"),
+                                        pd(JsValue::from(js_str.clone())),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("textContent"),
+                                        pd(JsValue::from(js_str)),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("nodeName"),
+                                        pd(JsValue::from(boa_engine::js_string!("#text"))),
+                                    );
+                                    let _ = tn.insert_property(
+                                        boa_engine::js_string!("parentNode"),
+                                        pd(JsValue::from(o.clone())),
+                                    );
+                                    if let Ok(tc) =
+                                        ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+                                        && let Some(tco) = tc.as_object()
+                                        && let Ok(pv) =
+                                            tco.get(boa_engine::js_string!("prototype"), ctx)
+                                        && let Some(p) = pv.as_object()
+                                    {
+                                        let _ = tn.set_prototype(Some(p));
+                                    }
+                                    new_children.push(tn.into());
+                                    i = j;
+                                    continue;
+                                }
                             }
+                            new_children.push(child);
+                            i += 1;
+                        } else {
+                            i += 1;
                         }
-                        // Update _children if changes were made.
-                        if new_children.len() as u32 != len {
-                            let new_arr = new_array(ctx);
-                            for child in new_children {
-                                let _ = new_arr.push(child, ctx);
-                            }
-                            let _ = o.insert_property(
-                                boa_engine::js_string!("_children"),
-                                pd(new_arr.into()),
-                            );
-                        }
+                    } else {
+                        i += 1;
                     }
+                }
+                // Update _children if changes were made.
+                if new_children.len() as u32 != len {
+                    let new_arr = new_array(ctx);
+                    for child in new_children {
+                        let _ = new_arr.push(child, ctx);
+                    }
+                    let _ =
+                        o.insert_property(boa_engine::js_string!("_children"), pd(new_arr.into()));
                 }
             }
             Ok(JsValue::undefined())
@@ -8002,44 +7929,39 @@ fn install_dom_globals(ctx: &mut Context) {
 
         // Add lookupNamespaceURI, lookupPrefix, isDefaultNamespace to Node.prototype.
         let lookup_ns_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
-            let _prefix = args
-                .first()
-                .map(|v| {
-                    if v.is_null() || v.is_undefined() {
-                        None
-                    } else {
-                        v.as_string().map(|s| s.to_std_string_escaped())
-                    }
-                })
-                .flatten();
-            if let Some(o) = this.as_object() {
-                if let Ok(ns) = o.get(boa_engine::js_string!("namespaceURI"), ctx) {
-                    if let Some(ns_s) = ns.as_string() {
-                        let ns_str = ns_s.to_std_string_escaped();
-                        if !ns_str.is_empty() {
-                            // Walk up parentNode chain looking for namespace definition.
-                            let mut current: Option<boa_engine::JsObject> = Some(o.clone());
-                            for _ in 0..1000 {
-                                if let Some(c) = current {
-                                    if let Ok(pn) = c.get(boa_engine::js_string!("parentNode"), ctx)
-                                    {
-                                        if let Some(p) = pn.as_object() {
-                                            current = Some(p.clone());
-                                        } else if pn.is_null() {
-                                            break;
-                                        } else {
-                                            current = None;
-                                        }
-                                    } else {
-                                        current = None;
-                                    }
-                                } else {
+            let _prefix = args.first().and_then(|v| {
+                if v.is_null() || v.is_undefined() {
+                    None
+                } else {
+                    v.as_string().map(|s| s.to_std_string_escaped())
+                }
+            });
+            if let Some(o) = this.as_object()
+                && let Ok(ns) = o.get(boa_engine::js_string!("namespaceURI"), ctx)
+                && let Some(ns_s) = ns.as_string()
+            {
+                let ns_str = ns_s.to_std_string_escaped();
+                if !ns_str.is_empty() {
+                    // Walk up parentNode chain looking for namespace definition.
+                    let mut current: Option<boa_engine::JsObject> = Some(o.clone());
+                    for _ in 0..1000 {
+                        if let Some(c) = current {
+                            if let Ok(pn) = c.get(boa_engine::js_string!("parentNode"), ctx) {
+                                if let Some(p) = pn.as_object() {
+                                    current = Some(p.clone());
+                                } else if pn.is_null() {
                                     break;
+                                } else {
+                                    current = None;
                                 }
+                            } else {
+                                current = None;
                             }
-                            return Ok(JsValue::null());
+                        } else {
+                            break;
                         }
                     }
+                    return Ok(JsValue::null());
                 }
             }
             Ok(JsValue::null())
@@ -8347,17 +8269,17 @@ fn install_dom_globals(ctx: &mut Context) {
         let nl_foreach = NativeFunction::from_copy_closure(|this, args, ctx| {
             let cb = args.first().cloned().unwrap_or(JsValue::undefined());
             let this_arg = args.get(1).cloned().unwrap_or(JsValue::undefined());
-            if let (Some(o), Some(cb_fn)) = (this.as_object(), cb.as_object()) {
-                if cb_fn.is_callable() {
-                    let len = o
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        let val = o.get(i, ctx).unwrap_or(JsValue::undefined());
-                        let _ = cb_fn.call(&this_arg, &[val, JsValue::from(i), this.clone()], ctx);
-                    }
+            if let (Some(o), Some(cb_fn)) = (this.as_object(), cb.as_object())
+                && cb_fn.is_callable()
+            {
+                let len = o
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                for i in 0..len {
+                    let val = o.get(i, ctx).unwrap_or(JsValue::undefined());
+                    let _ = cb_fn.call(&this_arg, &[val, JsValue::from(i), this.clone()], ctx);
                 }
             }
             Ok(JsValue::undefined())
@@ -8484,61 +8406,60 @@ fn install_dom_globals(ctx: &mut Context) {
     if let Ok(nf_val) = ctx
         .global_object()
         .get(boa_engine::js_string!("NodeFilter"), ctx)
+        && let Some(nf) = nf_val.as_object()
     {
-        if let Some(nf) = nf_val.as_object() {
-            let _ = nf.insert_property(
-                boa_engine::js_string!("FILTER_ACCEPT"),
-                pd_const(JsValue::from(1u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("FILTER_REJECT"),
-                pd_const(JsValue::from(2u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("FILTER_SKIP"),
-                pd_const(JsValue::from(3u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_ALL"),
-                pd_const(JsValue::from(0xFFFFFFFFu32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_ELEMENT"),
-                pd_const(JsValue::from(0x1u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_ATTRIBUTE"),
-                pd_const(JsValue::from(0x2u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_TEXT"),
-                pd_const(JsValue::from(0x4u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_CDATA_SECTION"),
-                pd_const(JsValue::from(0x8u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_PROCESSING_INSTRUCTION"),
-                pd_const(JsValue::from(0x40u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_COMMENT"),
-                pd_const(JsValue::from(0x80u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_DOCUMENT"),
-                pd_const(JsValue::from(0x100u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_DOCUMENT_TYPE"),
-                pd_const(JsValue::from(0x200u32)),
-            );
-            let _ = nf.insert_property(
-                boa_engine::js_string!("SHOW_DOCUMENT_FRAGMENT"),
-                pd_const(JsValue::from(0x400u32)),
-            );
-        }
+        let _ = nf.insert_property(
+            boa_engine::js_string!("FILTER_ACCEPT"),
+            pd_const(JsValue::from(1u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("FILTER_REJECT"),
+            pd_const(JsValue::from(2u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("FILTER_SKIP"),
+            pd_const(JsValue::from(3u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_ALL"),
+            pd_const(JsValue::from(0xFFFFFFFFu32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_ELEMENT"),
+            pd_const(JsValue::from(0x1u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_ATTRIBUTE"),
+            pd_const(JsValue::from(0x2u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_TEXT"),
+            pd_const(JsValue::from(0x4u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_CDATA_SECTION"),
+            pd_const(JsValue::from(0x8u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_PROCESSING_INSTRUCTION"),
+            pd_const(JsValue::from(0x40u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_COMMENT"),
+            pd_const(JsValue::from(0x80u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_DOCUMENT"),
+            pd_const(JsValue::from(0x100u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_DOCUMENT_TYPE"),
+            pd_const(JsValue::from(0x200u32)),
+        );
+        let _ = nf.insert_property(
+            boa_engine::js_string!("SHOW_DOCUMENT_FRAGMENT"),
+            pd_const(JsValue::from(0x400u32)),
+        );
     }
 
     // ── AbortController (caniuse: 99%+) ──
@@ -8562,14 +8483,11 @@ fn install_dom_globals(ctx: &mut Context) {
         if let Ok(ctor_val) = ctx
             .global_object()
             .get(boa_engine::js_string!("AbortSignal"), ctx)
+            && let Some(ctor_obj) = ctor_val.as_object()
+            && let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(p) = pv.as_object()
         {
-            if let Some(ctor_obj) = ctor_val.as_object() {
-                if let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(p) = pv.as_object() {
-                        let _ = signal.set_prototype(Some(p));
-                    }
-                }
-            }
+            let _ = signal.set_prototype(Some(p));
         }
         // throwIfAborted() method.
         let sig_ref = signal.clone();
@@ -8609,14 +8527,11 @@ fn install_dom_globals(ctx: &mut Context) {
         if let Ok(ctor_val) = ctx
             .global_object()
             .get(boa_engine::js_string!("AbortController"), ctx)
+            && let Some(ctor_obj) = ctor_val.as_object()
+            && let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(p) = pv.as_object()
         {
-            if let Some(ctor_obj) = ctor_val.as_object() {
-                if let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(p) = pv.as_object() {
-                        let _ = obj.set_prototype(Some(p));
-                    }
-                }
-            }
+            let _ = obj.set_prototype(Some(p));
         }
         Ok(obj.into())
     });
@@ -8625,55 +8540,44 @@ fn install_dom_globals(ctx: &mut Context) {
     if let Ok(ac_val) = ctx
         .global_object()
         .get(boa_engine::js_string!("AbortController"), ctx)
+        && let Some(ac) = ac_val.as_object()
+        && let Ok(proto_val) = ac.get(boa_engine::js_string!("prototype"), ctx)
+        && let Some(proto) = proto_val.as_object()
     {
-        if let Some(ac) = ac_val.as_object() {
-            if let Ok(proto_val) = ac.get(boa_engine::js_string!("prototype"), ctx) {
-                if let Some(proto) = proto_val.as_object() {
-                    let abort_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
-                        if let Some(o) = this.as_object() {
-                            let pd = |v: JsValue| {
-                                boa_engine::property::PropertyDescriptor::builder()
-                                    .value(v)
-                                    .writable(true)
-                                    .enumerable(true)
-                                    .configurable(true)
-                                    .build()
-                            };
-                            if let Ok(sig) = o.get(boa_engine::js_string!("signal"), ctx) {
-                                if let Some(so) = sig.as_object() {
-                                    let reason =
-                                        args.first().cloned().unwrap_or(JsValue::undefined());
-                                    let _ = so.insert_property(
-                                        boa_engine::js_string!("aborted"),
-                                        pd(JsValue::from(true)),
-                                    );
-                                    let _ = so.insert_property(
-                                        boa_engine::js_string!("reason"),
-                                        pd(reason),
-                                    );
-                                }
-                            }
-                        }
-                        Ok(JsValue::undefined())
-                    });
-                    let _ = proto.insert_property(
-                        boa_engine::js_string!("abort"),
-                        boa_engine::property::PropertyDescriptor::builder()
-                            .value(
-                                boa_engine::object::FunctionObjectBuilder::new(
-                                    ctx.realm(),
-                                    abort_fn,
-                                )
-                                .build(),
-                            )
-                            .writable(true)
-                            .enumerable(true)
-                            .configurable(true)
-                            .build(),
+        let abort_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+            if let Some(o) = this.as_object() {
+                let pd = |v: JsValue| {
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(v)
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build()
+                };
+                if let Ok(sig) = o.get(boa_engine::js_string!("signal"), ctx)
+                    && let Some(so) = sig.as_object()
+                {
+                    let reason = args.first().cloned().unwrap_or(JsValue::undefined());
+                    let _ = so.insert_property(
+                        boa_engine::js_string!("aborted"),
+                        pd(JsValue::from(true)),
                     );
+                    let _ = so.insert_property(boa_engine::js_string!("reason"), pd(reason));
                 }
             }
-        }
+            Ok(JsValue::undefined())
+        });
+        let _ = proto.insert_property(
+            boa_engine::js_string!("abort"),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(
+                    boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), abort_fn).build(),
+                )
+                .writable(true)
+                .enumerable(true)
+                .configurable(true)
+                .build(),
+        );
     }
 
     // ── MutationObserver (caniuse: 97%+) ──
@@ -8836,14 +8740,11 @@ fn install_dom_globals(ctx: &mut Context) {
         if let Ok(ctor_val) = ctx
             .global_object()
             .get(boa_engine::js_string!("MutationObserver"), ctx)
+            && let Some(ctor_obj) = ctor_val.as_object()
+            && let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(p) = pv.as_object()
         {
-            if let Some(ctor_obj) = ctor_val.as_object() {
-                if let Ok(pv) = ctor_obj.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(p) = pv.as_object() {
-                        let _ = obj.set_prototype(Some(p));
-                    }
-                }
-            }
+            let _ = obj.set_prototype(Some(p));
         }
         Ok(obj.into())
     });
@@ -8852,13 +8753,12 @@ fn install_dom_globals(ctx: &mut Context) {
     // ── requestAnimationFrame / cancelAnimationFrame (caniuse: 100%) ──
     // Synchronous stub: calls callback immediately with timestamp, returns 0.
     let raf_fn = NativeFunction::from_copy_closure(|_t, args, ctx| {
-        if let Some(cb) = args.first() {
-            if let Some(cb_fn) = cb.as_object() {
-                if cb_fn.is_callable() {
-                    let ts = JsValue::from(0.0f64);
-                    let _ = cb_fn.call(&JsValue::undefined(), &[ts], ctx);
-                }
-            }
+        if let Some(cb) = args.first()
+            && let Some(cb_fn) = cb.as_object()
+            && cb_fn.is_callable()
+        {
+            let ts = JsValue::from(0.0f64);
+            let _ = cb_fn.call(&JsValue::undefined(), &[ts], ctx);
         }
         Ok(JsValue::from(0u32))
     });
@@ -8936,12 +8836,11 @@ fn install_dom_globals(ctx: &mut Context) {
 
     // ── queueMicrotask (caniuse: 97%+) ── Synchronous execution.
     let qmt_fn = NativeFunction::from_copy_closure(|_t, args, ctx| {
-        if let Some(cb) = args.first() {
-            if let Some(cb_fn) = cb.as_object() {
-                if cb_fn.is_callable() {
-                    let _ = cb_fn.call(&JsValue::undefined(), &[], ctx);
-                }
-            }
+        if let Some(cb) = args.first()
+            && let Some(cb_fn) = cb.as_object()
+            && cb_fn.is_callable()
+        {
+            let _ = cb_fn.call(&JsValue::undefined(), &[], ctx);
         }
         Ok(JsValue::undefined())
     });
@@ -9316,11 +9215,11 @@ fn install_dom_globals(ctx: &mut Context) {
 fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
     let append = NativeFunction::from_copy_closure(|this, args, ctx| {
         let v = arg_to_string(args, 0, ctx);
-        let old_len = read_data_utf16(&this, ctx).len() as u32;
+        let old_len = read_data_utf16(this, ctx).len() as u32;
         let data_len = v.encode_utf16().count() as u32;
-        let mut units = read_data_utf16(&this, ctx);
+        let mut units = read_data_utf16(this, ctx);
         units.extend(v.encode_utf16());
-        write_data_utf16(&this, &units, ctx);
+        write_data_utf16(this, &units, ctx);
         // Update Range boundary points: appendData = replaceData(oldLen, 0, data)
         if let Some(o) = this.as_object() {
             update_ranges_for_data_change(&o, old_len, 0, data_len, ctx);
@@ -9328,9 +9227,9 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
         Ok(JsValue::undefined())
     });
     let delete_d = NativeFunction::from_copy_closure(|this, args, ctx| {
-        let offset = args.first().map(|v| js_to_uint32(v)).unwrap_or(0);
-        let count = args.get(1).map(|v| js_to_uint32(v)).unwrap_or(0);
-        let mut units = read_data_utf16(&this, ctx);
+        let offset = args.first().map(js_to_uint32).unwrap_or(0);
+        let count = args.get(1).map(js_to_uint32).unwrap_or(0);
+        let mut units = read_data_utf16(this, ctx);
         let len = units.len() as u32;
         if offset > len {
             return throw_index_size(ctx);
@@ -9338,17 +9237,17 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
         let actual_count = count.min(len - offset);
         let end = (offset.saturating_add(count)).min(len) as usize;
         units.drain(offset as usize..end);
-        write_data_utf16(&this, &units, ctx);
+        write_data_utf16(this, &units, ctx);
         if let Some(o) = this.as_object() {
             update_ranges_for_data_change(&o, offset, actual_count, 0, ctx);
         }
         Ok(JsValue::undefined())
     });
     let insert_d = NativeFunction::from_copy_closure(|this, args, ctx| {
-        let offset = args.first().map(|v| js_to_uint32(v)).unwrap_or(0);
+        let offset = args.first().map(js_to_uint32).unwrap_or(0);
         let data = arg_to_string(args, 1, ctx);
         let data_len = data.encode_utf16().count() as u32;
-        let mut units = read_data_utf16(&this, ctx);
+        let mut units = read_data_utf16(this, ctx);
         let len = units.len() as u32;
         if offset > len {
             return throw_index_size(ctx);
@@ -9356,18 +9255,18 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
         let insert_units: Vec<u16> = data.encode_utf16().collect();
         let pos = offset as usize;
         units.splice(pos..pos, insert_units);
-        write_data_utf16(&this, &units, ctx);
+        write_data_utf16(this, &units, ctx);
         if let Some(o) = this.as_object() {
             update_ranges_for_data_change(&o, offset, 0, data_len, ctx);
         }
         Ok(JsValue::undefined())
     });
     let replace_d = NativeFunction::from_copy_closure(|this, args, ctx| {
-        let offset = args.first().map(|v| js_to_uint32(v)).unwrap_or(0);
-        let count = args.get(1).map(|v| js_to_uint32(v)).unwrap_or(0);
+        let offset = args.first().map(js_to_uint32).unwrap_or(0);
+        let count = args.get(1).map(js_to_uint32).unwrap_or(0);
         let data = arg_to_string(args, 2, ctx);
         let data_len = data.encode_utf16().count() as u32;
-        let mut units = read_data_utf16(&this, ctx);
+        let mut units = read_data_utf16(this, ctx);
         let len = units.len() as u32;
         if offset > len {
             return throw_index_size(ctx);
@@ -9376,7 +9275,7 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
         let end = (offset.saturating_add(count)).min(len) as usize;
         let replace_units: Vec<u16> = data.encode_utf16().collect();
         units.splice(offset as usize..end, replace_units);
-        write_data_utf16(&this, &units, ctx);
+        write_data_utf16(this, &units, ctx);
         if let Some(o) = this.as_object() {
             update_ranges_for_data_change(&o, offset, actual_count, data_len, ctx);
         }
@@ -9394,9 +9293,9 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
                 .with_message("substringData requires offset and count")
                 .into());
         }
-        let offset = args.first().map(|v| js_to_uint32(v)).unwrap_or(0);
-        let count = args.get(1).map(|v| js_to_uint32(v)).unwrap_or(0);
-        let units = read_data_utf16(&this, ctx);
+        let offset = args.first().map(js_to_uint32).unwrap_or(0);
+        let count = args.get(1).map(js_to_uint32).unwrap_or(0);
+        let units = read_data_utf16(this, ctx);
         let len = units.len() as u32;
         if offset > len {
             return throw_index_size(ctx);
@@ -9513,12 +9412,11 @@ fn build_character_data_methods() -> Vec<(&'static str, NativeFunction)> {
 fn read_data_utf16(this: &boa_engine::JsValue, ctx: &mut Context) -> Vec<u16> {
     // Only read from _data (internal store). Never read "data" directly
     // because it may be an accessor that calls this function → infinite recursion.
-    if let Some(o) = this.as_object() {
-        if let Ok(v) = o.get(boa_engine::js_string!("_data"), ctx) {
-            if let Some(s) = v.as_string() {
-                return s.iter().collect();
-            }
-        }
+    if let Some(o) = this.as_object()
+        && let Ok(v) = o.get(boa_engine::js_string!("_data"), ctx)
+        && let Some(s) = v.as_string()
+    {
+        return s.iter().collect();
     }
     Vec::new()
 }
@@ -9592,40 +9490,39 @@ fn update_ranges_for_data_change(
     // Step 1: For offset > offset && <= offset+count, set to offset.
     // Step 2: For offset > offset+count, add data_len, subtract count.
     for i in 0..len {
-        if let Ok(range_val) = ranges_arr.get(i as u32, ctx) {
-            if let Some(range) = range_val.as_object() {
-                for (container_key, offset_key) in &[
-                    (
-                        boa_engine::js_string!("startContainer"),
-                        boa_engine::js_string!("startOffset"),
-                    ),
-                    (
-                        boa_engine::js_string!("endContainer"),
-                        boa_engine::js_string!("endOffset"),
-                    ),
-                ] {
-                    let cont = range.get(container_key.clone(), ctx).ok();
-                    if let Some(cont_obj) = cont.and_then(|v| v.as_object()) {
-                        if boa_engine::object::JsObject::equals(&cont_obj, node) {
-                            let cur_offset = range
-                                .get(offset_key.clone(), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            let new_offset = if cur_offset > offset && cur_offset <= offset + count
-                            {
-                                // Step 1: clamp to offset
-                                offset
-                            } else if cur_offset > offset + count {
-                                // Step 2: add data_len, subtract count
-                                cur_offset + data_len - count
-                            } else {
-                                cur_offset
-                            };
-                            let _ = range
-                                .insert_property(offset_key.clone(), pd(JsValue::from(new_offset)));
-                        }
-                    }
+        if let Ok(range_val) = ranges_arr.get(i, ctx)
+            && let Some(range) = range_val.as_object()
+        {
+            for (container_key, offset_key) in &[
+                (
+                    boa_engine::js_string!("startContainer"),
+                    boa_engine::js_string!("startOffset"),
+                ),
+                (
+                    boa_engine::js_string!("endContainer"),
+                    boa_engine::js_string!("endOffset"),
+                ),
+            ] {
+                let cont = range.get(container_key.clone(), ctx).ok();
+                if let Some(cont_obj) = cont.and_then(|v| v.as_object())
+                    && boa_engine::object::JsObject::equals(&cont_obj, node)
+                {
+                    let cur_offset = range
+                        .get(offset_key.clone(), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    let new_offset = if cur_offset > offset && cur_offset <= offset + count {
+                        // Step 1: clamp to offset
+                        offset
+                    } else if cur_offset > offset + count {
+                        // Step 2: add data_len, subtract count
+                        cur_offset + data_len - count
+                    } else {
+                        cur_offset
+                    };
+                    let _ =
+                        range.insert_property(offset_key.clone(), pd(JsValue::from(new_offset)));
                 }
             }
         }
@@ -9663,45 +9560,45 @@ fn update_ranges_for_node_removal(
             .build()
     };
     for i in 0..len {
-        if let Ok(range_val) = ranges_arr.get(i as u32, ctx) {
-            if let Some(range) = range_val.as_object() {
-                for (container_key, offset_key) in &[
-                    (
-                        boa_engine::js_string!("startContainer"),
-                        boa_engine::js_string!("startOffset"),
-                    ),
-                    (
-                        boa_engine::js_string!("endContainer"),
-                        boa_engine::js_string!("endOffset"),
-                    ),
-                ] {
-                    let cont = range.get(container_key.clone(), ctx).ok();
-                    if let Some(cont_obj) = cont.and_then(|v| v.as_object()) {
-                        // Check if container is removed_node or a descendant of it.
-                        let is_removed_or_descendant =
-                            boa_engine::object::JsObject::equals(&cont_obj, removed_node)
-                                || is_descendant_of(&cont_obj, removed_node, ctx);
-                        if is_removed_or_descendant {
-                            // Set boundary to (old_parent, old_index).
+        if let Ok(range_val) = ranges_arr.get(i, ctx)
+            && let Some(range) = range_val.as_object()
+        {
+            for (container_key, offset_key) in &[
+                (
+                    boa_engine::js_string!("startContainer"),
+                    boa_engine::js_string!("startOffset"),
+                ),
+                (
+                    boa_engine::js_string!("endContainer"),
+                    boa_engine::js_string!("endOffset"),
+                ),
+            ] {
+                let cont = range.get(container_key.clone(), ctx).ok();
+                if let Some(cont_obj) = cont.and_then(|v| v.as_object()) {
+                    // Check if container is removed_node or a descendant of it.
+                    let is_removed_or_descendant =
+                        boa_engine::object::JsObject::equals(&cont_obj, removed_node)
+                            || is_descendant_of(&cont_obj, removed_node, ctx);
+                    if is_removed_or_descendant {
+                        // Set boundary to (old_parent, old_index).
+                        let _ = range.insert_property(
+                            container_key.clone(),
+                            pd(JsValue::from(old_parent.clone())),
+                        );
+                        let _ =
+                            range.insert_property(offset_key.clone(), pd(JsValue::from(old_index)));
+                    } else if boa_engine::object::JsObject::equals(&cont_obj, old_parent) {
+                        // If container is old_parent and offset > old_index, subtract 1.
+                        let cur_offset = range
+                            .get(offset_key.clone(), ctx)
+                            .ok()
+                            .and_then(|v| v.as_number())
+                            .unwrap_or(0.0) as u32;
+                        if cur_offset > old_index {
                             let _ = range.insert_property(
-                                container_key.clone(),
-                                pd(JsValue::from(old_parent.clone())),
+                                offset_key.clone(),
+                                pd(JsValue::from(cur_offset - 1)),
                             );
-                            let _ = range
-                                .insert_property(offset_key.clone(), pd(JsValue::from(old_index)));
-                        } else if boa_engine::object::JsObject::equals(&cont_obj, old_parent) {
-                            // If container is old_parent and offset > old_index, subtract 1.
-                            let cur_offset = range
-                                .get(offset_key.clone(), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            if cur_offset > old_index {
-                                let _ = range.insert_property(
-                                    offset_key.clone(),
-                                    pd(JsValue::from(cur_offset - 1)),
-                                );
-                            }
                         }
                     }
                 }
@@ -9745,33 +9642,31 @@ fn update_ranges_for_node_insertion(inserted_node: &JsObject, ctx: &mut Context)
             .build()
     };
     for i in 0..len {
-        if let Ok(range_val) = ranges_arr.get(i as u32, ctx) {
-            if let Some(range) = range_val.as_object() {
-                for (container_key, offset_key) in &[
-                    (
-                        boa_engine::js_string!("startContainer"),
-                        boa_engine::js_string!("startOffset"),
-                    ),
-                    (
-                        boa_engine::js_string!("endContainer"),
-                        boa_engine::js_string!("endOffset"),
-                    ),
-                ] {
-                    let cont = range.get(container_key.clone(), ctx).ok();
-                    if let Some(cont_obj) = cont.and_then(|v| v.as_object()) {
-                        if boa_engine::object::JsObject::equals(&cont_obj, &parent) {
-                            let cur_offset = range
-                                .get(offset_key.clone(), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            if cur_offset > new_index {
-                                let _ = range.insert_property(
-                                    offset_key.clone(),
-                                    pd(JsValue::from(cur_offset + 1)),
-                                );
-                            }
-                        }
+        if let Ok(range_val) = ranges_arr.get(i, ctx)
+            && let Some(range) = range_val.as_object()
+        {
+            for (container_key, offset_key) in &[
+                (
+                    boa_engine::js_string!("startContainer"),
+                    boa_engine::js_string!("startOffset"),
+                ),
+                (
+                    boa_engine::js_string!("endContainer"),
+                    boa_engine::js_string!("endOffset"),
+                ),
+            ] {
+                let cont = range.get(container_key.clone(), ctx).ok();
+                if let Some(cont_obj) = cont.and_then(|v| v.as_object())
+                    && boa_engine::object::JsObject::equals(&cont_obj, &parent)
+                {
+                    let cur_offset = range
+                        .get(offset_key.clone(), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    if cur_offset > new_index {
+                        let _ = range
+                            .insert_property(offset_key.clone(), pd(JsValue::from(cur_offset + 1)));
                     }
                 }
             }
@@ -9826,12 +9721,11 @@ fn node_index_in_parent(node: &JsObject, ctx: &mut Context) -> u32 {
         .and_then(|v| v.as_number())
         .unwrap_or(0.0) as u32;
     for i in 0..len {
-        if let Ok(child) = children.get(i as u32, ctx) {
-            if let Some(child_obj) = child.as_object() {
-                if boa_engine::object::JsObject::equals(&child_obj, node) {
-                    return i;
-                }
-            }
+        if let Ok(child) = children.get(i, ctx)
+            && let Some(child_obj) = child.as_object()
+            && boa_engine::object::JsObject::equals(&child_obj, node)
+        {
+            return i;
         }
     }
     0
@@ -9874,17 +9768,16 @@ fn get_next_sibling(parent: &JsObject, child: &JsObject, ctx: &mut Context) -> O
     let arr = JsArray::from_object(children).ok()?;
     let len = arr.length(ctx).ok()? as u32;
     for i in 0..len {
-        if let Ok(v) = arr.at(i, ctx) {
-            if let Some(o) = v.as_object() {
-                if JsObject::equals(&o, child) {
-                    if i + 1 < len {
-                        if let Ok(next) = arr.at(i + 1, ctx) {
-                            return next.as_object();
-                        }
-                    }
-                    return None;
-                }
+        if let Ok(v) = arr.at(i, ctx)
+            && let Some(o) = v.as_object()
+            && JsObject::equals(&o, child)
+        {
+            if i + 1 < len
+                && let Ok(next) = arr.at(i + 1, ctx)
+            {
+                return next.as_object();
             }
+            return None;
         }
     }
     None
@@ -9933,18 +9826,18 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
     let child_id = read_handle_id(&JsValue::from(child.clone()));
     let mut found: Option<u32> = None;
     for i in 0..len {
-        if let Ok(v) = arr.at(i, ctx) {
-            if let Some(o) = v.as_object() {
-                if JsObject::equals(&o, child) {
-                    found = Some(i);
-                    break;
-                }
-                if let Some(cid) = child_id
-                    && read_handle_id(&v) == Some(cid)
-                {
-                    found = Some(i);
-                    break;
-                }
+        if let Ok(v) = arr.at(i, ctx)
+            && let Some(o) = v.as_object()
+        {
+            if JsObject::equals(&o, child) {
+                found = Some(i);
+                break;
+            }
+            if let Some(cid) = child_id
+                && read_handle_id(&v) == Some(cid)
+            {
+                found = Some(i);
+                break;
             }
         }
     }
@@ -9953,15 +9846,15 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
             .get(boa_engine::js_string!("splice"), ctx)
             .ok()
             .and_then(|v| v.as_object());
-        if let Some(sf) = splice_fn {
-            if sf.is_callable() {
-                let arr_obj: &JsObject = &*arr;
-                let _ = sf.call(
-                    &JsValue::from(arr_obj.clone()),
-                    &[JsValue::from(idx as i32), JsValue::from(1i32)],
-                    ctx,
-                );
-            }
+        if let Some(sf) = splice_fn
+            && sf.is_callable()
+        {
+            let arr_obj: &JsObject = &arr;
+            let _ = sf.call(
+                &JsValue::from(arr_obj.clone()),
+                &[JsValue::from(idx as i32), JsValue::from(1i32)],
+                ctx,
+            );
         }
     }
 }
@@ -9976,16 +9869,16 @@ fn mirror_slot_of(parent: &JsObject, child: &JsObject, ctx: &mut Context) -> Opt
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     let child_id = read_handle_id(&JsValue::from(child.clone()));
     for i in 0..len {
-        if let Ok(v) = arr.at(i, ctx) {
-            if let Some(o) = v.as_object() {
-                if JsObject::equals(&o, child) {
-                    return Some(i);
-                }
-                if let Some(cid) = child_id
-                    && read_handle_id(&v) == Some(cid)
-                {
-                    return Some(i);
-                }
+        if let Ok(v) = arr.at(i, ctx)
+            && let Some(o) = v.as_object()
+        {
+            if JsObject::equals(&o, child) {
+                return Some(i);
+            }
+            if let Some(cid) = child_id
+                && read_handle_id(&v) == Some(cid)
+            {
+                return Some(i);
             }
         }
     }
@@ -10000,15 +9893,15 @@ fn mirror_remove_at(parent: &JsObject, idx: u32, count: u32, ctx: &mut Context) 
         .get(boa_engine::js_string!("splice"), ctx)
         .ok()
         .and_then(|v| v.as_object());
-    if let Some(sf) = splice_fn {
-        if sf.is_callable() {
-            let arr_obj: &JsObject = &*arr;
-            let _ = sf.call(
-                &JsValue::from(arr_obj.clone()),
-                &[JsValue::from(idx as i32), JsValue::from(count as i32)],
-                ctx,
-            );
-        }
+    if let Some(sf) = splice_fn
+        && sf.is_callable()
+    {
+        let arr_obj: &JsObject = &arr;
+        let _ = sf.call(
+            &JsValue::from(arr_obj.clone()),
+            &[JsValue::from(idx as i32), JsValue::from(count as i32)],
+            ctx,
+        );
     }
 }
 
@@ -10037,7 +9930,12 @@ fn insert_into_children(
         }
         let _ = arr.push(JsValue::from(child.clone()), ctx);
     } else {
-        let ref_node = before.unwrap();
+        // `before` is Some here (the `is_none()` arm returned above), but
+        // pattern-match instead of `unwrap` so the invariant is expressed in
+        // the code rather than asserted.
+        let Some(ref_node) = before else {
+            return;
+        };
         // Same identity-then-`_arisId` matching as remove_from_children
         // (round-4 S1 of PR #100): the seeded mirror entries are anonymous
         // objects, so an identity-only search never finds the anchor and the
@@ -10049,18 +9947,18 @@ fn insert_into_children(
         let ref_id = read_handle_id(&JsValue::from(ref_node.clone()));
         let mut ref_idx = len;
         for i in 0..len {
-            if let Ok(v) = arr.at(i, ctx) {
-                if let Some(o) = v.as_object() {
-                    if JsObject::equals(&o, &ref_node) {
-                        ref_idx = i;
-                        break;
-                    }
-                    if let Some(rid) = ref_id
-                        && read_handle_id(&v) == Some(rid)
-                    {
-                        ref_idx = i;
-                        break;
-                    }
+            if let Ok(v) = arr.at(i, ctx)
+                && let Some(o) = v.as_object()
+            {
+                if JsObject::equals(&o, &ref_node) {
+                    ref_idx = i;
+                    break;
+                }
+                if let Some(rid) = ref_id
+                    && read_handle_id(&v) == Some(rid)
+                {
+                    ref_idx = i;
+                    break;
                 }
             }
         }
@@ -10072,18 +9970,18 @@ fn insert_into_children(
         let child_id = read_handle_id(&JsValue::from(child.clone()));
         let mut old_idx: Option<u32> = None;
         for i in 0..len {
-            if let Ok(v) = arr.at(i, ctx) {
-                if let Some(o) = v.as_object() {
-                    if JsObject::equals(&o, &child) {
-                        old_idx = Some(i);
-                        break;
-                    }
-                    if let Some(cid) = child_id
-                        && read_handle_id(&v) == Some(cid)
-                    {
-                        old_idx = Some(i);
-                        break;
-                    }
+            if let Ok(v) = arr.at(i, ctx)
+                && let Some(o) = v.as_object()
+            {
+                if JsObject::equals(&o, child) {
+                    old_idx = Some(i);
+                    break;
+                }
+                if let Some(cid) = child_id
+                    && read_handle_id(&v) == Some(cid)
+                {
+                    old_idx = Some(i);
+                    break;
                 }
             }
         }
@@ -10092,12 +9990,12 @@ fn insert_into_children(
             .ok()
             .and_then(|v| v.as_object());
         let do_splice = |args: &[JsValue], ctx: &mut Context| -> bool {
-            if let Some(sf) = splice_fn.as_ref() {
-                if sf.is_callable() {
-                    let arr_obj2: &JsObject = &*arr;
-                    let _ = sf.call(&JsValue::from(arr_obj2.clone()), args, ctx);
-                    return true;
-                }
+            if let Some(sf) = splice_fn.as_ref()
+                && sf.is_callable()
+            {
+                let arr_obj2: &JsObject = &arr;
+                let _ = sf.call(&JsValue::from(arr_obj2.clone()), args, ctx);
+                return true;
             }
             let _ = arr.push(JsValue::from(child.clone()), ctx);
             false
@@ -10312,37 +10210,36 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
                     .configurable(true)
                     .build(),
             );
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    let attr_obj =
-                        boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-                    let pd2 = |val: JsValue| {
-                        boa_engine::property::PropertyDescriptor::builder()
-                            .value(val)
-                            .writable(true)
-                            .enumerable(true)
-                            .configurable(true)
-                            .build()
-                    };
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("name"),
-                        pd2(JsValue::from(boa_engine::js_string!(name))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("value"),
-                        pd2(JsValue::from(boa_engine::js_string!(value2))),
-                    );
-                    let _ = attrs.insert_property(len, pd2(attr_obj.into()));
-                    let _ = attrs.insert_property(
-                        boa_engine::js_string!("length"),
-                        pd2(JsValue::from(len + 1)),
-                    );
-                }
+            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                && let Some(attrs) = attrs_val.as_object()
+            {
+                let len = attrs
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                let attr_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                let pd2 = |val: JsValue| {
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(val)
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build()
+                };
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("name"),
+                    pd2(JsValue::from(boa_engine::js_string!(name))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("value"),
+                    pd2(JsValue::from(boa_engine::js_string!(value2))),
+                );
+                let _ = attrs.insert_property(len, pd2(attr_obj.into()));
+                let _ = attrs.insert_property(
+                    boa_engine::js_string!("length"),
+                    pd2(JsValue::from(len + 1)),
+                );
             }
         }
         Ok(JsValue::undefined())
@@ -10362,12 +10259,12 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
     // getAttribute
     let get_attr = NativeFunction::from_copy_closure(|this, args, ctx| {
         let name = arg_string(args, 0).to_ascii_lowercase();
-        if let Some(o) = this.as_object() {
-            if let Ok(v) = o.get(boa_engine::js_string!(name), ctx) {
-                if !v.is_undefined() && !v.is_null() {
-                    return Ok(v);
-                }
-            }
+        if let Some(o) = this.as_object()
+            && let Ok(v) = o.get(boa_engine::js_string!(name), ctx)
+            && !v.is_undefined()
+            && !v.is_null()
+        {
+            return Ok(v);
         }
         Ok(JsValue::null())
     });
@@ -10390,10 +10287,10 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
     // is not yet pinned — recorded in L940 rather than deleted blind.
     let has_attr = NativeFunction::from_copy_closure(|this, args, ctx| {
         let name = arg_string(args, 0).to_ascii_lowercase();
-        if let Some(o) = this.as_object() {
-            if let Ok(v) = o.get(boa_engine::js_string!(name), ctx) {
-                return Ok(JsValue::from(!v.is_undefined() && !v.is_null()));
-            }
+        if let Some(o) = this.as_object()
+            && let Ok(v) = o.get(boa_engine::js_string!(name), ctx)
+        {
+            return Ok(JsValue::from(!v.is_undefined() && !v.is_null()));
         }
         Ok(JsValue::from(false))
     });
@@ -10505,14 +10402,12 @@ fn value_to_node(val: &JsValue, ctx: &mut Context) -> JsValue {
         pd(JsValue::from(boa_engine::js_string!("#text"))),
     );
     // Set Text.prototype so instanceof Text works.
-    if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx) {
-        if let Some(tc) = text_ctor.as_object() {
-            if let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx) {
-                if let Some(proto) = proto_val.as_object() {
-                    let _ = obj.set_prototype(Some(proto));
-                }
-            }
-        }
+    if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+        && let Some(tc) = text_ctor.as_object()
+        && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
+        && let Some(proto) = proto_val.as_object()
+    {
+        let _ = obj.set_prototype(Some(proto));
     }
     JsValue::from(obj)
 }
@@ -10530,10 +10425,10 @@ fn collect_text_content(o: &boa_engine::object::JsObject, ctx: &mut Context, dep
         .unwrap_or(0.0) as u32;
     // Text nodes: return their data.
     if nt == 3 {
-        if let Ok(v) = o.get(boa_engine::js_string!("_data"), ctx) {
-            if let Some(s) = v.as_string() {
-                return s.to_std_string_escaped();
-            }
+        if let Ok(v) = o.get(boa_engine::js_string!("_data"), ctx)
+            && let Some(s) = v.as_string()
+        {
+            return s.to_std_string_escaped();
         }
         return String::new();
     }
@@ -10542,32 +10437,32 @@ fn collect_text_content(o: &boa_engine::object::JsObject, ctx: &mut Context, dep
     // serialize_children returns HTML serialization; for text content we need raw text.
     // Use the same JsArray iteration but collect text only.
     let mut result = String::new();
-    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-        if let Some(ca) = cv.as_object() {
-            let ca_clone = ca.clone();
-            if let Ok(arr) = JsArray::from_object(ca) {
-                if let Ok(len) = arr.length(ctx) {
-                    for i in 0..len as u32 {
-                        if let Ok(child) = arr.at(i, ctx) {
-                            if let Some(child_obj) = child.as_object() {
-                                result.push_str(&collect_text_content(&child_obj, ctx, depth + 1));
-                            }
-                        }
+    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+        && let Some(ca) = cv.as_object()
+    {
+        let ca_clone = ca.clone();
+        if let Ok(arr) = JsArray::from_object(ca) {
+            if let Ok(len) = arr.length(ctx) {
+                for i in 0..len as u32 {
+                    if let Ok(child) = arr.at(i, ctx)
+                        && let Some(child_obj) = child.as_object()
+                    {
+                        result.push_str(&collect_text_content(&child_obj, ctx, depth + 1));
                     }
                 }
-            } else {
-                let ca_ref = &ca_clone;
-                let len = ca_ref
-                    .get(boa_engine::js_string!("length"), ctx)
-                    .ok()
-                    .and_then(|v| v.as_number())
-                    .unwrap_or(0.0) as u32;
-                for i in 0..len {
-                    if let Ok(child) = ca_ref.get(i as u32, ctx) {
-                        if let Some(child_obj) = child.as_object() {
-                            result.push_str(&collect_text_content(&child_obj, ctx, depth + 1));
-                        }
-                    }
+            }
+        } else {
+            let ca_ref = &ca_clone;
+            let len = ca_ref
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(child) = ca_ref.get(i, ctx)
+                    && let Some(child_obj) = child.as_object()
+                {
+                    result.push_str(&collect_text_content(&child_obj, ctx, depth + 1));
                 }
             }
         }
@@ -10578,28 +10473,28 @@ fn collect_text_content(o: &boa_engine::object::JsObject, ctx: &mut Context, dep
 /// Serialize only the children of a node (for innerHTML).
 fn serialize_children(o: &boa_engine::object::JsObject, ctx: &mut Context) -> String {
     let mut html = String::new();
-    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-        if let Some(ca) = cv.as_object() {
-            let ca_ref = &ca;
-            // Try JsArray first, fallback to plain object get.
-            if let Ok(arr) = JsArray::from_object(ca_ref.clone()) {
-                if let Ok(clen) = arr.length(ctx) {
-                    for i in 0..clen as u32 {
-                        if let Ok(child) = arr.at(i, ctx) {
-                            html.push_str(&serialize_node_depth(&child, ctx, 1));
-                        }
-                    }
-                }
-            } else {
-                let clen = ca_ref
-                    .get(boa_engine::js_string!("length"), ctx)
-                    .ok()
-                    .and_then(|v| v.as_number())
-                    .unwrap_or(0.0) as u32;
-                for i in 0..clen {
-                    if let Ok(child) = ca_ref.get(i as u32, ctx) {
+    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+        && let Some(ca) = cv.as_object()
+    {
+        let ca_ref = &ca;
+        // Try JsArray first, fallback to plain object get.
+        if let Ok(arr) = JsArray::from_object(ca_ref.clone()) {
+            if let Ok(clen) = arr.length(ctx) {
+                for i in 0..clen as u32 {
+                    if let Ok(child) = arr.at(i, ctx) {
                         html.push_str(&serialize_node_depth(&child, ctx, 1));
                     }
+                }
+            }
+        } else {
+            let clen = ca_ref
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..clen {
+                if let Ok(child) = ca_ref.get(i, ctx) {
+                    html.push_str(&serialize_node_depth(&child, ctx, 1));
                 }
             }
         }
@@ -10653,38 +10548,34 @@ fn serialize_node_depth(val: &JsValue, ctx: &mut Context, depth: u32) -> String 
                     .unwrap_or_default();
                 // Serialize attributes.
                 let mut attrs_str = String::new();
-                if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                    if let Some(ao) = av.as_object() {
-                        let alen = ao
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        for i in 0..alen {
-                            if let Ok(a) = ao.get(i as u32, ctx) {
-                                if let Some(a_obj) = a.as_object() {
-                                    let name = a_obj
-                                        .get(boa_engine::js_string!("name"), ctx)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.as_string().map(|s| s.to_std_string_escaped())
-                                        })
-                                        .unwrap_or_default();
-                                    let value = a_obj
-                                        .get(boa_engine::js_string!("value"), ctx)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.as_string().map(|s| s.to_std_string_escaped())
-                                        })
-                                        .unwrap_or_default();
-                                    if !name.is_empty() {
-                                        attrs_str.push_str(&format!(
-                                            " {}=\"{}\"",
-                                            name.to_ascii_lowercase(),
-                                            value
-                                        ));
-                                    }
-                                }
+                if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(ao) = av.as_object()
+                {
+                    let alen = ao
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    for i in 0..alen {
+                        if let Ok(a) = ao.get(i, ctx)
+                            && let Some(a_obj) = a.as_object()
+                        {
+                            let name = a_obj
+                                .get(boa_engine::js_string!("name"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                                .unwrap_or_default();
+                            let value = a_obj
+                                .get(boa_engine::js_string!("value"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                                .unwrap_or_default();
+                            if !name.is_empty() {
+                                attrs_str.push_str(&format!(
+                                    " {}=\"{}\"",
+                                    name.to_ascii_lowercase(),
+                                    value
+                                ));
                             }
                         }
                     }
@@ -10758,10 +10649,10 @@ fn element_matches_single_selector(
     }
 
     // Handle :not(...) pseudo-class.
-    if let Some(rest) = selector.strip_prefix(":not(") {
-        if let Some(inner) = rest.strip_suffix(')') {
-            return !element_matches_single_selector(obj, inner.trim(), ctx);
-        }
+    if let Some(rest) = selector.strip_prefix(":not(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return !element_matches_single_selector(obj, inner.trim(), ctx);
     }
 
     // Parse compound selector: tag.class#id[attr=val]...
@@ -10784,13 +10675,13 @@ fn element_matches_single_selector(
     };
 
     // Parse the compound selector character by character.
-    let mut chars = working.chars().peekable();
+    let chars = working.chars().peekable();
     let mut current = String::new();
     let mut state = 't'; // t=tag, .=class, #=id, [=attr
     let mut attr_name = String::new();
     let mut attr_val: Option<String> = None;
 
-    while let Some(c) = chars.next() {
+    for c in chars {
         match c {
             '.' => {
                 if state == 't' && !current.is_empty() {
@@ -10934,35 +10825,29 @@ fn element_matches_single_selector(
                             .unwrap_or(0.0) as u32;
                         let mut f = false;
                         for i in 0..len {
-                            if let Ok(a) = ao.get(i as u32, ctx) {
-                                if let Some(a_obj) = a.as_object() {
-                                    if let Ok(an) = a_obj.get(boa_engine::js_string!("name"), ctx) {
-                                        if an
+                            if let Ok(a) = ao.get(i, ctx)
+                                && let Some(a_obj) = a.as_object()
+                                && let Ok(an) = a_obj.get(boa_engine::js_string!("name"), ctx)
+                                && an
+                                    .as_string()
+                                    .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                    .as_deref()
+                                    == Some(&aname.to_ascii_lowercase())
+                            {
+                                if let Some(expected) = aval {
+                                    if let Ok(av3) = a_obj.get(boa_engine::js_string!("value"), ctx)
+                                        && av3
                                             .as_string()
-                                            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                            .map(|s| s.to_std_string_escaped())
                                             .as_deref()
-                                            == Some(&aname.to_ascii_lowercase())
-                                        {
-                                            if let Some(expected) = aval {
-                                                if let Ok(av3) =
-                                                    a_obj.get(boa_engine::js_string!("value"), ctx)
-                                                {
-                                                    if av3
-                                                        .as_string()
-                                                        .map(|s| s.to_std_string_escaped())
-                                                        .as_deref()
-                                                        == Some(expected.as_str())
-                                                    {
-                                                        f = true;
-                                                        break;
-                                                    }
-                                                }
-                                            } else {
-                                                f = true;
-                                                break;
-                                            }
-                                        }
+                                            == Some(expected.as_str())
+                                    {
+                                        f = true;
+                                        break;
                                     }
+                                } else {
+                                    f = true;
+                                    break;
                                 }
                             }
                         }
@@ -10980,10 +10865,10 @@ fn element_matches_single_selector(
         }
     }
     // Check :not() pseudo-class.
-    if let Some(not_sel) = pseudo_not {
-        if element_matches_single_selector(obj, &not_sel, ctx) {
-            return false;
-        }
+    if let Some(not_sel) = pseudo_not
+        && element_matches_single_selector(obj, &not_sel, ctx)
+    {
+        return false;
     }
     true
 }
@@ -11264,81 +11149,70 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             pd2(JsValue::from(boa_engine::js_string!(new_cn.clone()))),
                         );
                         // Also update via setAttribute if available.
-                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx) {
-                            if let Some(sa_fn) = sa.as_object() {
-                                if sa_fn.is_callable() {
-                                    let _ = sa_fn.call(
-                                        &JsValue::from(el_obj.clone()),
-                                        &[
-                                            JsValue::from(boa_engine::js_string!("class")),
-                                            JsValue::from(boa_engine::js_string!(new_cn.clone())),
-                                        ],
-                                        ctx,
-                                    );
-                                }
-                            }
+                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx)
+                            && let Some(sa_fn) = sa.as_object()
+                            && sa_fn.is_callable()
+                        {
+                            let _ = sa_fn.call(
+                                &JsValue::from(el_obj.clone()),
+                                &[
+                                    JsValue::from(boa_engine::js_string!("class")),
+                                    JsValue::from(boa_engine::js_string!(new_cn.clone())),
+                                ],
+                                ctx,
+                            );
                         }
                         // Also manually sync attributes for non-HTML elements (Boa bug workaround).
                         // Use _attrs stored on classList to bypass prototype chain issues.
-                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx) {
-                            if let Some(attrs) = av.as_object() {
-                                let alen = attrs
-                                    .get(boa_engine::js_string!("length"), ctx)
-                                    .ok()
-                                    .and_then(|v| v.as_number())
-                                    .unwrap_or(0.0)
-                                    as u32;
-                                let mut fidx: Option<u32> = None;
-                                for i in 0..alen {
-                                    if let Ok(a) = attrs.get(i as u32, ctx) {
-                                        if let Some(ao) = a.as_object() {
-                                            if let Ok(an) =
-                                                ao.get(boa_engine::js_string!("name"), ctx)
-                                            {
-                                                if an
-                                                    .as_string()
-                                                    .map(|s| {
-                                                        s.to_std_string_escaped()
-                                                            .to_ascii_lowercase()
-                                                    })
-                                                    .as_deref()
-                                                    == Some("class")
-                                                {
-                                                    fidx = Some(i);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
+                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx)
+                            && let Some(attrs) = av.as_object()
+                        {
+                            let alen = attrs
+                                .get(boa_engine::js_string!("length"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(0.0) as u32;
+                            let mut fidx: Option<u32> = None;
+                            for i in 0..alen {
+                                if let Ok(a) = attrs.get(i, ctx)
+                                    && let Some(ao) = a.as_object()
+                                    && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                                    && an
+                                        .as_string()
+                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                        .as_deref()
+                                        == Some("class")
+                                {
+                                    fidx = Some(i);
+                                    break;
                                 }
-                                let atr = boa_engine::object::JsObject::with_object_proto(
-                                    ctx.intrinsics(),
+                            }
+                            let atr =
+                                boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("name"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("value"),
+                                pd2(JsValue::from(boa_engine::js_string!(new_cn))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("namespaceURI"),
+                                pd2(JsValue::null()),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("localName"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            if let Some(idx) = fidx {
+                                let _ = attrs.insert_property(idx, pd2(atr.into()));
+                            } else {
+                                let _ = attrs.insert_property(alen, pd2(atr.into()));
+                                let _ = attrs.insert_property(
+                                    boa_engine::js_string!("length"),
+                                    pd2(JsValue::from(alen + 1)),
                                 );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("name"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("value"),
-                                    pd2(JsValue::from(boa_engine::js_string!(new_cn))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("namespaceURI"),
-                                    pd2(JsValue::null()),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("localName"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                if let Some(idx) = fidx {
-                                    let _ = attrs.insert_property(idx, pd2(atr.into()));
-                                } else {
-                                    let _ = attrs.insert_property(alen, pd2(atr.into()));
-                                    let _ = attrs.insert_property(
-                                        boa_engine::js_string!("length"),
-                                        pd2(JsValue::from(alen + 1)),
-                                    );
-                                }
                             }
                         }
                     }
@@ -11391,81 +11265,70 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             boa_engine::js_string!("className"),
                             pd2(JsValue::from(boa_engine::js_string!(new_cn.clone()))),
                         );
-                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx) {
-                            if let Some(sa_fn) = sa.as_object() {
-                                if sa_fn.is_callable() {
-                                    let _ = sa_fn.call(
-                                        &JsValue::from(el_obj.clone()),
-                                        &[
-                                            JsValue::from(boa_engine::js_string!("class")),
-                                            JsValue::from(boa_engine::js_string!(new_cn.clone())),
-                                        ],
-                                        ctx,
-                                    );
-                                }
-                            }
+                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx)
+                            && let Some(sa_fn) = sa.as_object()
+                            && sa_fn.is_callable()
+                        {
+                            let _ = sa_fn.call(
+                                &JsValue::from(el_obj.clone()),
+                                &[
+                                    JsValue::from(boa_engine::js_string!("class")),
+                                    JsValue::from(boa_engine::js_string!(new_cn.clone())),
+                                ],
+                                ctx,
+                            );
                         }
                         // Also manually sync attributes for non-HTML elements (Boa bug workaround).
                         // Use _attrs stored on classList to bypass prototype chain issues.
-                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx) {
-                            if let Some(attrs) = av.as_object() {
-                                let alen = attrs
-                                    .get(boa_engine::js_string!("length"), ctx)
-                                    .ok()
-                                    .and_then(|v| v.as_number())
-                                    .unwrap_or(0.0)
-                                    as u32;
-                                let mut fidx: Option<u32> = None;
-                                for i in 0..alen {
-                                    if let Ok(a) = attrs.get(i as u32, ctx) {
-                                        if let Some(ao) = a.as_object() {
-                                            if let Ok(an) =
-                                                ao.get(boa_engine::js_string!("name"), ctx)
-                                            {
-                                                if an
-                                                    .as_string()
-                                                    .map(|s| {
-                                                        s.to_std_string_escaped()
-                                                            .to_ascii_lowercase()
-                                                    })
-                                                    .as_deref()
-                                                    == Some("class")
-                                                {
-                                                    fidx = Some(i);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
+                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx)
+                            && let Some(attrs) = av.as_object()
+                        {
+                            let alen = attrs
+                                .get(boa_engine::js_string!("length"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(0.0) as u32;
+                            let mut fidx: Option<u32> = None;
+                            for i in 0..alen {
+                                if let Ok(a) = attrs.get(i, ctx)
+                                    && let Some(ao) = a.as_object()
+                                    && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                                    && an
+                                        .as_string()
+                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                        .as_deref()
+                                        == Some("class")
+                                {
+                                    fidx = Some(i);
+                                    break;
                                 }
-                                let atr = boa_engine::object::JsObject::with_object_proto(
-                                    ctx.intrinsics(),
+                            }
+                            let atr =
+                                boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("name"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("value"),
+                                pd2(JsValue::from(boa_engine::js_string!(new_cn))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("namespaceURI"),
+                                pd2(JsValue::null()),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("localName"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            if let Some(idx) = fidx {
+                                let _ = attrs.insert_property(idx, pd2(atr.into()));
+                            } else {
+                                let _ = attrs.insert_property(alen, pd2(atr.into()));
+                                let _ = attrs.insert_property(
+                                    boa_engine::js_string!("length"),
+                                    pd2(JsValue::from(alen + 1)),
                                 );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("name"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("value"),
-                                    pd2(JsValue::from(boa_engine::js_string!(new_cn))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("namespaceURI"),
-                                    pd2(JsValue::null()),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("localName"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                if let Some(idx) = fidx {
-                                    let _ = attrs.insert_property(idx, pd2(atr.into()));
-                                } else {
-                                    let _ = attrs.insert_property(alen, pd2(atr.into()));
-                                    let _ = attrs.insert_property(
-                                        boa_engine::js_string!("length"),
-                                        pd2(JsValue::from(alen + 1)),
-                                    );
-                                }
                             }
                         }
                     }
@@ -11519,81 +11382,70 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             boa_engine::js_string!("className"),
                             pd2(JsValue::from(boa_engine::js_string!(new_cn.clone()))),
                         );
-                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx) {
-                            if let Some(sa_fn) = sa.as_object() {
-                                if sa_fn.is_callable() {
-                                    let _ = sa_fn.call(
-                                        &JsValue::from(el_obj.clone()),
-                                        &[
-                                            JsValue::from(boa_engine::js_string!("class")),
-                                            JsValue::from(boa_engine::js_string!(new_cn.clone())),
-                                        ],
-                                        ctx,
-                                    );
-                                }
-                            }
+                        if let Ok(sa) = el_obj.get(boa_engine::js_string!("setAttribute"), ctx)
+                            && let Some(sa_fn) = sa.as_object()
+                            && sa_fn.is_callable()
+                        {
+                            let _ = sa_fn.call(
+                                &JsValue::from(el_obj.clone()),
+                                &[
+                                    JsValue::from(boa_engine::js_string!("class")),
+                                    JsValue::from(boa_engine::js_string!(new_cn.clone())),
+                                ],
+                                ctx,
+                            );
                         }
                         // Also manually sync attributes for non-HTML elements (Boa bug workaround).
                         // Use _attrs stored on classList to bypass prototype chain issues.
-                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx) {
-                            if let Some(attrs) = av.as_object() {
-                                let alen = attrs
-                                    .get(boa_engine::js_string!("length"), ctx)
-                                    .ok()
-                                    .and_then(|v| v.as_number())
-                                    .unwrap_or(0.0)
-                                    as u32;
-                                let mut fidx: Option<u32> = None;
-                                for i in 0..alen {
-                                    if let Ok(a) = attrs.get(i as u32, ctx) {
-                                        if let Some(ao) = a.as_object() {
-                                            if let Ok(an) =
-                                                ao.get(boa_engine::js_string!("name"), ctx)
-                                            {
-                                                if an
-                                                    .as_string()
-                                                    .map(|s| {
-                                                        s.to_std_string_escaped()
-                                                            .to_ascii_lowercase()
-                                                    })
-                                                    .as_deref()
-                                                    == Some("class")
-                                                {
-                                                    fidx = Some(i);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
+                        if let Ok(av) = o.get(boa_engine::js_string!("_attrs"), ctx)
+                            && let Some(attrs) = av.as_object()
+                        {
+                            let alen = attrs
+                                .get(boa_engine::js_string!("length"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(0.0) as u32;
+                            let mut fidx: Option<u32> = None;
+                            for i in 0..alen {
+                                if let Ok(a) = attrs.get(i, ctx)
+                                    && let Some(ao) = a.as_object()
+                                    && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                                    && an
+                                        .as_string()
+                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                        .as_deref()
+                                        == Some("class")
+                                {
+                                    fidx = Some(i);
+                                    break;
                                 }
-                                let atr = boa_engine::object::JsObject::with_object_proto(
-                                    ctx.intrinsics(),
+                            }
+                            let atr =
+                                boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("name"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("value"),
+                                pd2(JsValue::from(boa_engine::js_string!(new_cn))),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("namespaceURI"),
+                                pd2(JsValue::null()),
+                            );
+                            let _ = atr.insert_property(
+                                boa_engine::js_string!("localName"),
+                                pd2(JsValue::from(boa_engine::js_string!("class"))),
+                            );
+                            if let Some(idx) = fidx {
+                                let _ = attrs.insert_property(idx, pd2(atr.into()));
+                            } else {
+                                let _ = attrs.insert_property(alen, pd2(atr.into()));
+                                let _ = attrs.insert_property(
+                                    boa_engine::js_string!("length"),
+                                    pd2(JsValue::from(alen + 1)),
                                 );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("name"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("value"),
-                                    pd2(JsValue::from(boa_engine::js_string!(new_cn))),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("namespaceURI"),
-                                    pd2(JsValue::null()),
-                                );
-                                let _ = atr.insert_property(
-                                    boa_engine::js_string!("localName"),
-                                    pd2(JsValue::from(boa_engine::js_string!("class"))),
-                                );
-                                if let Some(idx) = fidx {
-                                    let _ = attrs.insert_property(idx, pd2(atr.into()));
-                                } else {
-                                    let _ = attrs.insert_property(alen, pd2(atr.into()));
-                                    let _ = attrs.insert_property(
-                                        boa_engine::js_string!("length"),
-                                        pd2(JsValue::from(alen + 1)),
-                                    );
-                                }
                             }
                         }
                         return Ok(JsValue::from(should_add));
@@ -11819,12 +11671,12 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             // classList as read-only getter — setter is no-op per spec.
             let cl_getter = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx) {
-                        if !cl.is_null() && !cl.is_undefined() {
-                            return Ok(cl);
-                        }
-                    }
+                if let Some(o) = this.as_object()
+                    && let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx)
+                    && !cl.is_null()
+                    && !cl.is_undefined()
+                {
+                    return Ok(cl);
                 }
                 Ok(JsValue::null())
             });
@@ -11928,14 +11780,12 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 }
             }
             // NAMESPACE_ERR: starts with ':' in non-null namespace → INVALID_CHARACTER_ERR.
-            if qname.starts_with(':') {
-                if ns_is_null || ns.is_empty() {
-                    return Err(boa_engine::JsNativeError::typ()
-                        .with_message("INVALID_CHARACTER_ERR")
-                        .into());
-                }
-                // null/empty namespace + ':' prefix → INVALID_CHARACTER_ERR
+            if qname.starts_with(':') && (ns_is_null || ns.is_empty()) {
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message("INVALID_CHARACTER_ERR")
+                    .into());
             }
+            // null/empty namespace + ':' prefix → INVALID_CHARACTER_ERR
             // Note: "::" in qname is VALID per spec (e.g., "prefix::local" → prefix="prefix", localName=":local").
             // NAMESPACE_ERR checks per spec.
             if let Some(idx) = qname.find(':') {
@@ -12079,19 +11929,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // contains
             let cl_c = NativeFunction::from_copy_closure(|this, args, ctx| {
                 let token_str = arg_to_string(args, 0, ctx);
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        return Ok(JsValue::from(cn.split_whitespace().any(|c| c == token_str)));
-                    }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    return Ok(JsValue::from(cn.split_whitespace().any(|c| c == token_str)));
                 }
                 Ok(JsValue::from(false))
             });
@@ -12103,46 +11952,45 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             // add
             let cl_a = NativeFunction::from_copy_closure(|this, args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        let mut classes: Vec<String> = Vec::new();
-                        for t in cn.split_whitespace() {
-                            if !classes.contains(&t.to_string()) {
-                                classes.push(t.to_string());
-                            }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    let mut classes: Vec<String> = Vec::new();
+                    for t in cn.split_whitespace() {
+                        if !classes.contains(&t.to_string()) {
+                            classes.push(t.to_string());
                         }
-                        for arg in args.iter() {
-                            let t = arg
-                                .to_string(ctx)
-                                .map(|s| s.to_std_string_escaped())
-                                .unwrap_or_default();
-                            if !classes.contains(&t) {
-                                classes.push(t);
-                            }
-                        }
-                        let nc = classes.join(" ");
-                        let pd2 = |v: JsValue| {
-                            boa_engine::property::PropertyDescriptor::builder()
-                                .value(v)
-                                .writable(true)
-                                .enumerable(true)
-                                .configurable(true)
-                                .build()
-                        };
-                        let _ = el.insert_property(
-                            boa_engine::js_string!("className"),
-                            pd2(JsValue::from(boa_engine::js_string!(nc))),
-                        );
                     }
+                    for arg in args.iter() {
+                        let t = arg
+                            .to_string(ctx)
+                            .map(|s| s.to_std_string_escaped())
+                            .unwrap_or_default();
+                        if !classes.contains(&t) {
+                            classes.push(t);
+                        }
+                    }
+                    let nc = classes.join(" ");
+                    let pd2 = |v: JsValue| {
+                        boa_engine::property::PropertyDescriptor::builder()
+                            .value(v)
+                            .writable(true)
+                            .enumerable(true)
+                            .configurable(true)
+                            .build()
+                    };
+                    let _ = el.insert_property(
+                        boa_engine::js_string!("className"),
+                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                    );
                 }
                 Ok(JsValue::undefined())
             });
@@ -12154,44 +12002,43 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             // remove
             let cl_r = NativeFunction::from_copy_closure(|this, args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        let mut classes: Vec<String> = Vec::new();
-                        for t in cn.split_whitespace() {
-                            if !classes.contains(&t.to_string()) {
-                                classes.push(t.to_string());
-                            }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    let mut classes: Vec<String> = Vec::new();
+                    for t in cn.split_whitespace() {
+                        if !classes.contains(&t.to_string()) {
+                            classes.push(t.to_string());
                         }
-                        for arg in args.iter() {
-                            let t = arg
-                                .to_string(ctx)
-                                .map(|s| s.to_std_string_escaped())
-                                .unwrap_or_default();
-                            classes.retain(|c| c != &t);
-                        }
-                        let nc = classes.join(" ");
-                        let pd2 = |v: JsValue| {
-                            boa_engine::property::PropertyDescriptor::builder()
-                                .value(v)
-                                .writable(true)
-                                .enumerable(true)
-                                .configurable(true)
-                                .build()
-                        };
-                        let _ = el.insert_property(
-                            boa_engine::js_string!("className"),
-                            pd2(JsValue::from(boa_engine::js_string!(nc))),
-                        );
                     }
+                    for arg in args.iter() {
+                        let t = arg
+                            .to_string(ctx)
+                            .map(|s| s.to_std_string_escaped())
+                            .unwrap_or_default();
+                        classes.retain(|c| c != &t);
+                    }
+                    let nc = classes.join(" ");
+                    let pd2 = |v: JsValue| {
+                        boa_engine::property::PropertyDescriptor::builder()
+                            .value(v)
+                            .writable(true)
+                            .enumerable(true)
+                            .configurable(true)
+                            .build()
+                    };
+                    let _ = el.insert_property(
+                        boa_engine::js_string!("className"),
+                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                    );
                 }
                 Ok(JsValue::undefined())
             });
@@ -12205,45 +12052,44 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             let cl_t = NativeFunction::from_copy_closure(|this, args, ctx| {
                 let token = arg_to_string(args, 0, ctx);
                 let force = args.get(1).and_then(|v| v.as_boolean());
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        let mut classes: Vec<String> = Vec::new();
-                        for t in cn.split_whitespace() {
-                            if !classes.contains(&t.to_string()) {
-                                classes.push(t.to_string());
-                            }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    let mut classes: Vec<String> = Vec::new();
+                    for t in cn.split_whitespace() {
+                        if !classes.contains(&t.to_string()) {
+                            classes.push(t.to_string());
                         }
-                        let present = classes.contains(&token);
-                        let should_add = force.unwrap_or(!present);
-                        if should_add && !present {
-                            classes.push(token);
-                        } else if !should_add && present {
-                            classes.retain(|c| c != &token);
-                        }
-                        let nc = classes.join(" ");
-                        let pd2 = |v: JsValue| {
-                            boa_engine::property::PropertyDescriptor::builder()
-                                .value(v)
-                                .writable(true)
-                                .enumerable(true)
-                                .configurable(true)
-                                .build()
-                        };
-                        let _ = el.insert_property(
-                            boa_engine::js_string!("className"),
-                            pd2(JsValue::from(boa_engine::js_string!(nc))),
-                        );
-                        return Ok(JsValue::from(should_add));
                     }
+                    let present = classes.contains(&token);
+                    let should_add = force.unwrap_or(!present);
+                    if should_add && !present {
+                        classes.push(token);
+                    } else if !should_add && present {
+                        classes.retain(|c| c != &token);
+                    }
+                    let nc = classes.join(" ");
+                    let pd2 = |v: JsValue| {
+                        boa_engine::property::PropertyDescriptor::builder()
+                            .value(v)
+                            .writable(true)
+                            .enumerable(true)
+                            .configurable(true)
+                            .build()
+                    };
+                    let _ = el.insert_property(
+                        boa_engine::js_string!("className"),
+                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                    );
+                    return Ok(JsValue::from(should_add));
                 }
                 Ok(JsValue::from(false))
             });
@@ -12268,40 +12114,39 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                         return Err(boa_engine::JsNativeError::typ().with_message("InvalidCharacterError: The token must not contain ASCII whitespace.").into());
                     }
                 }
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        let mut classes: Vec<String> = Vec::new();
-                        for t in cn.split_whitespace() {
-                            if !classes.contains(&t.to_string()) {
-                                classes.push(t.to_string());
-                            }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    let mut classes: Vec<String> = Vec::new();
+                    for t in cn.split_whitespace() {
+                        if !classes.contains(&t.to_string()) {
+                            classes.push(t.to_string());
                         }
-                        if let Some(idx) = classes.iter().position(|c| c == &old) {
-                            classes[idx] = new;
-                            let nc = classes.join(" ");
-                            let pd2 = |v: JsValue| {
-                                boa_engine::property::PropertyDescriptor::builder()
-                                    .value(v)
-                                    .writable(true)
-                                    .enumerable(true)
-                                    .configurable(true)
-                                    .build()
-                            };
-                            let _ = el.insert_property(
-                                boa_engine::js_string!("className"),
-                                pd2(JsValue::from(boa_engine::js_string!(nc))),
-                            );
-                            return Ok(JsValue::from(true));
-                        }
+                    }
+                    if let Some(idx) = classes.iter().position(|c| c == &old) {
+                        classes[idx] = new;
+                        let nc = classes.join(" ");
+                        let pd2 = |v: JsValue| {
+                            boa_engine::property::PropertyDescriptor::builder()
+                                .value(v)
+                                .writable(true)
+                                .enumerable(true)
+                                .configurable(true)
+                                .build()
+                        };
+                        let _ = el.insert_property(
+                            boa_engine::js_string!("className"),
+                            pd2(JsValue::from(boa_engine::js_string!(nc))),
+                        );
+                        return Ok(JsValue::from(true));
                     }
                 }
                 Ok(JsValue::from(false))
@@ -12314,19 +12159,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             // length as getter — dynamically counts tokens from className.
             let cl_len = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        return Ok(JsValue::from(cn.split_whitespace().count() as u32));
-                    }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    return Ok(JsValue::from(cn.split_whitespace().count() as u32));
                 }
                 Ok(JsValue::from(0u32))
             });
@@ -12342,19 +12186,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             // toString
             let cl_ts = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        return Ok(JsValue::from(boa_engine::js_string!(cn)));
-                    }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    return Ok(JsValue::from(boa_engine::js_string!(cn)));
                 }
                 Ok(JsValue::from(boa_engine::js_string!("")))
             });
@@ -12367,23 +12210,20 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // item(index) — returns the class at index.
             let cl_it = NativeFunction::from_copy_closure(|this, args, ctx| {
                 let idx = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-                if let Some(o) = this.as_object() {
-                    if let Some(el) = o
+                if let Some(o) = this.as_object()
+                    && let Some(el) = o
                         .get(boa_engine::js_string!("_element"), ctx)
                         .ok()
                         .and_then(|v| v.as_object())
-                    {
-                        let cn = el
-                            .get(boa_engine::js_string!("className"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
-                            .unwrap_or_default();
-                        let classes: Vec<&str> = cn.split_whitespace().collect();
-                        if idx < classes.len() as u32 {
-                            return Ok(JsValue::from(boa_engine::js_string!(
-                                classes[idx as usize]
-                            )));
-                        }
+                {
+                    let cn = el
+                        .get(boa_engine::js_string!("className"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .unwrap_or_default();
+                    let classes: Vec<&str> = cn.split_whitespace().collect();
+                    if idx < classes.len() as u32 {
+                        return Ok(JsValue::from(boa_engine::js_string!(classes[idx as usize])));
                     }
                 }
                 Ok(JsValue::null())
@@ -12396,19 +12236,15 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             );
             set_element_prototype(&handle, local, ctx);
             // For non-HTML namespace, override prototype to Element.prototype (not HTMLxxxElement).
-            if !is_html {
-                if let Ok(elem_ctor) = ctx
+            if !is_html
+                && let Ok(elem_ctor) = ctx
                     .global_object()
                     .get(boa_engine::js_string!("Element"), ctx)
-                {
-                    if let Some(ec) = elem_ctor.as_object() {
-                        if let Ok(proto_val) = ec.get(boa_engine::js_string!("prototype"), ctx) {
-                            if let Some(proto) = proto_val.as_object() {
-                                let _ = handle.set_prototype(Some(proto));
-                            }
-                        }
-                    }
-                }
+                && let Some(ec) = elem_ctor.as_object()
+                && let Ok(proto_val) = ec.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
+            {
+                let _ = handle.set_prototype(Some(proto));
             }
             // classList MUST be added after prototype changes — Boa loses own
             // properties when the prototype is modified.
@@ -12416,12 +12252,12 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             let _ = handle
                 .insert_property(boa_engine::js_string!("_classListCache"), pd(cl_obj.into()));
             let cl_getter2 = NativeFunction::from_copy_closure(|this, _args, ctx| {
-                if let Some(o) = this.as_object() {
-                    if let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx) {
-                        if !cl.is_null() && !cl.is_undefined() {
-                            return Ok(cl);
-                        }
-                    }
+                if let Some(o) = this.as_object()
+                    && let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx)
+                    && !cl.is_null()
+                    && !cl.is_undefined()
+                {
+                    return Ok(cl);
                 }
                 Ok(JsValue::null())
             });
@@ -12652,14 +12488,11 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
         if let Ok(nl_ctor) = ctx
             .global_object()
             .get(boa_engine::js_string!("NodeList"), ctx)
+            && let Some(nlc) = nl_ctor.as_object()
+            && let Ok(pv) = nlc.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(p) = pv.as_object()
         {
-            if let Some(nlc) = nl_ctor.as_object() {
-                if let Ok(pv) = nlc.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(p) = pv.as_object() {
-                        let _ = nl.set_prototype(Some(p));
-                    }
-                }
-            }
+            let _ = nl.set_prototype(Some(p));
         }
         Ok(JsValue::from(nl))
     });
@@ -12779,7 +12612,7 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 // and one removeEventListener then dropped BOTH entries).
                 let mut dup = false;
                 for i in 0..len {
-                    if let Ok(entry) = arr.get(i as u32, ctx)
+                    if let Ok(entry) = arr.get(i, ctx)
                         && let Some(eo) = entry.as_object()
                         && let Ok(cb) = eo.get(boa_engine::js_string!("callback"), ctx)
                         && let Some(cbo) = cb.as_object()
@@ -12863,102 +12696,99 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     }
                 }
                 let mut not_canceled = true;
-                if let Ok(lmap) = doc_for_disp.get(boa_engine::js_string!("_js_listeners"), ctx) {
-                    if let Some(lm) = lmap.as_object() {
-                        if let Ok(type_arr) = lm.get(boa_engine::js_string!(event_type), ctx) {
-                            if let Some(arr) = type_arr.as_object() {
-                                let len =
-                                    arr.get(boa_engine::js_string!("length"), ctx)
-                                        .ok()
-                                        .and_then(|v| v.as_number())
-                                        .unwrap_or(0.0) as u32;
-                                for i in 0..len {
-                                    if let Ok(listener) = arr.get(i as u32, ctx) {
-                                        // Listener is {callback, passive} or raw function.
-                                        let (callback, is_passive) =
-                                            if let Some(lo) = listener.as_object() {
-                                                let cb = lo
-                                                    .get(boa_engine::js_string!("callback"), ctx)
-                                                    .ok()
-                                                    .unwrap_or(listener.clone());
-                                                let p = lo
-                                                    .get(boa_engine::js_string!("passive"), ctx)
-                                                    .ok()
-                                                    .and_then(|v| v.as_boolean())
-                                                    .unwrap_or(false);
-                                                (cb, p)
-                                            } else {
-                                                (listener, false)
-                                            };
-                                        // Set _passive flag on event.
-                                        if let Some(ev_obj) = event.as_object() {
-                                            let pd2 = |val: JsValue| {
-                                                boa_engine::property::PropertyDescriptor::builder()
-                                                    .value(val)
-                                                    .writable(true)
-                                                    .enumerable(false)
-                                                    .configurable(true)
-                                                    .build()
-                                            };
-                                            let _ = ev_obj.insert_property(
-                                                boa_engine::js_string!("_passive"),
-                                                pd2(JsValue::from(is_passive)),
-                                            );
-                                        }
-                                        // DOM: a listener may be a function OR
-                                        // an object with a `handleEvent`
-                                        // method. The element and EventTarget
-                                        // surfaces both do this; the document
-                                        // surface only handled callables, so a
-                                        // document `handleEvent` listener was
-                                        // registered and never fired (round-2
-                                        // F2 of PR #103).
-                                        if let Some(fn_obj) = callback.as_object() {
-                                            if fn_obj.is_callable() {
-                                                let _ = fn_obj.call(
-                                                    &JsValue::null(),
-                                                    &[event.clone()],
-                                                    ctx,
-                                                );
-                                            } else if let Ok(h) = fn_obj
-                                                .get(boa_engine::js_string!("handleEvent"), ctx)
-                                                && let Some(hf) = h.as_object()
-                                                && hf.is_callable()
-                                            {
-                                                let _ = hf.call(
-                                                    &JsValue::from(fn_obj.clone()),
-                                                    &[event.clone()],
-                                                    ctx,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    // stopImmediatePropagation stops the
-                                    // remaining document listeners (DOM:
-                                    // immediate halts everything after the
-                                    // listener that called it).
-                                    if event
-                                        .as_object()
-                                        .and_then(|ev| {
-                                            ev.get(boa_engine::js_string!("_stopImmediate"), ctx)
-                                                .ok()
-                                                .and_then(|v| v.as_boolean())
-                                        })
-                                        .unwrap_or(false)
-                                    {
-                                        break;
-                                    }
-                                    if let Some(ev_obj) = event.as_object() {
-                                        let dp = ev_obj
-                                            .get(boa_engine::js_string!("defaultPrevented"), ctx)
-                                            .ok()
-                                            .and_then(|v| v.as_boolean())
-                                            .unwrap_or(false);
-                                        if dp {
-                                            not_canceled = false;
-                                        }
-                                    }
+                if let Ok(lmap) = doc_for_disp.get(boa_engine::js_string!("_js_listeners"), ctx)
+                    && let Some(lm) = lmap.as_object()
+                    && let Ok(type_arr) = lm.get(boa_engine::js_string!(event_type), ctx)
+                    && let Some(arr) = type_arr.as_object()
+                {
+                    let len = arr
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    for i in 0..len {
+                        if let Ok(listener) = arr.get(i, ctx) {
+                            // Listener is {callback, passive} or raw function.
+                            let (callback, is_passive) = if let Some(lo) = listener.as_object() {
+                                let cb = lo
+                                    .get(boa_engine::js_string!("callback"), ctx)
+                                    .ok()
+                                    .unwrap_or(listener.clone());
+                                let p = lo
+                                    .get(boa_engine::js_string!("passive"), ctx)
+                                    .ok()
+                                    .and_then(|v| v.as_boolean())
+                                    .unwrap_or(false);
+                                (cb, p)
+                            } else {
+                                (listener, false)
+                            };
+                            // Set _passive flag on event.
+                            if let Some(ev_obj) = event.as_object() {
+                                let pd2 = |val: JsValue| {
+                                    boa_engine::property::PropertyDescriptor::builder()
+                                        .value(val)
+                                        .writable(true)
+                                        .enumerable(false)
+                                        .configurable(true)
+                                        .build()
+                                };
+                                let _ = ev_obj.insert_property(
+                                    boa_engine::js_string!("_passive"),
+                                    pd2(JsValue::from(is_passive)),
+                                );
+                            }
+                            // DOM: a listener may be a function OR
+                            // an object with a `handleEvent`
+                            // method. The element and EventTarget
+                            // surfaces both do this; the document
+                            // surface only handled callables, so a
+                            // document `handleEvent` listener was
+                            // registered and never fired (round-2
+                            // F2 of PR #103).
+                            if let Some(fn_obj) = callback.as_object() {
+                                if fn_obj.is_callable() {
+                                    let _ = fn_obj.call(
+                                        &JsValue::null(),
+                                        std::slice::from_ref(&event),
+                                        ctx,
+                                    );
+                                } else if let Ok(h) =
+                                    fn_obj.get(boa_engine::js_string!("handleEvent"), ctx)
+                                    && let Some(hf) = h.as_object()
+                                    && hf.is_callable()
+                                {
+                                    let _ = hf.call(
+                                        &JsValue::from(fn_obj.clone()),
+                                        std::slice::from_ref(&event),
+                                        ctx,
+                                    );
                                 }
+                            }
+                        }
+                        // stopImmediatePropagation stops the
+                        // remaining document listeners (DOM:
+                        // immediate halts everything after the
+                        // listener that called it).
+                        if event
+                            .as_object()
+                            .and_then(|ev| {
+                                ev.get(boa_engine::js_string!("_stopImmediate"), ctx)
+                                    .ok()
+                                    .and_then(|v| v.as_boolean())
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        if let Some(ev_obj) = event.as_object() {
+                            let dp = ev_obj
+                                .get(boa_engine::js_string!("defaultPrevented"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_boolean())
+                                .unwrap_or(false);
+                            if dp {
+                                not_canceled = false;
                             }
                         }
                     }
@@ -13412,14 +13242,11 @@ fn install_webrtc_stubs(ctx: &mut Context) {
             if let Ok(dc) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("Document"), ctx)
+                && let Some(dco) = dc.as_object()
+                && let Ok(pv) = dco.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(p) = pv.as_object()
             {
-                if let Some(dco) = dc.as_object() {
-                    if let Ok(pv) = dco.get(boa_engine::js_string!("prototype"), ctx) {
-                        if let Some(p) = pv.as_object() {
-                            let _ = doc.set_prototype(Some(p));
-                        }
-                    }
-                }
+                let _ = doc.set_prototype(Some(p));
             }
             Ok(JsValue::from(doc))
         });
@@ -13483,14 +13310,14 @@ fn install_webrtc_stubs(ctx: &mut Context) {
         let then_fn = NativeFunction::from_copy_closure_with_captures(
             move |_t, args: &[boa_engine::JsValue], resp_ref, ctx| {
                 let cb = args.first().cloned().unwrap_or(JsValue::undefined());
-                if let Some(cb_fn) = cb.as_object() {
-                    if cb_fn.is_callable() {
-                        let _ = cb_fn.call(
-                            &JsValue::undefined(),
-                            &[JsValue::from(resp_ref.clone())],
-                            ctx,
-                        );
-                    }
+                if let Some(cb_fn) = cb.as_object()
+                    && cb_fn.is_callable()
+                {
+                    let _ = cb_fn.call(
+                        &JsValue::undefined(),
+                        &[JsValue::from(resp_ref.clone())],
+                        ctx,
+                    );
                 }
                 Ok(JsValue::undefined())
             },
@@ -13602,13 +13429,12 @@ fn install_webrtc_stubs(ctx: &mut Context) {
     if let Ok(nav_val) = ctx
         .global_object()
         .get(boa_engine::js_string!("navigator"), ctx)
+        && let Some(nav) = nav_val.as_object()
     {
-        if let Some(nav) = nav_val.as_object() {
-            let _ = nav.insert_property(
-                boa_engine::js_string!("serviceWorker"),
-                sw_pd(JsValue::from(sw_container)),
-            );
-        }
+        let _ = nav.insert_property(
+            boa_engine::js_string!("serviceWorker"),
+            sw_pd(JsValue::from(sw_container)),
+        );
     }
 }
 
@@ -13629,24 +13455,22 @@ fn rebuild_children_mirror(o: &JsObject, s: &str, ctx: &mut Context) {
             .build()
     };
     // Clear parentNode on all existing children.
-    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-        if let Some(ca) = cv.as_object() {
-            let ca = ca.clone();
-            let len = ca
-                .get(boa_engine::js_string!("length"), ctx)
-                .ok()
-                .and_then(|v| v.as_number())
-                .unwrap_or(0.0) as u32;
-            for i in 0..len {
-                if let Ok(child) = ca.get(i as u32, ctx) {
-                    if let Some(co) = child.as_object() {
-                        let co = co.clone();
-                        let _ = co.insert_property(
-                            boa_engine::js_string!("parentNode"),
-                            pd(JsValue::null()),
-                        );
-                    }
-                }
+    if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+        && let Some(ca) = cv.as_object()
+    {
+        let ca = ca.clone();
+        let len = ca
+            .get(boa_engine::js_string!("length"), ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as u32;
+        for i in 0..len {
+            if let Ok(child) = ca.get(i, ctx)
+                && let Some(co) = child.as_object()
+            {
+                let co = co.clone();
+                let _ =
+                    co.insert_property(boa_engine::js_string!("parentNode"), pd(JsValue::null()));
             }
         }
     }
@@ -13684,14 +13508,12 @@ fn rebuild_children_mirror(o: &JsObject, s: &str, ctx: &mut Context) {
             pd(JsValue::from(o.clone())),
         );
         // Set Text.prototype so instanceof Text works.
-        if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx) {
-            if let Some(tc) = text_ctor.as_object() {
-                if let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(proto) = proto_val.as_object() {
-                        let _ = text_node.set_prototype(Some(proto));
-                    }
-                }
-            }
+        if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+            && let Some(tc) = text_ctor.as_object()
+            && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(proto) = proto_val.as_object()
+        {
+            let _ = text_node.set_prototype(Some(proto));
         }
         let new_arr = new_array(ctx);
         let _ = new_arr.push(JsValue::from(text_node), ctx);
@@ -13938,9 +13760,8 @@ fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) 
         Ok(JsValue::undefined())
     };
     for (name, mode) in [("add", 0u8), ("remove", 1u8), ("toggle", 2u8)] {
-        let f = NativeFunction::from_copy_closure(move |this, args, ctx| {
-            mutate(&this, args, ctx, mode)
-        });
+        let f =
+            NativeFunction::from_copy_closure(move |this, args, ctx| mutate(this, args, ctx, mode));
         let _ = cl_obj.insert_property(
             boa_engine::js_string!(name),
             pd(JsValue::from(
@@ -14446,81 +14267,75 @@ fn make_element_handle(
                     );
                 }
                 // Update the attributes NamedNodeMap: find or create the Attr.
-                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                    if let Some(attrs) = attrs_val.as_object() {
-                        // Build the Attr object.
-                        let attr_obj =
-                            boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("name"),
-                            pd(JsValue::from(boa_engine::js_string!(name.clone()))),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("nodeName"),
-                            pd(JsValue::from(boa_engine::js_string!(name.clone()))),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("value"),
-                            pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("nodeValue"),
-                            pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("textContent"),
-                            pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("localName"),
-                            pd(JsValue::from(boa_engine::js_string!(name.clone()))),
-                        );
-                        let _ = attr_obj
-                            .insert_property(boa_engine::js_string!("prefix"), pd(JsValue::null()));
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("namespaceURI"),
-                            pd(JsValue::null()),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("specified"),
-                            pd(JsValue::from(true)),
-                        );
-                        let _ = attr_obj.insert_property(
-                            boa_engine::js_string!("ownerElement"),
-                            pd(JsValue::from(o.clone())),
-                        );
-                        // Find if this attr already exists, else append.
-                        let len = attrs
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        let mut found_idx: Option<u32> = None;
-                        for i in 0..len {
-                            if let Ok(av) = attrs.get(i as u32, ctx) {
-                                if let Some(ao) = av.as_object() {
-                                    if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                        if an
-                                            .as_string()
-                                            .map(|s| s.to_std_string_escaped())
-                                            .as_deref()
-                                            == Some(&name)
-                                        {
-                                            found_idx = Some(i);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(attrs) = attrs_val.as_object()
+                {
+                    // Build the Attr object.
+                    let attr_obj =
+                        boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("name"),
+                        pd(JsValue::from(boa_engine::js_string!(name.clone()))),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("nodeName"),
+                        pd(JsValue::from(boa_engine::js_string!(name.clone()))),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("value"),
+                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("nodeValue"),
+                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("textContent"),
+                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("localName"),
+                        pd(JsValue::from(boa_engine::js_string!(name.clone()))),
+                    );
+                    let _ = attr_obj
+                        .insert_property(boa_engine::js_string!("prefix"), pd(JsValue::null()));
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("namespaceURI"),
+                        pd(JsValue::null()),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("specified"),
+                        pd(JsValue::from(true)),
+                    );
+                    let _ = attr_obj.insert_property(
+                        boa_engine::js_string!("ownerElement"),
+                        pd(JsValue::from(o.clone())),
+                    );
+                    // Find if this attr already exists, else append.
+                    let len = attrs
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    let mut found_idx: Option<u32> = None;
+                    for i in 0..len {
+                        if let Ok(av) = attrs.get(i, ctx)
+                            && let Some(ao) = av.as_object()
+                            && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                            && an.as_string().map(|s| s.to_std_string_escaped()).as_deref()
+                                == Some(&name)
+                        {
+                            found_idx = Some(i);
+                            break;
                         }
-                        let idx = found_idx.unwrap_or(len);
-                        let _ = attrs.insert_property(idx, pd(attr_obj.into()));
-                        if found_idx.is_none() {
-                            let _ = attrs.insert_property(
-                                boa_engine::js_string!("length"),
-                                pd(JsValue::from(len + 1)),
-                            );
-                        }
+                    }
+                    let idx = found_idx.unwrap_or(len);
+                    let _ = attrs.insert_property(idx, pd(attr_obj.into()));
+                    if found_idx.is_none() {
+                        let _ = attrs.insert_property(
+                            boa_engine::js_string!("length"),
+                            pd(JsValue::from(len + 1)),
+                        );
                     }
                 }
             }
@@ -14569,7 +14384,7 @@ fn make_element_handle(
             // properties (default ""), so returning them blindly made
             // `getAttribute('id')` yield "" for an element with NO id
             // attribute (L940, PR #129).
-            if (name != "class" && name != "id") || v.as_string().map_or(true, |s| !s.is_empty()) {
+            if (name != "class" && name != "id") || v.as_string().is_none_or(|s| !s.is_empty()) {
                 return Ok(v);
             }
         }
@@ -14589,7 +14404,7 @@ fn make_element_handle(
                         .and_then(|v| v.as_number())
                         .unwrap_or(0.0) as u32;
                     for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx)
+                        if let Ok(av) = attrs.get(i, ctx)
                             && let Some(ao) = av.as_object()
                             && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
                             && an
@@ -14621,36 +14436,33 @@ fn make_element_handle(
                 }
                 // className is empty — check NamedNodeMap to distinguish
                 // "class was removed" (return null) from edge cases.
-                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                    if let Some(attrs) = attrs_val.as_object() {
-                        let len = attrs
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        let mut found = false;
-                        for i in 0..len {
-                            if let Ok(av) = attrs.get(i as u32, ctx) {
-                                if let Some(ao) = av.as_object() {
-                                    if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                        if an
-                                            .as_string()
-                                            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                                            .as_deref()
-                                            == Some("class")
-                                        {
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(attrs) = attrs_val.as_object()
+                {
+                    let len = attrs
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    let mut found = false;
+                    for i in 0..len {
+                        if let Ok(av) = attrs.get(i, ctx)
+                            && let Some(ao) = av.as_object()
+                            && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                            && an
+                                .as_string()
+                                .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                .as_deref()
+                                == Some("class")
+                        {
+                            found = true;
+                            break;
                         }
-                        if found {
-                            return Ok(o
-                                .get(boa_engine::js_string!("className"), ctx)
-                                .unwrap_or(JsValue::null()));
-                        }
+                    }
+                    if found {
+                        return Ok(o
+                            .get(boa_engine::js_string!("className"), ctx)
+                            .unwrap_or(JsValue::null()));
                     }
                 }
             }
@@ -14681,7 +14493,7 @@ fn make_element_handle(
                 .and_then(|v| v.as_number())
                 .unwrap_or(0.0) as u32;
             for i in 0..len {
-                if let Ok(attr) = ao.get(i as u32, ctx)
+                if let Ok(attr) = ao.get(i, ctx)
                     && let Some(ao2) = attr.as_object()
                     && let Ok(an) = ao2.get(boa_engine::js_string!("name"), ctx)
                     && an
@@ -14727,57 +14539,54 @@ fn make_element_handle(
             let name = arg_string(args, 0).to_ascii_lowercase();
             if let Some(o) = this.as_object() {
                 // Remove from attributes NamedNodeMap.
-                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                    if let Some(attrs) = attrs_val.as_object() {
-                        let len = attrs
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        // Find and remove the matching attribute entry.
-                        let mut found_idx: Option<u32> = None;
-                        for i in 0..len {
-                            if let Ok(av) = attrs.get(i as u32, ctx) {
-                                if let Some(ao) = av.as_object() {
-                                    if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                        if an
-                                            .as_string()
-                                            .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                                            .as_deref()
-                                            == Some(&name)
-                                        {
-                                            found_idx = Some(i);
-                                            break;
-                                        }
-                                    }
-                                }
+                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(attrs) = attrs_val.as_object()
+                {
+                    let len = attrs
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    // Find and remove the matching attribute entry.
+                    let mut found_idx: Option<u32> = None;
+                    for i in 0..len {
+                        if let Ok(av) = attrs.get(i, ctx)
+                            && let Some(ao) = av.as_object()
+                            && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                            && an
+                                .as_string()
+                                .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                .as_deref()
+                                == Some(&name)
+                        {
+                            found_idx = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = found_idx {
+                        // Shift remaining entries down.
+                        for i in idx..len - 1 {
+                            if let Ok(next) = attrs.get(i + 1, ctx) {
+                                let pd2 = |v: JsValue| {
+                                    boa_engine::property::PropertyDescriptor::builder()
+                                        .value(v)
+                                        .writable(true)
+                                        .enumerable(true)
+                                        .configurable(true)
+                                        .build()
+                                };
+                                let _ = attrs.insert_property(i, pd2(next));
                             }
                         }
-                        if let Some(idx) = found_idx {
-                            // Shift remaining entries down.
-                            for i in idx..len - 1 {
-                                if let Ok(next) = attrs.get((i + 1) as u32, ctx) {
-                                    let pd2 = |v: JsValue| {
-                                        boa_engine::property::PropertyDescriptor::builder()
-                                            .value(v)
-                                            .writable(true)
-                                            .enumerable(true)
-                                            .configurable(true)
-                                            .build()
-                                    };
-                                    let _ = attrs.insert_property(i as u32, pd2(next));
-                                }
-                            }
-                            let _ = attrs.insert_property(
-                                boa_engine::js_string!("length"),
-                                boa_engine::property::PropertyDescriptor::builder()
-                                    .value(JsValue::from(len - 1))
-                                    .writable(true)
-                                    .enumerable(true)
-                                    .configurable(true)
-                                    .build(),
-                            );
-                        }
+                        let _ = attrs.insert_property(
+                            boa_engine::js_string!("length"),
+                            boa_engine::property::PropertyDescriptor::builder()
+                                .value(JsValue::from(len - 1))
+                                .writable(true)
+                                .enumerable(true)
+                                .configurable(true)
+                                .build(),
+                        );
                     }
                 }
                 // Clear direct property and special properties.
@@ -14885,20 +14694,17 @@ fn make_element_handle(
                         .unwrap_or(0.0) as u32;
                     let mut found = false;
                     for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                    if an
-                                        .as_string()
-                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                                        .as_deref()
-                                        == Some(&lower)
-                                    {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                            }
+                        if let Ok(av) = attrs.get(i, ctx)
+                            && let Some(ao) = av.as_object()
+                            && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                            && an
+                                .as_string()
+                                .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                .as_deref()
+                                == Some(&lower)
+                        {
+                            found = true;
+                            break;
                         }
                     }
                     found
@@ -14912,8 +14718,53 @@ fn make_element_handle(
                 Some(true) => {
                     // Set to empty string.
                     let sfn = o.get(boa_engine::js_string!("setAttribute"), ctx).ok();
-                    if let Some(sv) = sfn {
-                        if let Some(sf) = sv.as_object() {
+                    if let Some(sv) = sfn
+                        && let Some(sf) = sv.as_object()
+                    {
+                        let _ = sf.call(
+                            &JsValue::from(o.clone()),
+                            &[
+                                JsValue::from(boa_engine::js_string!(lower)),
+                                JsValue::from(boa_engine::js_string!("")),
+                            ],
+                            ctx,
+                        );
+                    }
+                    return Ok(JsValue::from(true));
+                }
+                Some(false) => {
+                    if exists {
+                        let rfn = o.get(boa_engine::js_string!("removeAttribute"), ctx).ok();
+                        if let Some(rv) = rfn
+                            && let Some(rf) = rv.as_object()
+                        {
+                            let _ = rf.call(
+                                &JsValue::from(o.clone()),
+                                &[JsValue::from(boa_engine::js_string!(name))],
+                                ctx,
+                            );
+                        }
+                    }
+                    return Ok(JsValue::from(false));
+                }
+                None => {
+                    if exists {
+                        let rfn = o.get(boa_engine::js_string!("removeAttribute"), ctx).ok();
+                        if let Some(rv) = rfn
+                            && let Some(rf) = rv.as_object()
+                        {
+                            let _ = rf.call(
+                                &JsValue::from(o.clone()),
+                                &[JsValue::from(boa_engine::js_string!(name))],
+                                ctx,
+                            );
+                        }
+                        return Ok(JsValue::from(false));
+                    } else {
+                        let sfn = o.get(boa_engine::js_string!("setAttribute"), ctx).ok();
+                        if let Some(sv) = sfn
+                            && let Some(sf) = sv.as_object()
+                        {
                             let _ = sf.call(
                                 &JsValue::from(o.clone()),
                                 &[
@@ -14922,51 +14773,6 @@ fn make_element_handle(
                                 ],
                                 ctx,
                             );
-                        }
-                    }
-                    return Ok(JsValue::from(true));
-                }
-                Some(false) => {
-                    if exists {
-                        let rfn = o.get(boa_engine::js_string!("removeAttribute"), ctx).ok();
-                        if let Some(rv) = rfn {
-                            if let Some(rf) = rv.as_object() {
-                                let _ = rf.call(
-                                    &JsValue::from(o.clone()),
-                                    &[JsValue::from(boa_engine::js_string!(name))],
-                                    ctx,
-                                );
-                            }
-                        }
-                    }
-                    return Ok(JsValue::from(false));
-                }
-                None => {
-                    if exists {
-                        let rfn = o.get(boa_engine::js_string!("removeAttribute"), ctx).ok();
-                        if let Some(rv) = rfn {
-                            if let Some(rf) = rv.as_object() {
-                                let _ = rf.call(
-                                    &JsValue::from(o.clone()),
-                                    &[JsValue::from(boa_engine::js_string!(name))],
-                                    ctx,
-                                );
-                            }
-                        }
-                        return Ok(JsValue::from(false));
-                    } else {
-                        let sfn = o.get(boa_engine::js_string!("setAttribute"), ctx).ok();
-                        if let Some(sv) = sfn {
-                            if let Some(sf) = sv.as_object() {
-                                let _ = sf.call(
-                                    &JsValue::from(o.clone()),
-                                    &[
-                                        JsValue::from(boa_engine::js_string!(lower)),
-                                        JsValue::from(boa_engine::js_string!("")),
-                                    ],
-                                    ctx,
-                                );
-                            }
                         }
                         return Ok(JsValue::from(true));
                     }
@@ -14980,30 +14786,26 @@ fn make_element_handle(
     // getAttributeNode(name) — returns the Attr object or null.
     let get_attr_node = NativeFunction::from_copy_closure(|this, args, ctx| {
         let name = arg_string(args, 0).to_ascii_lowercase();
-        if let Some(o) = this.as_object() {
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                    if an
-                                        .as_string()
-                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                                        .as_deref()
-                                        == Some(&name)
-                                    {
-                                        return Ok(av);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if let Some(o) = this.as_object()
+            && let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(attrs) = attrs_val.as_object()
+        {
+            let len = attrs
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(av) = attrs.get(i, ctx)
+                    && let Some(ao) = av.as_object()
+                    && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                    && an
+                        .as_string()
+                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                        .as_deref()
+                        == Some(&name)
+                {
+                    return Ok(av);
                 }
             }
         }
@@ -15015,33 +14817,28 @@ fn make_element_handle(
     let has_attr_ns = NativeFunction::from_copy_closure(|this, args, ctx| {
         let _ns = arg_string(args, 0);
         let name = arg_string(args, 1).to_ascii_lowercase();
-        if let Some(o) = this.as_object() {
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao
-                                    .get(boa_engine::js_string!("localName"), ctx)
-                                    .or_else(|_| ao.get(boa_engine::js_string!("name"), ctx))
-                                {
-                                    if an
-                                        .as_string()
-                                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
-                                        .as_deref()
-                                        == Some(&name)
-                                    {
-                                        return Ok(JsValue::from(true));
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if let Some(o) = this.as_object()
+            && let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(attrs) = attrs_val.as_object()
+        {
+            let len = attrs
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(av) = attrs.get(i, ctx)
+                    && let Some(ao) = av.as_object()
+                    && let Ok(an) = ao
+                        .get(boa_engine::js_string!("localName"), ctx)
+                        .or_else(|_| ao.get(boa_engine::js_string!("name"), ctx))
+                    && an
+                        .as_string()
+                        .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                        .as_deref()
+                        == Some(&name)
+                {
+                    return Ok(JsValue::from(true));
                 }
             }
         }
@@ -15076,87 +14873,81 @@ fn make_element_handle(
                 pd(JsValue::from(boa_engine::js_string!(value.clone()))),
             );
             // Update the attributes NamedNodeMap.
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let attr_obj =
-                        boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("name"),
-                        pd(JsValue::from(boa_engine::js_string!(qname.clone()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("nodeName"),
-                        pd(JsValue::from(boa_engine::js_string!(qname.clone()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("value"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("nodeValue"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("textContent"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("localName"),
-                        pd(JsValue::from(boa_engine::js_string!(local.to_string()))),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("prefix"),
-                        pd(if prefix.is_empty() {
-                            JsValue::null()
-                        } else {
-                            JsValue::from(boa_engine::js_string!(prefix.to_string()))
-                        }),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("namespaceURI"),
-                        pd(if ns.is_empty() {
-                            JsValue::null()
-                        } else {
-                            JsValue::from(boa_engine::js_string!(ns.clone()))
-                        }),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("specified"),
-                        pd(JsValue::from(true)),
-                    );
-                    let _ = attr_obj.insert_property(
-                        boa_engine::js_string!("ownerElement"),
-                        pd(JsValue::from(o.clone())),
-                    );
-                    // Find if attr with same localName already exists.
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    let mut found_idx: Option<u32> = None;
-                    for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao.get(boa_engine::js_string!("localName"), ctx) {
-                                    if an.as_string().map(|s| s.to_std_string_escaped()).as_deref()
-                                        == Some(local)
-                                    {
-                                        found_idx = Some(i);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                && let Some(attrs) = attrs_val.as_object()
+            {
+                let attr_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("name"),
+                    pd(JsValue::from(boa_engine::js_string!(qname.clone()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("nodeName"),
+                    pd(JsValue::from(boa_engine::js_string!(qname.clone()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("value"),
+                    pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("nodeValue"),
+                    pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("textContent"),
+                    pd(JsValue::from(boa_engine::js_string!(value.clone()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("localName"),
+                    pd(JsValue::from(boa_engine::js_string!(local.to_string()))),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("prefix"),
+                    pd(if prefix.is_empty() {
+                        JsValue::null()
+                    } else {
+                        JsValue::from(boa_engine::js_string!(prefix.to_string()))
+                    }),
+                );
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("namespaceURI"),
+                    pd(if ns.is_empty() {
+                        JsValue::null()
+                    } else {
+                        JsValue::from(boa_engine::js_string!(ns.clone()))
+                    }),
+                );
+                let _ = attr_obj
+                    .insert_property(boa_engine::js_string!("specified"), pd(JsValue::from(true)));
+                let _ = attr_obj.insert_property(
+                    boa_engine::js_string!("ownerElement"),
+                    pd(JsValue::from(o.clone())),
+                );
+                // Find if attr with same localName already exists.
+                let len = attrs
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                let mut found_idx: Option<u32> = None;
+                for i in 0..len {
+                    if let Ok(av) = attrs.get(i, ctx)
+                        && let Some(ao) = av.as_object()
+                        && let Ok(an) = ao.get(boa_engine::js_string!("localName"), ctx)
+                        && an.as_string().map(|s| s.to_std_string_escaped()).as_deref()
+                            == Some(local)
+                    {
+                        found_idx = Some(i);
+                        break;
                     }
-                    let idx = found_idx.unwrap_or(len);
-                    let _ = attrs.insert_property(idx, pd(attr_obj.into()));
-                    if found_idx.is_none() {
-                        let _ = attrs.insert_property(
-                            boa_engine::js_string!("length"),
-                            pd(JsValue::from(len + 1)),
-                        );
-                    }
+                }
+                let idx = found_idx.unwrap_or(len);
+                let _ = attrs.insert_property(idx, pd(attr_obj.into()));
+                if found_idx.is_none() {
+                    let _ = attrs.insert_property(
+                        boa_engine::js_string!("length"),
+                        pd(JsValue::from(len + 1)),
+                    );
                 }
             }
         }
@@ -15168,34 +14959,25 @@ fn make_element_handle(
     let get_attr_ns = NativeFunction::from_copy_closure(|this, args, ctx| {
         let _ns = arg_string(args, 0);
         let name = arg_string(args, 1);
-        if let Some(o) = this.as_object() {
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao
-                                    .get(boa_engine::js_string!("localName"), ctx)
-                                    .or_else(|_| ao.get(boa_engine::js_string!("name"), ctx))
-                                {
-                                    if an.as_string().map(|s| s.to_std_string_escaped()).as_deref()
-                                        == Some(&name)
-                                    {
-                                        if let Ok(val) =
-                                            ao.get(boa_engine::js_string!("value"), ctx)
-                                        {
-                                            return Ok(val);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if let Some(o) = this.as_object()
+            && let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(attrs) = attrs_val.as_object()
+        {
+            let len = attrs
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(av) = attrs.get(i, ctx)
+                    && let Some(ao) = av.as_object()
+                    && let Ok(an) = ao
+                        .get(boa_engine::js_string!("localName"), ctx)
+                        .or_else(|_| ao.get(boa_engine::js_string!("name"), ctx))
+                    && an.as_string().map(|s| s.to_std_string_escaped()).as_deref() == Some(&name)
+                    && let Ok(val) = ao.get(boa_engine::js_string!("value"), ctx)
+                {
+                    return Ok(val);
                 }
             }
         }
@@ -15214,17 +14996,16 @@ fn make_element_handle(
 
     // hasAttributes() — true if attributes.length > 0.
     let has_attributes = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        if let Some(o) = this.as_object() {
-            if let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(ao) = av.as_object() {
-                    let len = ao
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0);
-                    return Ok(JsValue::from(len > 0.0));
-                }
-            }
+        if let Some(o) = this.as_object()
+            && let Ok(av) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(ao) = av.as_object()
+        {
+            let len = ao
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0);
+            return Ok(JsValue::from(len > 0.0));
         }
         Ok(JsValue::from(false))
     });
@@ -15368,7 +15149,7 @@ fn make_element_handle(
                 // dispatch ghost S2 in L940).
                 let mut dup = false;
                 for i in 0..len {
-                    if let Ok(entry) = arr.get(i as u32, ctx)
+                    if let Ok(entry) = arr.get(i, ctx)
                         && let Some(eo) = entry.as_object()
                         && let Ok(cb) = eo.get(boa_engine::js_string!("callback"), ctx)
                         && let Some(cbo) = cb.as_object()
@@ -15516,25 +15297,24 @@ fn make_element_handle(
         }
         let mut not_canceled = true;
         // 1. Call on<type> property handler.
-        if !event_type.is_empty() {
-            if let Some(o) = this.as_object() {
-                let handler_prop = format!("on{}", event_type);
-                if let Ok(handler) = o.get(boa_engine::js_string!(handler_prop), ctx) {
-                    if let Some(fn_obj) = handler.as_object() {
-                        if fn_obj.is_callable() {
-                            let _ = fn_obj.call(&this, &[event.clone()], ctx);
-                            // Check defaultPrevented.
-                            if let Some(ev_obj) = event.as_object() {
-                                let dp = ev_obj
-                                    .get(boa_engine::js_string!("defaultPrevented"), ctx)
-                                    .ok()
-                                    .and_then(|v| v.as_boolean())
-                                    .unwrap_or(false);
-                                if dp {
-                                    not_canceled = false;
-                                }
-                            }
-                        }
+        if !event_type.is_empty()
+            && let Some(o) = this.as_object()
+        {
+            let handler_prop = format!("on{}", event_type);
+            if let Ok(handler) = o.get(boa_engine::js_string!(handler_prop), ctx)
+                && let Some(fn_obj) = handler.as_object()
+                && fn_obj.is_callable()
+            {
+                let _ = fn_obj.call(this, std::slice::from_ref(&event), ctx);
+                // Check defaultPrevented.
+                if let Some(ev_obj) = event.as_object() {
+                    let dp = ev_obj
+                        .get(boa_engine::js_string!("defaultPrevented"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_boolean())
+                        .unwrap_or(false);
+                    if dp {
+                        not_canceled = false;
                     }
                 }
             }
@@ -15550,102 +15330,86 @@ fn make_element_handle(
                     .and_then(|v| v.as_boolean())
             })
             .unwrap_or(false);
-        if !immediate_stop {
-            if let Some(o) = this.as_object() {
-                if let Ok(lmap) = o.get(boa_engine::js_string!("_js_listeners"), ctx) {
-                    if let Some(lm) = lmap.as_object() {
-                        if let Ok(type_arr) =
-                            lm.get(boa_engine::js_string!(event_type.clone()), ctx)
+        if !immediate_stop
+            && let Some(o) = this.as_object()
+            && let Ok(lmap) = o.get(boa_engine::js_string!("_js_listeners"), ctx)
+            && let Some(lm) = lmap.as_object()
+            && let Ok(type_arr) = lm.get(boa_engine::js_string!(event_type.clone()), ctx)
+            && let Some(arr) = type_arr.as_object()
+        {
+            let len = arr
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(listener) = arr.get(i, ctx) {
+                    // Listener is {callback, passive} or raw function.
+                    let (callback, is_passive) = if let Some(lo) = listener.as_object() {
+                        let cb = lo
+                            .get(boa_engine::js_string!("callback"), ctx)
+                            .ok()
+                            .unwrap_or(JsValue::undefined());
+                        let p = lo
+                            .get(boa_engine::js_string!("passive"), ctx)
+                            .ok()
+                            .and_then(|v| v.as_boolean())
+                            .unwrap_or(false);
+                        (cb, p)
+                    } else {
+                        (listener, false)
+                    };
+                    // Set _passive flag on event so preventDefault is a no-op.
+                    if let Some(ev_obj) = event.as_object() {
+                        let pd2 = |val: JsValue| {
+                            boa_engine::property::PropertyDescriptor::builder()
+                                .value(val)
+                                .writable(true)
+                                .enumerable(false)
+                                .configurable(true)
+                                .build()
+                        };
+                        let _ = ev_obj.insert_property(
+                            boa_engine::js_string!("_passive"),
+                            pd2(JsValue::from(is_passive)),
+                        );
+                    }
+                    if let Some(fn_obj) = callback.as_object() {
+                        if fn_obj.is_callable() {
+                            let _ = fn_obj.call(this, std::slice::from_ref(&event), ctx);
+                        } else if let Ok(he) =
+                            fn_obj.get(boa_engine::js_string!("handleEvent"), ctx)
+                            && let Some(he_fn) = he.as_object()
+                            && he_fn.is_callable()
                         {
-                            if let Some(arr) = type_arr.as_object() {
-                                let len =
-                                    arr.get(boa_engine::js_string!("length"), ctx)
-                                        .ok()
-                                        .and_then(|v| v.as_number())
-                                        .unwrap_or(0.0) as u32;
-                                for i in 0..len {
-                                    if let Ok(listener) = arr.get(i as u32, ctx) {
-                                        // Listener is {callback, passive} or raw function.
-                                        let (callback, is_passive) =
-                                            if let Some(lo) = listener.as_object() {
-                                                let cb = lo
-                                                    .get(boa_engine::js_string!("callback"), ctx)
-                                                    .ok()
-                                                    .unwrap_or(JsValue::undefined());
-                                                let p = lo
-                                                    .get(boa_engine::js_string!("passive"), ctx)
-                                                    .ok()
-                                                    .and_then(|v| v.as_boolean())
-                                                    .unwrap_or(false);
-                                                (cb, p)
-                                            } else {
-                                                (listener, false)
-                                            };
-                                        // Set _passive flag on event so preventDefault is a no-op.
-                                        if let Some(ev_obj) = event.as_object() {
-                                            let pd2 = |val: JsValue| {
-                                                boa_engine::property::PropertyDescriptor::builder()
-                                                    .value(val)
-                                                    .writable(true)
-                                                    .enumerable(false)
-                                                    .configurable(true)
-                                                    .build()
-                                            };
-                                            let _ = ev_obj.insert_property(
-                                                boa_engine::js_string!("_passive"),
-                                                pd2(JsValue::from(is_passive)),
-                                            );
-                                        }
-                                        if let Some(fn_obj) = callback.as_object() {
-                                            if fn_obj.is_callable() {
-                                                let _ = fn_obj.call(&this, &[event.clone()], ctx);
-                                            } else if let Ok(he) = fn_obj
-                                                .get(boa_engine::js_string!("handleEvent"), ctx)
-                                            {
-                                                if let Some(he_fn) = he.as_object() {
-                                                    if he_fn.is_callable() {
-                                                        let _ = he_fn.call(
-                                                            &callback,
-                                                            &[event.clone()],
-                                                            ctx,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        // stopImmediatePropagation stops the
-                                        // remaining listeners on this element
-                                        // (DOM: immediate halts everything after
-                                        // the listener that called it).
-                                        if event
-                                            .as_object()
-                                            .and_then(|ev| {
-                                                ev.get(
-                                                    boa_engine::js_string!("_stopImmediate"),
-                                                    ctx,
-                                                )
-                                                .ok()
-                                                .and_then(|v| v.as_boolean())
-                                            })
-                                            .unwrap_or(false)
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    // Check defaultPrevented after each handler.
-                                    if let Some(ev_obj) = event.as_object() {
-                                        let dp = ev_obj
-                                            .get(boa_engine::js_string!("defaultPrevented"), ctx)
-                                            .ok()
-                                            .and_then(|v| v.as_boolean())
-                                            .unwrap_or(false);
-                                        if dp {
-                                            not_canceled = false;
-                                        }
-                                    }
-                                }
-                            }
+                            let _ = he_fn.call(&callback, std::slice::from_ref(&event), ctx);
                         }
+                    }
+                    // stopImmediatePropagation stops the
+                    // remaining listeners on this element
+                    // (DOM: immediate halts everything after
+                    // the listener that called it).
+                    if event
+                        .as_object()
+                        .and_then(|ev| {
+                            ev.get(boa_engine::js_string!("_stopImmediate"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_boolean())
+                        })
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+                // Check defaultPrevented after each handler.
+                if let Some(ev_obj) = event.as_object() {
+                    let dp = ev_obj
+                        .get(boa_engine::js_string!("defaultPrevented"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_boolean())
+                        .unwrap_or(false);
+                    if dp {
+                        not_canceled = false;
                     }
                 }
             }
@@ -15729,69 +15493,56 @@ fn make_element_handle(
                         .push(ListenerAction::Remove { node_id: nid, name });
                 }
             }
-            if let Some(o) = this.as_object() {
-                if let Ok(lmap) = o.get(boa_engine::js_string!("_js_listeners"), ctx) {
-                    if let Some(lm) = lmap.as_object() {
-                        if let Ok(type_arr) =
-                            lm.get(boa_engine::js_string!(event_type.clone()), ctx)
-                        {
-                            if let Some(arr) = type_arr.as_object() {
-                                let len =
-                                    arr.get(boa_engine::js_string!("length"), ctx)
-                                        .ok()
-                                        .and_then(|v| v.as_number())
-                                        .unwrap_or(0.0) as u32;
-                                let new_arr = boa_engine::object::JsObject::with_object_proto(
-                                    ctx.intrinsics(),
-                                );
-                                let pd = |val: JsValue| {
-                                    boa_engine::property::PropertyDescriptor::builder()
-                                        .value(val)
-                                        .writable(true)
-                                        .enumerable(true)
-                                        .configurable(true)
-                                        .build()
-                                };
-                                let mut new_len = 0u32;
-                                for i in 0..len {
-                                    if let Ok(h) = arr.get(i as u32, ctx) {
-                                        // Entries are stored as {callback,
-                                        // passive} wrappers: compare the
-                                        // callback field. The old code
-                                        // compared the caller's function to
-                                        // the WRAPPER object — always false —
-                                        // so removeEventListener never
-                                        // removed anything from
-                                        // _js_listeners (round-2 S2).
-                                        let matches = h
-                                            .as_object()
-                                            .and_then(|ho| {
-                                                ho.get(boa_engine::js_string!("callback"), ctx).ok()
-                                            })
-                                            .and_then(|cb| cb.as_object())
-                                            .zip(handler_obj.as_ref())
-                                            .map(|(cbo, want)| {
-                                                boa_engine::object::JsObject::equals(&cbo, want)
-                                            })
-                                            .unwrap_or(false);
-                                        if !matches {
-                                            let _ = new_arr.insert_property(new_len, pd(h));
-                                            new_len += 1;
-                                        }
-                                    }
-                                }
-                                let _ = new_arr.insert_property(
-                                    boa_engine::js_string!("length"),
-                                    pd(JsValue::from(new_len)),
-                                );
-                                let _ = lm.insert_property(
-                                    boa_engine::js_string!(event_type),
-                                    pd(JsValue::from(new_arr)),
-                                );
-                            }
+            if let Some(o) = this.as_object()
+                && let Ok(lmap) = o.get(boa_engine::js_string!("_js_listeners"), ctx)
+                && let Some(lm) = lmap.as_object()
+                && let Ok(type_arr) = lm.get(boa_engine::js_string!(event_type.clone()), ctx)
+                && let Some(arr) = type_arr.as_object()
+            {
+                let len = arr
+                    .get(boa_engine::js_string!("length"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0) as u32;
+                let new_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+                let pd = |val: JsValue| {
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(val)
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build()
+                };
+                let mut new_len = 0u32;
+                for i in 0..len {
+                    if let Ok(h) = arr.get(i, ctx) {
+                        // Entries are stored as {callback,
+                        // passive} wrappers: compare the
+                        // callback field. The old code
+                        // compared the caller's function to
+                        // the WRAPPER object — always false —
+                        // so removeEventListener never
+                        // removed anything from
+                        // _js_listeners (round-2 S2).
+                        let matches = h
+                            .as_object()
+                            .and_then(|ho| ho.get(boa_engine::js_string!("callback"), ctx).ok())
+                            .and_then(|cb| cb.as_object())
+                            .zip(handler_obj.as_ref())
+                            .map(|(cbo, want)| boa_engine::object::JsObject::equals(&cbo, want))
+                            .unwrap_or(false);
+                        if !matches {
+                            let _ = new_arr.insert_property(new_len, pd(h));
+                            new_len += 1;
                         }
                     }
                 }
+                let _ = new_arr
+                    .insert_property(boa_engine::js_string!("length"), pd(JsValue::from(new_len)));
+                let _ = lm.insert_property(
+                    boa_engine::js_string!(event_type),
+                    pd(JsValue::from(new_arr)),
+                );
             }
             Ok(JsValue::undefined())
         },
@@ -15881,7 +15632,7 @@ fn make_element_handle(
                     // add one. Mutation showed zero behavioural difference,
                     // so it is not shipped as an unpinned "fix".
                     (0..len).any(|i| {
-                        arr.get(i as u32, ctx)
+                        arr.get(i, ctx)
                             .ok()
                             .and_then(|v| v.as_object())
                             .map(|o| boa_engine::object::JsObject::equals(&o, &child_obj))
@@ -16052,78 +15803,77 @@ fn make_element_handle(
                     .with_message("Argument is not an object")
                     .into());
             }
-            if let Some(parent_obj) = this.as_object() {
-                if let (Some(new_obj), Some(old_obj)) =
+            if let Some(parent_obj) = this.as_object()
+                && let (Some(new_obj), Some(old_obj)) =
                     (new_child.as_object(), old_child.as_object())
-                {
-                    // MEMBERSHIP is validated against THIS PARENT'S LIVE JS
-                    // MIRROR (`_children`), not `node_props.child_ids`: the
-                    // latter is frozen at bind time, so a second replaceChild
-                    // in the same script window falsely threw NotFoundError
-                    // and dropped the write (round-2 S1 — the swap-twice
-                    // idiom). `_children` is kept in step by every mirror
-                    // mutation, and the handle id comparison uses `_arisId`,
-                    // which is stable.
-                    let ref_id = read_handle_id(&old_child);
-                    let this_id = read_handle_id(&JsValue::from(parent_obj.clone()));
-                    if let (Some(rid), Some(_tid)) = (ref_id, this_id) {
-                        let old_is_child = match parent_obj
-                            .get(boa_engine::js_string!("_children"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_object())
-                        {
-                            Some(arr) => {
-                                let len =
-                                    arr.get(boa_engine::js_string!("length"), ctx)
-                                        .ok()
-                                        .and_then(|v| v.as_number())
-                                        .unwrap_or(0.0) as u32;
-                                (0..len).any(|i| {
-                                    arr.get(i as u32, ctx)
-                                        .ok()
-                                        .map(|v| read_handle_id(&v) == Some(rid))
-                                        .unwrap_or(false)
-                                })
-                            }
-                            // No mirror means populate_props never seeded it
-                            // — treat as "cannot verify" and reject, rather
-                            // than falling back to the BIND-TIME snapshot
-                            // (round-3 S1: the fallback made the mirror path
-                            // dead code and hid its staleness).
-                            None => false,
-                        };
-                        if !old_is_child {
-                            return Err(boa_engine::JsNativeError::typ()
+            {
+                // MEMBERSHIP is validated against THIS PARENT'S LIVE JS
+                // MIRROR (`_children`), not `node_props.child_ids`: the
+                // latter is frozen at bind time, so a second replaceChild
+                // in the same script window falsely threw NotFoundError
+                // and dropped the write (round-2 S1 — the swap-twice
+                // idiom). `_children` is kept in step by every mirror
+                // mutation, and the handle id comparison uses `_arisId`,
+                // which is stable.
+                let ref_id = read_handle_id(&old_child);
+                let this_id = read_handle_id(&JsValue::from(parent_obj.clone()));
+                if let (Some(rid), Some(_tid)) = (ref_id, this_id) {
+                    let old_is_child = match parent_obj
+                        .get(boa_engine::js_string!("_children"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_object())
+                    {
+                        Some(arr) => {
+                            let len = arr
+                                .get(boa_engine::js_string!("length"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .unwrap_or(0.0) as u32;
+                            (0..len).any(|i| {
+                                arr.get(i, ctx)
+                                    .ok()
+                                    .map(|v| read_handle_id(&v) == Some(rid))
+                                    .unwrap_or(false)
+                            })
+                        }
+                        // No mirror means populate_props never seeded it
+                        // — treat as "cannot verify" and reject, rather
+                        // than falling back to the BIND-TIME snapshot
+                        // (round-3 S1: the fallback made the mirror path
+                        // dead code and hid its staleness).
+                        None => false,
+                    };
+                    if !old_is_child {
+                        return Err(boa_engine::JsNativeError::typ()
                                 .with_message(
                                     "NotFoundError: The node to be replaced is not a child of this node",
                                 )
                                 .into());
-                        }
                     }
-                    // Build the replacement item: a PENDING createElement arg
-                    // materializes (the family contract), a live node moves.
-                    let item = if let Some(pid) = read_pending(&new_child) {
-                        Some(BatchItem::Pending(pid))
-                    } else {
-                        read_handle_id(&new_child).map(BatchItem::Live)
-                    };
-                    let Some(item) = item else {
-                        // The new child is neither a tree node nor a pending
-                        // createElement: nothing usable to insert. Do not
-                        // touch the tree (a bare replace would delete the old
-                        // node with nothing to take its place).
-                        return Ok(old_child);
-                    };
-                    // Mirror first, then ONE op (the ReplaceWith arm owns the
-                    // tree mutation and the pending materialization).
-                    insert_into_children(&parent_obj, &new_obj, Some(old_obj.clone()), ctx);
-                    remove_from_children(&parent_obj, &old_obj, ctx);
-                    if let Some(rid) = ref_id {
-                        b.borrow_mut().ops.push(Op::ReplaceWith {
-                            ref_id: rid,
-                            items: vec![item],
-                        });
-                    }
+                }
+                // Build the replacement item: a PENDING createElement arg
+                // materializes (the family contract), a live node moves.
+                let item = if let Some(pid) = read_pending(&new_child) {
+                    Some(BatchItem::Pending(pid))
+                } else {
+                    read_handle_id(&new_child).map(BatchItem::Live)
+                };
+                let Some(item) = item else {
+                    // The new child is neither a tree node nor a pending
+                    // createElement: nothing usable to insert. Do not
+                    // touch the tree (a bare replace would delete the old
+                    // node with nothing to take its place).
+                    return Ok(old_child);
+                };
+                // Mirror first, then ONE op (the ReplaceWith arm owns the
+                // tree mutation and the pending materialization).
+                insert_into_children(&parent_obj, &new_obj, Some(old_obj.clone()), ctx);
+                remove_from_children(&parent_obj, &old_obj, ctx);
+                if let Some(rid) = ref_id {
+                    b.borrow_mut().ops.push(Op::ReplaceWith {
+                        ref_id: rid,
+                        items: vec![item],
+                    });
                 }
             }
             Ok(old_child)
@@ -16134,17 +15884,16 @@ fn make_element_handle(
 
     // hasChildNodes() — true if childNodes.length > 0.
     let has_child_nodes = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        if let Some(o) = this.as_object() {
-            if let Ok(cn) = o.get(boa_engine::js_string!("childNodes"), ctx) {
-                if let Some(cn_obj) = cn.as_object() {
-                    let len = cn_obj
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0);
-                    return Ok(JsValue::from(len > 0.0));
-                }
-            }
+        if let Some(o) = this.as_object()
+            && let Ok(cn) = o.get(boa_engine::js_string!("childNodes"), ctx)
+            && let Some(cn_obj) = cn.as_object()
+        {
+            let len = cn_obj
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0);
+            return Ok(JsValue::from(len > 0.0));
         }
         Ok(JsValue::from(false))
     });
@@ -16359,40 +16108,36 @@ fn make_element_handle(
                     }
                 }
                 // Check xmlns attributes.
-                if let Ok(attrs) = node.get(boa_engine::js_string!("attributes"), ctx) {
-                    if let Some(ao) = attrs.as_object() {
-                        let alen = ao
-                            .get(boa_engine::js_string!("length"), ctx)
-                            .ok()
-                            .and_then(|v| v.as_number())
-                            .unwrap_or(0.0) as u32;
-                        for i in 0..alen {
-                            if let Ok(a) = ao.get(i as u32, ctx) {
-                                if let Some(a_obj) = a.as_object() {
-                                    let aname = a_obj
-                                        .get(boa_engine::js_string!("name"), ctx)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.as_string().map(|s| s.to_std_string_escaped())
-                                        })
-                                        .unwrap_or_default();
-                                    let aval = a_obj
-                                        .get(boa_engine::js_string!("value"), ctx)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.as_string().map(|s| s.to_std_string_escaped())
-                                        })
-                                        .unwrap_or_default();
-                                    // xmlns:prefix → matches non-empty prefix
-                                    if prefix_str.is_empty() {
-                                        if aname == "xmlns" {
-                                            return Ok(JsValue::from(boa_engine::js_string!(aval)));
-                                        }
-                                    } else {
-                                        if aname == format!("xmlns:{}", prefix_str) {
-                                            return Ok(JsValue::from(boa_engine::js_string!(aval)));
-                                        }
-                                    }
+                if let Ok(attrs) = node.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(ao) = attrs.as_object()
+                {
+                    let alen = ao
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    for i in 0..alen {
+                        if let Ok(a) = ao.get(i, ctx)
+                            && let Some(a_obj) = a.as_object()
+                        {
+                            let aname = a_obj
+                                .get(boa_engine::js_string!("name"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                                .unwrap_or_default();
+                            let aval = a_obj
+                                .get(boa_engine::js_string!("value"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                                .unwrap_or_default();
+                            // xmlns:prefix → matches non-empty prefix
+                            if prefix_str.is_empty() {
+                                if aname == "xmlns" {
+                                    return Ok(JsValue::from(boa_engine::js_string!(aval)));
+                                }
+                            } else {
+                                if aname == format!("xmlns:{}", prefix_str) {
+                                    return Ok(JsValue::from(boa_engine::js_string!(aval)));
                                 }
                             }
                         }
@@ -16436,14 +16181,14 @@ fn make_element_handle(
                     .ok()
             })
             .and_then(|v| v.as_object());
-        if let Some(lf) = lookup_fn {
-            if let Ok(result) = lf.call(this, &[JsValue::null()], ctx) {
-                let result_str = result
-                    .as_string()
-                    .map(|s| s.to_std_string_escaped())
-                    .unwrap_or_default();
-                return Ok(JsValue::from(result_str == ns_str));
-            }
+        if let Some(lf) = lookup_fn
+            && let Ok(result) = lf.call(this, &[JsValue::null()], ctx)
+        {
+            let result_str = result
+                .as_string()
+                .map(|s| s.to_std_string_escaped())
+                .unwrap_or_default();
+            return Ok(JsValue::from(result_str == ns_str));
         }
         // Fallback: default namespace is null/empty.
         Ok(JsValue::from(ns_str.is_empty()))
@@ -16744,19 +16489,14 @@ fn make_element_handle(
                     // that would destroy the ref with nothing to replace it
                     // (round-6 S3).
                     let no_args = args.is_empty();
-                    if no_args || !items.is_empty() {
-                        if let Some(ref_id) = ref_id {
-                            for child_obj in &staged {
-                                insert_into_children(
-                                    &parent_obj,
-                                    child_obj,
-                                    Some(obj.clone()),
-                                    ctx,
-                                );
-                            }
-                            remove_from_children(&parent_obj, &obj, ctx);
-                            b.borrow_mut().ops.push(Op::ReplaceWith { ref_id, items });
+                    if (no_args || !items.is_empty())
+                        && let Some(ref_id) = ref_id
+                    {
+                        for child_obj in &staged {
+                            insert_into_children(&parent_obj, child_obj, Some(obj.clone()), ctx);
                         }
+                        remove_from_children(&parent_obj, &obj, ctx);
+                        b.borrow_mut().ops.push(Op::ReplaceWith { ref_id, items });
                     }
                 }
             }
@@ -16891,14 +16631,12 @@ fn make_element_handle(
             boa_engine::js_string!("nodeName"),
             pd(JsValue::from(boa_engine::js_string!("#text"))),
         );
-        if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx) {
-            if let Some(tc) = text_ctor.as_object() {
-                if let Ok(pv) = tc.get(boa_engine::js_string!("prototype"), ctx) {
-                    if let Some(p) = pv.as_object() {
-                        let _ = tn.set_prototype(Some(p));
-                    }
-                }
-            }
+        if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+            && let Some(tc) = text_ctor.as_object()
+            && let Ok(pv) = tc.get(boa_engine::js_string!("prototype"), ctx)
+            && let Some(p) = pv.as_object()
+        {
+            let _ = tn.set_prototype(Some(p));
         }
         if let Some(obj) = this.as_object() {
             let parent = obj
@@ -17359,50 +17097,40 @@ fn make_element_handle(
                 .configurable(true)
                 .build()
         };
-        if let Some(o) = this.as_object() {
-            if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx) {
-                if let Some(attrs) = attrs_val.as_object() {
-                    let len = attrs
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    for i in 0..len {
-                        if let Ok(av) = attrs.get(i as u32, ctx) {
-                            if let Some(ao) = av.as_object() {
-                                if let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx) {
-                                    if let Some(an_s) = an.as_string() {
-                                        let name = an_s.to_std_string_escaped();
-                                        if name.starts_with("data-") {
-                                            let key: String = name[5..]
-                                                .split('-')
-                                                .enumerate()
-                                                .map(|(i, part)| {
-                                                    if i == 0 {
-                                                        part.to_string()
-                                                    } else {
-                                                        let mut c = part.chars();
-                                                        c.next()
-                                                            .map(|f| {
-                                                                f.to_uppercase().collect::<String>()
-                                                            })
-                                                            .unwrap_or_default()
-                                                            + c.as_str()
-                                                    }
-                                                })
-                                                .collect();
-                                            if let Ok(val) =
-                                                ao.get(boa_engine::js_string!("value"), ctx)
-                                            {
-                                                let _ = ds.insert_property(
-                                                    boa_engine::js_string!(key),
-                                                    pd(val),
-                                                );
-                                            }
-                                        }
-                                    }
+        if let Some(o) = this.as_object()
+            && let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+            && let Some(attrs) = attrs_val.as_object()
+        {
+            let len = attrs
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(av) = attrs.get(i, ctx)
+                    && let Some(ao) = av.as_object()
+                    && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                    && let Some(an_s) = an.as_string()
+                {
+                    let name = an_s.to_std_string_escaped();
+                    if let Some(key_raw) = name.strip_prefix("data-") {
+                        let key: String = key_raw
+                            .split('-')
+                            .enumerate()
+                            .map(|(i, part)| {
+                                if i == 0 {
+                                    part.to_string()
+                                } else {
+                                    let mut c = part.chars();
+                                    c.next()
+                                        .map(|f| f.to_uppercase().collect::<String>())
+                                        .unwrap_or_default()
+                                        + c.as_str()
                                 }
-                            }
+                            })
+                            .collect();
+                        if let Ok(val) = ao.get(boa_engine::js_string!("value"), ctx) {
+                            let _ = ds.insert_property(boa_engine::js_string!(key), pd(val));
                         }
                     }
                 }
@@ -17457,7 +17185,7 @@ fn make_element_handle(
     let tc_set = NativeFunction::from_copy_closure_with_captures(
         |this, args, b, ctx| {
             if let Some(o) = this.as_object() {
-                let val = args.first().map(|v| v.clone()).unwrap_or(JsValue::null());
+                let val = args.first().cloned().unwrap_or(JsValue::null());
                 let s = if val.is_null() {
                     String::new()
                 } else {
@@ -17526,32 +17254,30 @@ fn make_element_handle(
 
     // firstChild/lastChild as accessors: read from _children array.
     let fc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        if let Some(o) = this.as_object() {
-            if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                if let Some(ca) = cv.as_object() {
-                    let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
-                    if v.is_undefined() {
-                        return Ok(JsValue::null());
-                    }
-                    return Ok(v);
-                }
+        if let Some(o) = this.as_object()
+            && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+            && let Some(ca) = cv.as_object()
+        {
+            let v = ca.get(0u32, ctx).unwrap_or(JsValue::null());
+            if v.is_undefined() {
+                return Ok(JsValue::null());
             }
+            return Ok(v);
         }
         Ok(JsValue::null())
     });
     let lc_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        if let Some(o) = this.as_object() {
-            if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                if let Some(ca) = cv.as_object() {
-                    let len = ca
-                        .get(boa_engine::js_string!("length"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_number())
-                        .unwrap_or(0.0) as u32;
-                    if len > 0 {
-                        return Ok(ca.get(len - 1, ctx).unwrap_or(JsValue::null()));
-                    }
-                }
+        if let Some(o) = this.as_object()
+            && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+            && let Some(ca) = cv.as_object()
+        {
+            let len = ca
+                .get(boa_engine::js_string!("length"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0) as u32;
+            if len > 0 {
+                return Ok(ca.get(len - 1, ctx).unwrap_or(JsValue::null()));
             }
         }
         Ok(JsValue::null())
@@ -17584,12 +17310,11 @@ fn make_element_handle(
     );
     // childNodes as accessor: returns _children array (or empty array).
     let cn_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        if let Some(o) = this.as_object() {
-            if let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx) {
-                if cv.is_object() {
-                    return Ok(cv);
-                }
-            }
+        if let Some(o) = this.as_object()
+            && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+            && cv.is_object()
+        {
+            return Ok(cv);
         }
         Ok(JsValue::from(new_array(ctx)))
     });

@@ -51,11 +51,7 @@ fn main() {
                 .iter()
                 .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
                 .count();
-            let pct = if total > 0 {
-                non_black * 100 / total
-            } else {
-                0
-            };
+            let pct = (non_black * 100).checked_div(total).unwrap_or(0);
             eprintln!(
                 "Rendered {}x{}: non-black {}/{} ({}%)",
                 frame.width, frame.height, non_black, total, pct

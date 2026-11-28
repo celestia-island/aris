@@ -601,7 +601,7 @@ fn js_globals_tests() -> Vec<TestResult> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rt.bind_and_run(&mut doc, &scripts.join("\n;\n"));
                 }));
-                (result.is_ok(), format!("console.log ran without crash"))
+                (result.is_ok(), "console.log ran without crash".to_string())
             }
         ),
         t!(
