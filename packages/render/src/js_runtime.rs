@@ -14691,18 +14691,20 @@ fn make_element_handle(
                     return Ok(JsValue::from(true));
                 }
             }
-            // `class` consistency (round-2 S1): className / classList writes do
-            // NOT update the map, but getAttribute('class') reports them via
-            // its className fall-back — so hasAttribute must agree rather than
-            // answering false where getAttribute answers a value.
-            if name_lower == "class"
-                && let Ok(cn) = o.get(boa_engine::js_string!("className"), ctx)
-                && cn
-                    .as_string()
-                    .map(|s| !s.to_std_string_escaped().is_empty())
-                    .unwrap_or(false)
-            {
-                return Ok(JsValue::from(true));
+            // `class` / `id` consistency: className, classList AND `el.id = x`
+            // writes do NOT update the map, but getAttribute reports them via
+            // its own-property fall-backs — so hasAttribute must agree rather
+            // than answering false where getAttribute answers a value
+            // (round-2 S1 for class; round-2 S2 of PR #129 for id).
+            for (prop, attr) in [("className", "class"), ("id", "id")] {
+                if name_lower == attr
+                    && let Ok(v) = o.get(boa_engine::js_string!(prop), ctx)
+                    && v.as_string()
+                        .map(|s| !s.to_std_string_escaped().is_empty())
+                        .unwrap_or(false)
+                {
+                    return Ok(JsValue::from(true));
+                }
             }
             return Ok(JsValue::from(false));
         }
@@ -26875,10 +26877,17 @@ mod get_attribute_absent_tests {
             e.setAttribute('id', '');
             r.push('empty=' + JSON.stringify(e.getAttribute('id')));
             r.push('emptyHas=' + e.hasAttribute('id'));
-            // Assigning an id round-trips.
+            // Assigning an id round-trips AND hasAttribute agrees (round-2
+            // S2: `el.id = x` does not touch the attribute map).
             var f = document.createElement('div');
             f.id = 'zz';
             r.push('assigned=' + f.getAttribute('id'));
+            r.push('assignedHas=' + f.hasAttribute('id'));
+            // Same for className (the class-side counterpart).
+            var g = document.createElement('div');
+            g.className = 'cc';
+            r.push('cnGet=' + g.getAttribute('class'));
+            r.push('cnHas=' + g.hasAttribute('class'));
             // Other absent attributes stay null.
             r.push('nope=' + String(c.getAttribute('nope')));
             document.getElementById('out').setText(r.join(' '));
@@ -26886,7 +26895,7 @@ mod get_attribute_absent_tests {
         assert_eq!(
             out,
             "body=null bodyType=object ce=null real=h empty=\"\" emptyHas=true \
-             assigned=zz nope=null",
+             assigned=zz assignedHas=true cnGet=cc cnHas=true nope=null",
             "getAttribute('id') must be null when the attribute is absent, \
              \"\" for a genuine id=\"\", and the real value otherwise"
         );
