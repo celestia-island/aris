@@ -9956,28 +9956,58 @@ fn insert_into_children(
                 }
             }
         }
+        // DOM move semantics (round-2, PR #122): a child already in the
+        // mirror is MOVED — remove it from its current slot first (shifting
+        // the anchor if the old slot was at or before it), then insert at
+        // the anchor. The bare splice used to DUPLICATE the child: on
+        // [b, i, u], `insertBefore(i, b)` left [i, b, i, u] (n=4).
+        let child_id = read_handle_id(&JsValue::from(child.clone()));
+        let mut old_idx: Option<u32> = None;
+        for i in 0..len {
+            if let Ok(v) = arr.at(i, ctx) {
+                if let Some(o) = v.as_object() {
+                    if JsObject::equals(&o, &child) {
+                        old_idx = Some(i);
+                        break;
+                    }
+                    if let Some(cid) = child_id
+                        && read_handle_id(&v) == Some(cid)
+                    {
+                        old_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
         let splice_fn = arr
             .get(boa_engine::js_string!("splice"), ctx)
             .ok()
             .and_then(|v| v.as_object());
-        if let Some(sf) = splice_fn {
-            if sf.is_callable() {
-                let arr_obj2: &JsObject = &*arr;
-                let _ = sf.call(
-                    &JsValue::from(arr_obj2.clone()),
-                    &[
-                        JsValue::from(ref_idx as i32),
-                        JsValue::from(0i32),
-                        JsValue::from(child.clone()),
-                    ],
-                    ctx,
-                );
-            } else {
-                let _ = arr.push(JsValue::from(child.clone()), ctx);
+        let mut do_splice = |args: &[JsValue], ctx: &mut Context| -> bool {
+            if let Some(sf) = splice_fn.as_ref() {
+                if sf.is_callable() {
+                    let arr_obj2: &JsObject = &*arr;
+                    let _ = sf.call(&JsValue::from(arr_obj2.clone()), args, ctx);
+                    return true;
+                }
             }
-        } else {
             let _ = arr.push(JsValue::from(child.clone()), ctx);
+            false
+        };
+        if let Some(oi) = old_idx {
+            do_splice(&[JsValue::from(oi as i32), JsValue::from(1i32)], ctx);
+            if oi < ref_idx {
+                ref_idx -= 1;
+            }
         }
+        do_splice(
+            &[
+                JsValue::from(ref_idx as i32),
+                JsValue::from(0i32),
+                JsValue::from(child.clone()),
+            ],
+            ctx,
+        );
     }
     let _ = child.insert_property(
         boa_engine::js_string!("parentNode"),
@@ -25384,6 +25414,99 @@ mod childnodes_snapshot_sync_tests {
         assert_eq!(
             out, "lastId=fresh entryLen=4",
             "the appended child must be readable through the childNodes array"
+        );
+    }
+}
+
+#[cfg(test)]
+mod insertbefore_move_tests {
+    //! PR #122 (c7): insertBefore on a child ALREADY in the mirror used to
+    //! DUPLICATE it (bare splice, no removal) — on [b, i, u],
+    //! `d.insertBefore(i, b)` left [i, b, i, u] (n=4). DOM move semantics:
+    //! remove from the old slot first (shifting the anchor when the old slot
+    //! was at or before it), then insert at the anchor.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><b id="b">B</b><i id="i">I</i><u id="u">U</u></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn insertbefore_moves_an_existing_child() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var b = document.getElementById('b');
+            var i = document.getElementById('i');
+            var u = document.getElementById('u');
+            var ari = function (n) { return n && n._arisId; };
+            var r = [];
+            // insertBefore(i, b): move i before b → [i, b, u]
+            d.insertBefore(i, b);
+            r.push('m1fc=' + (ari(d.firstChild) === ari(i)));
+            r.push('m1lc=' + (ari(d.lastChild) === ari(u)));
+            r.push('m1n=' + d.childNodes.length);
+            // insertBefore(i, i): same-position no-op
+            d.insertBefore(i, i);
+            r.push('m2fc=' + (ari(d.firstChild) === ari(i)));
+            r.push('m2n=' + d.childNodes.length);
+            // insertBefore(u, i): move u before i → [u, i, b]
+            d.insertBefore(u, i);
+            r.push('m3fc=' + (ari(d.firstChild) === ari(u)));
+            r.push('m3lc=' + (ari(d.lastChild) === ari(b)));
+            r.push('m3n=' + d.childNodes.length);
+            // BACKWARD move (round-2 S2): [u, i, b] --insertBefore(b, i)-->
+            // [u, b, i]. This is the shape where the old slot (2) is AFTER
+            // the anchor (1): the anchor must NOT shift. The reverse —
+            // old slot BEFORE the anchor — shifts. Both are asserted below.
+            d.insertBefore(b, i);
+            r.push('m4fc=' + (ari(d.firstChild) === ari(u)));
+            r.push('m4lc=' + (ari(d.lastChild) === ari(i)));
+            r.push('m4n=' + d.childNodes.length);
+            // FORWARD move with shift: [u, b, i] --insertBefore(u, i)-->
+            // [b, u, i]; the old slot (0) is BEFORE the anchor (2), so the
+            // anchor must shift to 1 after the removal.
+            d.insertBefore(u, i);
+            r.push('m5o=' + (ari(d.childNodes[0]) === ari(b)) +
+                '/' + (ari(d.childNodes[1]) === ari(u)) +
+                '/' + (ari(d.childNodes[2]) === ari(i)));
+            r.push('m5n=' + d.childNodes.length);
+            // fresh element inserted before the new head
+            var sp = document.createElement('span');
+            sp.id = 'sp';
+            d.insertBefore(sp, b);
+            r.push('m6fc=' + (ari(d.firstChild) === ari(sp)));
+            r.push('m6n=' + d.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "m1fc=true m1lc=true m1n=3 m2fc=true m2n=3 \
+             m3fc=true m3lc=true m3n=3 \
+             m4fc=true m4lc=true m4n=3 m5o=true/true/true m5n=3 \
+             m6fc=true m6n=4",
+            "insertBefore must MOVE an existing child (no duplicates), keep \
+             same-position no-ops in place, and place new children correctly"
         );
     }
 }
