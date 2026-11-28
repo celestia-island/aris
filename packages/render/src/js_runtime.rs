@@ -12755,7 +12755,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     .get(2)
                     .and_then(|o| o.as_object())
                     .and_then(|o| o.get(boa_engine::js_string!("passive"), ctx).ok())
-                    .and_then(|v| v.as_boolean());
+                    // WebIDL ToBoolean, same as `capture` (PR #125 R2 S3:
+                    // `{passive: 1}` used to read as absent).
+                    .map(|v| v.to_boolean());
                 let is_passive_event = matches!(
                     event_type.as_str(),
                     "touchstart" | "touchmove" | "wheel" | "mousewheel"
@@ -12793,18 +12795,22 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 // document is the outermost capture target and is NOT a
                 // blitz node, so it is dispatched separately rather than as
                 // a chain run — its capture listeners must run FIRST).
+                // WebIDL: `AddEventListenerOptions.capture` is a `boolean`
+                // member, so it goes through **ToBoolean** — a truthy
+                // non-boolean (`{capture: 1}`, `{capture: 'yes'}`) captures.
+                // `as_boolean()` is a STRICT type test and returns None for
+                // those (PR #124 R2 S3).
                 let capture_doc = args
                     .get(2)
                     .map(|v| {
-                        v.as_boolean().unwrap_or_else(|| {
+                        if let Some(b) = v.as_boolean() {
+                            b
+                        } else {
                             v.as_object()
-                                .and_then(|o| {
-                                    o.get(boa_engine::js_string!("capture"), ctx)
-                                        .ok()
-                                        .and_then(|c| c.as_boolean())
-                                })
+                                .and_then(|o| o.get(boa_engine::js_string!("capture"), ctx).ok())
+                                .map(|c| c.to_boolean())
                                 .unwrap_or(false)
-                        })
+                        }
                     })
                     .unwrap_or(false);
                 let _ = listener_obj.insert_property(
@@ -14922,7 +14928,8 @@ fn make_element_handle(
                 .get(2)
                 .and_then(|o| o.as_object())
                 .and_then(|o| o.get(boa_engine::js_string!("passive"), ctx).ok())
-                .and_then(|v| v.as_boolean());
+                // WebIDL ToBoolean, same as `capture` (PR #125 R2 S3).
+                .map(|v| v.to_boolean());
             // Determine default passive: touchstart, touchmove, wheel, mousewheel
             // are passive by default on window/document/documentElement/body.
             let is_passive_event = matches!(
@@ -15067,18 +15074,19 @@ fn make_element_handle(
                 // Phase flag: `addEventListener(type, fn, true)` or
                 // `{capture: true}` (PR #125). Previously `capture` was not
                 // read anywhere, so every handler ran in the bubble walk.
+                // WebIDL ToBoolean (see the document site): truthy
+                // non-booleans capture, plenty of pages pass `1`.
                 let capture = args
                     .get(2)
                     .map(|v| {
-                        v.as_boolean().unwrap_or_else(|| {
+                        if let Some(b) = v.as_boolean() {
+                            b
+                        } else {
                             v.as_object()
-                                .and_then(|o| {
-                                    o.get(boa_engine::js_string!("capture"), ctx)
-                                        .ok()
-                                        .and_then(|c| c.as_boolean())
-                                })
+                                .and_then(|o| o.get(boa_engine::js_string!("capture"), ctx).ok())
+                                .map(|c| c.to_boolean())
                                 .unwrap_or(false)
-                        })
+                        }
                     })
                     .unwrap_or(false);
                 b.borrow_mut().listener_actions.push(ListenerAction::Add {
@@ -25920,6 +25928,167 @@ mod capture_phase_tests {
         assert_eq!(
             out, "h-cap,b-bub",
             "the options-object form of capture must be honoured too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capture_toboolean_tests {
+    //! WebIDL: `AddEventListenerOptions.capture` is a `boolean` member, so it
+    //! goes through ToBoolean — `{capture: 1}` / `{capture: 'yes'}` capture.
+    //! The previous `as_boolean()` was a STRICT type test and returned None
+    //! for those (PR #124 R2 S3).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn click_and_read(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="host"><div id="btn">B</div></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        let btn = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("btn"))
+            .map(|(i, _)| i.as_u64())
+            .expect("missing #btn");
+        rt.fire_click(&mut doc, btn);
+        rt.bind_and_run(
+            &mut doc,
+            r#"document.getElementById('out').setText(window.__log.join(','));"#,
+        );
+        out_of(&doc)
+    }
+
+    /// Truthy non-boolean `capture` values capture (ToBoolean).
+    #[test]
+    fn truthy_capture_values_capture() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            host.addEventListener('click', function () { log.push('n1'); }, { capture: 1 });
+            host.addEventListener('click', function () { log.push('s'); }, { capture: 'yes' });
+            host.addEventListener('click', function () { log.push('o'); }, { capture: {} });
+            btn.addEventListener('click', function () { log.push('bub'); }, false);
+        "#,
+        );
+        assert_eq!(
+            out, "n1,s,o,bub",
+            "all three truthy capture values must capture (ToBoolean) and run \
+             before the target bubble, in registration order"
+        );
+    }
+
+    /// The DOCUMENT surface must apply the same ToBoolean (R2 S2: the
+    /// element-surface tests alone left the document site un-mutatable by
+    /// the suite — reverting it kept all 238 green).
+    #[test]
+    fn document_surface_applies_toboolean() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            document.addEventListener('click', function () { log.push('d-cap'); }, { capture: 1 });
+            document.addEventListener('click', function () { log.push('d-bub'); }, false);
+            host.addEventListener('click', function () { log.push('h-cap'); }, true);
+            btn.addEventListener('click', function () { log.push('b-bub'); }, false);
+        "#,
+        );
+        assert_eq!(
+            out, "d-cap,h-cap,b-bub,d-bub",
+            "{{capture: 1}} on the DOCUMENT must capture (ToBoolean) — it runs \
+             before the node walk, not in the final bubble slot"
+        );
+    }
+
+    /// `passive` goes through the same WebIDL ToBoolean (R3: the `passive`
+    /// patch had NO test coverage). Verified on the lane that honours it —
+    /// a cancelable Event + dispatchEvent, where preventDefault is a no-op
+    /// only when passive.
+    #[test]
+    fn passive_option_applies_toboolean() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            // A FRESH element per case: re-using one accumulated listeners
+            // (the earlier draft's removeEventListener passed a different
+            // function, so nothing was removed).
+            function fire(opts, tag) {
+                var el = document.createElement('div');
+                el.addEventListener('ping', function (e) {
+                    e.preventDefault();
+                    log.push(tag + '=' + e.defaultPrevented);
+                }, opts);
+                var ev = new Event('ping', { cancelable: true });
+                el.dispatchEvent(ev);
+            }
+            // passive truthy → preventDefault is a no-op → defaultPrevented false
+            fire({ passive: 1 }, 'p1');
+            // passive falsy → preventDefault works → defaultPrevented true
+            fire({ passive: 0 }, 'p0');
+            // omitted → not passive
+            fire({}, 'pom');
+            // DOCUMENT surface passive (R3: both registration sites were
+            // patched, so both need coverage — the element-only draft left
+            // the document site un-mutatable).
+            document.addEventListener('dping', function (e) {
+                e.preventDefault();
+                log.push('dp=' + e.defaultPrevented);
+            }, { passive: 1 });
+            document.dispatchEvent(new Event('dping', { cancelable: true }));
+            document.getElementById('out').setText(log.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out, "p1=false,p0=true,pom=true,dp=false",
+            "{{passive:1}} must be passive (ToBoolean): preventDefault is a no-op; \
+             {{passive:0}} and omitted are not passive"
+        );
+    }
+
+    /// Falsy values do NOT capture — including `0`, `''`, `null`, and the
+    /// omitted/undefined members.
+    #[test]
+    fn falsy_capture_values_do_not_capture() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            btn.addEventListener('click', function () { log.push('bub'); }, false);
+            host.addEventListener('click', function () { log.push('zero'); }, { capture: 0 });
+            host.addEventListener('click', function () { log.push('empty'); }, { capture: '' });
+            host.addEventListener('click', function () { log.push('null'); }, { capture: null });
+            host.addEventListener('click', function () { log.push('omitted'); }, {});
+        "#,
+        );
+        assert_eq!(
+            out, "bub,zero,empty,null,omitted",
+            "falsy capture members must not capture: target bubble first, then \
+             the ancestor's bubble listeners in registration order"
         );
     }
 }
