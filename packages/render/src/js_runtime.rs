@@ -2628,6 +2628,11 @@ fn cached_element_handle(
         // paths call set_element_prototype directly; the prototype objects
         // themselves were only just created).
         set_element_prototype(&handle, &snap.tag_name, ctx);
+        // Element members that only the `createElement` branch used to
+        // install. Without this, EVERY handle from `getElementById` /
+        // `querySelector` / the collections lacked `classList` entirely and
+        // `d.classList.length` threw TypeError (L940, PR #131).
+        install_class_list(&handle, ctx);
     }
     Ok(handle)
 }
@@ -13686,6 +13691,219 @@ fn rebuild_children_mirror(o: &JsObject, s: &str, ctx: &mut Context) {
         let _ = new_arr.push(JsValue::from(text_node), ctx);
         let _ = o.insert_property(boa_engine::js_string!("_children"), pd(new_arr.into()));
     }
+}
+
+/// Attach a live `classList` (DOMTokenList) to a handle.
+///
+/// L940: `classList` used to be installed ONLY by the `createElement`
+/// branch of `install_document`, so a handle from `getElementById` /
+/// `querySelector` / the collections had none at all —
+/// `d.classList.length` threw `TypeError: cannot convert 'null' or
+/// 'undefined' to object`. Installing it in `make_element_handle` covers
+/// every mint path, because `cached_element_handle` and the `createElement`
+/// branch both go through that function.
+///
+/// The token list reads `className` from `_element` on every access, so it
+/// stays live without needing to be rebuilt.
+fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) {
+    let cl_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    let pd = |v: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(v)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    // Internal back-reference: non-enumerable so the #118 element-surface
+    // contract (`for..in` / Object.keys yield nothing) still holds — this
+    // helper runs AFTER populate_enumerable_sweep, so it must install
+    // already-non-enumerable members itself.
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("_element"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(handle.clone())
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+
+    let tokens_of = |this: &JsValue, ctx: &mut Context| -> Vec<String> {
+        this.as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
+            .unwrap_or_default()
+    };
+    let write_tokens = |this: &JsValue, toks: &[String], ctx: &mut Context| {
+        if let Some(o) = this.as_object()
+            && let Ok(el) = o.get(boa_engine::js_string!("_element"), ctx)
+            && let Some(el) = el.as_object()
+        {
+            let _ = el.set(
+                boa_engine::js_string!("className"),
+                JsValue::from(boa_engine::js_string!(toks.join(" "))),
+                true,
+                ctx,
+            );
+        }
+    };
+
+    let len_get = NativeFunction::from_copy_closure(|this, _a, ctx| {
+        let o = this.as_object();
+        let n = o
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().count())
+            .unwrap_or(0);
+        Ok(JsValue::from(n as u32))
+    });
+    let len_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), len_get).build();
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("length"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(len_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+
+    let contains_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let want = args
+            .first()
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .unwrap_or_default();
+        let has = this
+            .as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().any(|t| t == want))
+            .unwrap_or(false);
+        Ok(JsValue::from(has))
+    });
+    let item_fn = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let idx = args.first().and_then(|v| v.as_number()).unwrap_or(-1.0);
+        let toks: Vec<String> = this
+            .as_object()
+            .and_then(|o| o.get(boa_engine::js_string!("_element"), ctx).ok())
+            .and_then(|e| e.as_object())
+            .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+            .map(|s| s.split_whitespace().map(|t| t.to_string()).collect())
+            .unwrap_or_default();
+        if idx < 0.0 {
+            return Ok(JsValue::null());
+        }
+        match toks.get(idx as usize) {
+            Some(t) => Ok(JsValue::from(boa_engine::js_string!(t.clone()))),
+            None => Ok(JsValue::null()),
+        }
+    });
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("contains"),
+        pd(JsValue::from(
+            boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), contains_fn).build(),
+        )),
+    );
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("item"),
+        pd(JsValue::from(
+            boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), item_fn).build(),
+        )),
+    );
+    // add / remove mutate className through the handle.
+    for (name, adding) in [("add", true), ("remove", false)] {
+        let f = NativeFunction::from_copy_closure(move |this, args, ctx| {
+            let mut toks = {
+                let o = this.as_object();
+                o.map(|o| {
+                    o.get(boa_engine::js_string!("_element"), ctx)
+                        .ok()
+                        .and_then(|e| e.as_object())
+                        .and_then(|e| e.get(boa_engine::js_string!("className"), ctx).ok())
+                        .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
+                        .map(|s| {
+                            s.split_whitespace()
+                                .map(|t| t.to_string())
+                                .collect::<Vec<String>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+            };
+            for a in args.iter() {
+                if let Some(s) = a.as_string() {
+                    let t = s.to_std_string_escaped();
+                    if adding {
+                        if !toks.iter().any(|x| x == &t) {
+                            toks.push(t);
+                        }
+                    } else {
+                        toks.retain(|x| x != &t);
+                    }
+                }
+            }
+            if let Some(o) = this.as_object()
+                && let Ok(el) = o.get(boa_engine::js_string!("_element"), ctx)
+                && let Some(el) = el.as_object()
+            {
+                let _ = el.set(
+                    boa_engine::js_string!("className"),
+                    JsValue::from(boa_engine::js_string!(toks.join(" "))),
+                    true,
+                    ctx,
+                );
+            }
+            Ok(JsValue::undefined())
+        });
+        let _ = cl_obj.insert_property(
+            boa_engine::js_string!(name),
+            pd(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), f).build(),
+            )),
+        );
+    }
+    let _ = &tokens_of;
+    let _ = &write_tokens;
+
+    let _ = handle.insert_property(
+        boa_engine::js_string!("_classListCache"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(cl_obj))
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+    let cl_getter = NativeFunction::from_copy_closure(|this, _a, ctx| {
+        if let Some(o) = this.as_object()
+            && let Ok(cl) = o.get(boa_engine::js_string!("_classListCache"), ctx)
+            && !cl.is_null()
+            && !cl.is_undefined()
+        {
+            return Ok(cl);
+        }
+        Ok(JsValue::null())
+    });
+    let cl_get = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cl_getter).build();
+    let noop = NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::undefined()));
+    let cl_set = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), noop).build();
+    let _ = handle.insert_property(
+        boa_engine::js_string!("classList"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(cl_get)
+            .set(cl_set)
+            .enumerable(false) // see the _element note above
+            .configurable(true)
+            .build(),
+    );
 }
 
 fn make_element_handle(
@@ -26089,6 +26307,74 @@ mod capture_toboolean_tests {
             out, "bub,zero,empty,null,omitted",
             "falsy capture members must not capture: target bubble first, then \
              the ancestor's bubble listeners in registration order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod classlist_byid_tests {
+    //! L940 (PR #131): `classList` was installed ONLY by the `createElement`
+    //! branch of `install_document`. Every handle minted through
+    //! `cached_element_handle` — `getElementById`, `querySelector`, all the
+    //! collections — had no `classList` at all, so `d.classList.length`
+    //! threw `TypeError: cannot convert 'null' or 'undefined' to object`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d" class="a b"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn by_id_handle_has_a_working_classlist() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('len=' + d.classList.length);
+            r.push('item0=' + d.classList.item(0));
+            r.push('has=' + d.classList.contains('a'));
+            r.push('hasNot=' + d.classList.contains('zz'));
+            r.push('outOfRange=' + d.classList.item(9));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "len=2 item0=a has=true hasNot=false outOfRange=null",
+            "a by-id handle must carry a working classList"
+        );
+    }
+
+    /// Same handle must still yield nothing to `for..in` (#118 contract) —
+    /// this helper runs AFTER populate_enumerable_sweep, so it installs
+    /// non-enumerable members itself.
+    #[test]
+    fn by_id_handle_still_leaks_nothing_to_for_in() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var n = 0;
+            for (var k in d) { n++; }
+            var keys = Object.keys(d).length;
+            document.getElementById('out').setText('forin=' + n + ' keys=' + keys);
+        "#);
+        assert_eq!(
+            out, "forin=0 keys=0",
+            "the new classList members must not re-open the #118 leak"
         );
     }
 }
