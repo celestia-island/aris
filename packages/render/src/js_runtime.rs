@@ -26581,8 +26581,13 @@ mod get_attribute_string_tests {
             r.push('datasetType=' + typeof d.getAttribute('dataset'));
             r.push('childrenType=' + typeof d.getAttribute('children'));
             r.push('attributesType=' + typeof d.getAttribute('attributes'));
-            // hasAttribute / getAttribute agreement, on the attribute this
-            // PR touches and on a missing one.
+            // hasAttribute / getAttribute agreement. NOTE (round-3 S3): on the
+            // `style` path this is TAUTOLOGICAL — hasAttribute reads the same
+            // own property, so the two can never disagree there. It only has
+            // teeth on the ABSENT path (`nope`), where both must report
+            // "not present". Do not credit the style assertion as independent
+            // coverage of the cssText conversion; the two mutations in the
+            // commit message are what pin that.
             r.push('styleAgrees=' + String(d.hasAttribute('style') === (d.getAttribute('style') !== null)));
             r.push('nopeAgrees=' + String(d.hasAttribute('nope') === (d.getAttribute('nope') !== null)));
             document.getElementById('out').setText(r.join(' '));
