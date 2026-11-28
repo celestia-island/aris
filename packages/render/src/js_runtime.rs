@@ -9987,8 +9987,8 @@ fn insert_into_children(
         // MIRROR splice degrades to an append. NOTE (corrected by PR #122
         // R2 — the old text here claimed the parsed tree was unaffected):
         // `Op::InsertBefore` DOES reorder the blitz tree; what goes stale is
-        // the JS readback (`getElementsByTagName` iterates the bind-time
-        // `all_element_ids` snapshot) — recorded as L940 c9.
+        // the JS readback (`getElementsByTagName` AND `querySelectorAll`
+        // iterate the bind-time `all_element_ids` snapshot) — L940 c9.
         let ref_id = read_handle_id(&JsValue::from(ref_node.clone()));
         let mut ref_idx = len;
         for i in 0..len {
@@ -25558,6 +25558,64 @@ mod insertbefore_move_tests {
              m6fc=true m6n=4",
             "insertBefore must MOVE an existing child (no duplicates), keep \
              same-position no-ops in place, and place new children correctly"
+        );
+    }
+}
+
+/// Tree-side companion to `append_move_tests`: the JS assertions read the
+/// MIRROR; this one reads the blitz tree so the `Op::InsertBefore
+/// { anchor_id: 0 }` arm (the bridge routes a real parsed child through it
+/// rather than Op::AppendChild) is pinned from the tree as well.
+#[cfg(test)]
+mod append_move_tree_tests {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn child_tags_of(doc: &HtmlDocument, parent_id: &str) -> Vec<String> {
+        let pid = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some(parent_id))
+            .map(|(i, _)| i);
+        let Some(pid) = pid else { return Vec::new() };
+        doc.get_node(pid)
+            .map(|n| {
+                // `children` is a FIELD (ThinVec<NodeId>), not a method.
+                n.children
+                    .iter()
+                    .filter_map(|c| doc.get_node(*c))
+                    .map(|c| {
+                        c.attr(blitz_dom::local_name!("id"))
+                            .unwrap_or("<anon>")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn append_of_an_existing_child_reorders_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><b id="b">B</b><i id="i">I</i><u id="u">U</u></div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var b = document.getElementById('b');
+            d.appendChild(b);   // DOM: move b to the end
+            "#,
+        );
+        assert_eq!(
+            child_tags_of(&doc, "d"),
+            vec!["i", "u", "b"],
+            "the TREE must reorder on append-of-an-existing-child (Op::InsertBefore anchor_id 0)"
         );
     }
 }
