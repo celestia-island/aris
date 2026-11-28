@@ -13841,8 +13841,26 @@ fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) 
                   ctx: &mut Context,
                   mode: u8|
      -> JsResult<JsValue> {
+        // `toggle(token, force)` (round-3 S2): the sibling createElement
+        // implementation honours the optional `force` boolean; this one used
+        // to always flip, so `toggle('x', true)` on a present token REMOVED
+        // it and returned false.
+        let force: Option<bool> = if mode == 2 {
+            args.get(1).and_then(|v| v.as_boolean())
+        } else {
+            None
+        };
+        // For toggle, only the FIRST arg is a token — the second is `force`.
+        let token_args: &[JsValue] = if mode == 2 {
+            match args.first() {
+                Some(a) => std::slice::from_ref(a),
+                None => &[],
+            }
+        } else {
+            args
+        };
         let mut want: Vec<String> = Vec::new();
-        for a in args.iter() {
+        for a in token_args.iter() {
             let t = match a.as_string() {
                 Some(s) => s.to_std_string_escaped(),
                 None => a.to_string(ctx)?.to_std_string_escaped(),
@@ -13875,14 +13893,15 @@ fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) 
                 }
                 1 => toks.retain(|x| x != t),
                 _ => {
-                    // toggle: flip the first token, report its new presence.
-                    if let Some(i) = toks.iter().position(|x| x == t) {
-                        toks.remove(i);
-                        present = false;
-                    } else {
+                    // toggle: honour `force` when supplied, else flip.
+                    let is_present = toks.iter().any(|x| x == t);
+                    let should_add = force.unwrap_or(!is_present);
+                    if should_add && !is_present {
                         toks.push(t.clone());
-                        present = true;
+                    } else if !should_add && is_present {
+                        toks.retain(|x| x != t);
                     }
+                    present = should_add;
                 }
             }
         }
@@ -26460,6 +26479,34 @@ mod classlist_byid_tests {
              toggleOn=true toggleOff=false getAttr=a b 1 zz",
             "by-id classList must coerce args, reject bad tokens, ToUint32 \
              its index, support toggle, and keep getAttribute('class') in step"
+        );
+    }
+
+    /// `toggle(token, force)` must honour the optional boolean (round-3 S2):
+    /// the sibling createElement implementation does, and without it
+    /// `toggle('x', true)` on a PRESENT token removed it and returned false.
+    #[test]
+    fn by_id_toggle_honours_the_force_argument() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('addAbsent=' + d.classList.toggle('y', true));
+            r.push('has1=' + d.classList.contains('y'));
+            r.push('addPresent=' + d.classList.toggle('y', true));
+            r.push('has2=' + d.classList.contains('y'));
+            r.push('remPresent=' + d.classList.toggle('y', false));
+            r.push('has3=' + d.classList.contains('y'));
+            r.push('flip1=' + d.classList.toggle('z'));
+            r.push('flip2=' + d.classList.toggle('z'));
+            r.push('cn=' + d.className);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "addAbsent=true has1=true addPresent=true has2=true \
+             remPresent=false has3=false flip1=true flip2=false cn=a b",
+            "toggle must honour `force` (true keeps/adds, false removes) and \
+             still flip when it is omitted"
         );
     }
 }
