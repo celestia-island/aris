@@ -14562,7 +14562,12 @@ fn make_element_handle(
                     .unwrap_or(JsValue::null()));
             }
             // For "class", empty string means attribute was removed — fall through.
-            if name != "class" || v.as_string().map_or(true, |s| !s.is_empty()) {
+            // `class` AND `id` use the empty-string-means-absent sentinel:
+            // an element handle always carries `id`/`className` own
+            // properties (default ""), so returning them blindly made
+            // `getAttribute('id')` yield "" for an element with NO id
+            // attribute (L940, PR #129).
+            if (name != "class" && name != "id") || v.as_string().map_or(true, |s| !s.is_empty()) {
                 return Ok(v);
             }
         }
@@ -14570,9 +14575,34 @@ fn make_element_handle(
         // the attribute exists in the NamedNodeMap (not just className).
         if name == "id" {
             if let Some(o) = &obj {
-                return Ok(o
-                    .get(boa_engine::js_string!("id"), ctx)
-                    .unwrap_or(JsValue::null()));
+                // An empty `id` own property only means "no id attribute" if
+                // the attribute map does not carry `id`; a real `id=""` must
+                // still read as "".
+                if let Ok(attrs_val) = o.get(boa_engine::js_string!("attributes"), ctx)
+                    && let Some(attrs) = attrs_val.as_object()
+                {
+                    let len = attrs
+                        .get(boa_engine::js_string!("length"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0) as u32;
+                    for i in 0..len {
+                        if let Ok(av) = attrs.get(i as u32, ctx)
+                            && let Some(ao) = av.as_object()
+                            && let Ok(an) = ao.get(boa_engine::js_string!("name"), ctx)
+                            && an
+                                .as_string()
+                                .map(|s| s.to_std_string_escaped().to_ascii_lowercase())
+                                .as_deref()
+                                == Some("id")
+                        {
+                            return Ok(o
+                                .get(boa_engine::js_string!("id"), ctx)
+                                .unwrap_or(JsValue::null()));
+                        }
+                    }
+                }
+                return Ok(JsValue::null());
             }
         } else if name == "class" {
             if let Some(o) = &obj {
@@ -14661,18 +14691,20 @@ fn make_element_handle(
                     return Ok(JsValue::from(true));
                 }
             }
-            // `class` consistency (round-2 S1): className / classList writes do
-            // NOT update the map, but getAttribute('class') reports them via
-            // its className fall-back — so hasAttribute must agree rather than
-            // answering false where getAttribute answers a value.
-            if name_lower == "class"
-                && let Ok(cn) = o.get(boa_engine::js_string!("className"), ctx)
-                && cn
-                    .as_string()
-                    .map(|s| !s.to_std_string_escaped().is_empty())
-                    .unwrap_or(false)
-            {
-                return Ok(JsValue::from(true));
+            // `class` / `id` consistency: className, classList AND `el.id = x`
+            // writes do NOT update the map, but getAttribute reports them via
+            // its own-property fall-backs — so hasAttribute must agree rather
+            // than answering false where getAttribute answers a value
+            // (round-2 S1 for class; round-2 S2 of PR #129 for id).
+            for (prop, attr) in [("className", "class"), ("id", "id")] {
+                if name_lower == attr
+                    && let Ok(v) = o.get(boa_engine::js_string!(prop), ctx)
+                    && v.as_string()
+                        .map(|s| !s.to_std_string_escaped().is_empty())
+                        .unwrap_or(false)
+                {
+                    return Ok(JsValue::from(true));
+                }
             }
             return Ok(JsValue::from(false));
         }
@@ -26794,6 +26826,78 @@ mod has_attribute_walk_tests {
             "a handle reached by walking must not re-acquire the property-first \
              hasAttribute (properties false), while a REAL body attribute still \
              reads true"
+        );
+    }
+}
+
+#[cfg(test)]
+mod get_attribute_absent_tests {
+    //! L940 (PR #129): `getAttribute('id')` returned "" for an element with
+    //! NO id attribute — every handle carries an `id` own property
+    //! (default ""), and it was returned blindly. `class` already used the
+    //! empty-string-means-absent sentinel; `id` now does too, and the
+    //! attribute map decides whether a genuine `id=""` should read as "".
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn absent_id_reads_null_and_real_ids_are_kept() {
+        let out = run(r#"
+            var r = [];
+            var body = document.getElementById('h').parentNode;   // no id attr
+            r.push('body=' + String(body.getAttribute('id')));
+            r.push('bodyType=' + typeof body.getAttribute('id'));
+            var c = document.createElement('div');                // no id attr
+            r.push('ce=' + String(c.getAttribute('id')));
+            // A real id is untouched.
+            r.push('real=' + document.getElementById('h').getAttribute('id'));
+            // A genuine empty id="" must still read "" (attribute present).
+            var e = document.createElement('div');
+            e.setAttribute('id', '');
+            r.push('empty=' + JSON.stringify(e.getAttribute('id')));
+            r.push('emptyHas=' + e.hasAttribute('id'));
+            // Assigning an id round-trips AND hasAttribute agrees (round-2
+            // S2: `el.id = x` does not touch the attribute map).
+            var f = document.createElement('div');
+            f.id = 'zz';
+            r.push('assigned=' + f.getAttribute('id'));
+            r.push('assignedHas=' + f.hasAttribute('id'));
+            // Same for className (the class-side counterpart).
+            var g = document.createElement('div');
+            g.className = 'cc';
+            r.push('cnGet=' + g.getAttribute('class'));
+            r.push('cnHas=' + g.hasAttribute('class'));
+            // Other absent attributes stay null.
+            r.push('nope=' + String(c.getAttribute('nope')));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "body=null bodyType=object ce=null real=h empty=\"\" emptyHas=true \
+             assigned=zz assignedHas=true cnGet=cc cnHas=true nope=null",
+            "getAttribute('id') must be null when the attribute is absent, \
+             \"\" for a genuine id=\"\", and the real value otherwise"
         );
     }
 }
