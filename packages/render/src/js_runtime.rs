@@ -10363,13 +10363,6 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
         if let Some(o) = this.as_object() {
             if let Ok(v) = o.get(boa_engine::js_string!(name), ctx) {
                 if !v.is_undefined() && !v.is_null() {
-                    // Attributes are strings — see the element-surface note.
-                    if let Some(vo) = v.as_object() {
-                        if let Ok(ct) = vo.get(boa_engine::js_string!("cssText"), ctx) {
-                            return Ok(ct);
-                        }
-                        return Ok(JsValue::null());
-                    }
                     return Ok(v);
                 }
             }
@@ -14548,15 +14541,21 @@ fn make_element_handle(
             None => JsValue::null(),
         };
         if !v.is_undefined() && !v.is_null() {
-            // HTML attributes are STRINGS. `style` is an own property holding
-            // a CSSStyleDeclaration object, so returning it made
-            // `getAttribute('style')` stringify to "[object Object]"
-            // (L940, PR #127). Its string form is cssText.
-            if let Some(vo) = v.as_object() {
-                if let Ok(ct) = vo.get(boa_engine::js_string!("cssText"), ctx) {
-                    return Ok(ct);
-                }
-                return Ok(JsValue::null());
+            // HTML attributes are STRINGS. `style` is the ONE own property
+            // that holds an object (a CSSStyleDeclaration), so returning it
+            // made `getAttribute('style')` stringify to "[object Object]"
+            // (L940, PR #127). Report its cssText instead.
+            //
+            // Deliberately narrower than "any object": other object-valued
+            // properties (dataset / children / attributes) must keep their
+            // previous return path — a broad branch silently turned them into
+            // `undefined` (round-2 S1).
+            if name == "style"
+                && let Some(vo) = v.as_object()
+            {
+                return Ok(vo
+                    .get(boa_engine::js_string!("cssText"), ctx)
+                    .unwrap_or(JsValue::null()));
             }
             // For "class", empty string means attribute was removed — fall through.
             if name != "class" || v.as_string().map_or(true, |s| !s.is_empty()) {
@@ -26576,12 +26575,26 @@ mod get_attribute_string_tests {
             r.push('class=' + d.getAttribute('class'));
             r.push('data-x=' + d.getAttribute('data-x'));
             r.push('missing=' + String(d.getAttribute('nope')));
+            // Round-2 S1: the fix must be STYLE-ONLY. Other object-valued own
+            // properties have to keep their previous return path — a broad
+            // object branch silently turned them into `undefined`.
+            r.push('datasetType=' + typeof d.getAttribute('dataset'));
+            r.push('childrenType=' + typeof d.getAttribute('children'));
+            r.push('attributesType=' + typeof d.getAttribute('attributes'));
+            // hasAttribute / getAttribute agreement, on the attribute this
+            // PR touches and on a missing one.
+            r.push('styleAgrees=' + String(d.hasAttribute('style') === (d.getAttribute('style') !== null)));
+            r.push('nopeAgrees=' + String(d.hasAttribute('nope') === (d.getAttribute('nope') !== null)));
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
-            out, "byid=color:red ce=color:blue has=true class=a b data-x=1 missing=null",
-            "getAttribute must report the attribute STRING (style → cssText), \
-             on both the by-id and createElement handles"
+            out,
+            "byid=color:red ce=color:blue has=true class=a b data-x=1 missing=null \
+             datasetType=object childrenType=object attributesType=object \
+             styleAgrees=true nopeAgrees=true",
+            "getAttribute must report the attribute STRING (style → cssText) on \
+             both handle kinds, must NOT change other object-valued properties, \
+             and must agree with hasAttribute"
         );
     }
 }
