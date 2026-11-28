@@ -2306,15 +2306,46 @@ fn populate_props(
         pd(JsValue::from(s.element_child_ids.len() as u32)),
     );
     // (childElementCount is set above from the derived element count.)
-    // firstElementChild / lastElementChild / nextElementSibling / previousElementSibling
-    let _ = obj.insert_property(
-        boa_engine::js_string!("firstElementChild"),
-        pd(JsValue::null()),
-    );
-    let _ = obj.insert_property(
-        boa_engine::js_string!("lastElementChild"),
-        pd(JsValue::null()),
-    );
+    // firstElementChild / lastElementChild derive from the same
+    // element_child_ids the `children` array uses (L940 ⑤: both were
+    // hardcoded null). Stub objects carrying `_arisId`, matching the
+    // children-entry style; null when the node has no element children.
+    // Round-2 S2 correction of this comment: a cached_element_handle here
+    // would NOT recurse unboundedly — the element_handle_cache terminates
+    // the recursion in one frame (the earlier stack overflow came from
+    // `make_element_handle` on cyclic snapshot data, not from the cache).
+    // Stubs are kept for consistency with the `children` entries; upgrading
+    // them to full cached handles is the recorded handle-model refactor.
+    // KNOWN LIMIT: the stub is NOT a live element — no DOM surface, not
+    // identical to `children[0]`, stale after mutation (shared with
+    // `children`, pre-existing).
+    let mk_elem_stub = |nid: u64| {
+        let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+        let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(nid)));
+        st
+    };
+    if let Some(&first_elem) = s.element_child_ids.first() {
+        let _ = obj.insert_property(
+            boa_engine::js_string!("firstElementChild"),
+            pd(mk_elem_stub(first_elem).into()),
+        );
+    } else {
+        let _ = obj.insert_property(
+            boa_engine::js_string!("firstElementChild"),
+            pd(JsValue::null()),
+        );
+    }
+    if let Some(&last_elem) = s.element_child_ids.last() {
+        let _ = obj.insert_property(
+            boa_engine::js_string!("lastElementChild"),
+            pd(mk_elem_stub(last_elem).into()),
+        );
+    } else {
+        let _ = obj.insert_property(
+            boa_engine::js_string!("lastElementChild"),
+            pd(JsValue::null()),
+        );
+    }
     let _ = obj.insert_property(
         boa_engine::js_string!("nextElementSibling"),
         pd(JsValue::null()),
@@ -25223,6 +25254,85 @@ mod document_enumerable_tests {
              docNode=true docDoc=true docElem=false made=1 \
              nd=9 ndOwn=0 ndNode=true",
             "every document member must keep working after the sweep"
+        );
+    }
+}
+
+#[cfg(test)]
+mod first_last_element_child_tests {
+    //! L940 ⑤: firstElementChild / lastElementChild were hardcoded null.
+    //! They now derive from the same element_child_ids snapshot the
+    //! `children` array uses (stub objects carrying `_arisId`, matching the
+    //! children-entry style; null when the node has no element children).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><b id="b">B</b><i id="i">I</i>tail</div>
+            <div id="txt">T</div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn first_and_last_element_child_derive_from_the_snapshot() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var b = document.getElementById('b');
+            var i = document.getElementById('i');
+            var r = [];
+            // Round-2 S1: IDENTITY via getElementById cross-reference —
+            // `!== undefined` + `first !== last` let a stub pointing at a
+            // nonexistent node pass (R2's mutant-C with fabricated ids
+            // 12345/99999 was green under that weak form).
+            r.push('fecId=' + (d.firstElementChild._arisId === b._arisId));
+            r.push('lecId=' + (d.lastElementChild._arisId === i._arisId));
+            r.push('diff=' + (d.firstElementChild._arisId !== d.lastElementChild._arisId));
+            r.push('count=' + d.childElementCount);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "fecId=true lecId=true diff=true count=2",
+            "first/lastElementChild must derive by identity with the tree"
+        );
+    }
+
+    /// Pins the ELSE-branch contract: a node with no element children
+    /// yields null. (Round-2 S1 honestly notes: this fixture cannot detect
+    /// the recorded null-install regression — that is test 1's job. What it
+    /// DOES catch is the inverse mutation, a stub emitted even when
+    /// element_child_ids is empty.)
+    #[test]
+    fn text_only_node_yields_null_element_children() {
+        let out = run(r#"
+            var t = document.getElementById('txt');
+            var r = [];
+            r.push('fec=' + (t.firstElementChild === null));
+            r.push('lec=' + (t.lastElementChild === null));
+            r.push('count=' + t.childElementCount);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "fec=true lec=true count=0",
+            "a text-only node must yield null element children"
         );
     }
 }
