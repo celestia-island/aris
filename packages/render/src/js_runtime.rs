@@ -9909,6 +9909,52 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
     }
 }
 
+/// Remove `child` from the parent's `_children` mirror if present (identity
+/// first, then `_arisId` — the same matching order as everywhere else).
+/// Returns the removed slot. Used by the DOM MOVE semantics: appending or
+/// inserting an already-attached child moves it rather than duplicating it
+/// (PR #123, c8 — append used to leave a duplicate).
+fn mirror_slot_of(parent: &JsObject, child: &JsObject, ctx: &mut Context) -> Option<u32> {
+    let arr = get_or_create_children(parent, ctx);
+    let len = arr.length(ctx).ok().unwrap_or(0) as u32;
+    let child_id = read_handle_id(&JsValue::from(child.clone()));
+    for i in 0..len {
+        if let Ok(v) = arr.at(i, ctx) {
+            if let Some(o) = v.as_object() {
+                if JsObject::equals(&o, child) {
+                    return Some(i);
+                }
+                if let Some(cid) = child_id
+                    && read_handle_id(&v) == Some(cid)
+                {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Splice `count` entries out of the mirror at `idx` (no-op if the mirror is
+/// not array-like).
+fn mirror_remove_at(parent: &JsObject, idx: u32, count: u32, ctx: &mut Context) {
+    let arr = get_or_create_children(parent, ctx);
+    let splice_fn = arr
+        .get(boa_engine::js_string!("splice"), ctx)
+        .ok()
+        .and_then(|v| v.as_object());
+    if let Some(sf) = splice_fn {
+        if sf.is_callable() {
+            let arr_obj: &JsObject = &*arr;
+            let _ = sf.call(
+                &JsValue::from(arr_obj.clone()),
+                &[JsValue::from(idx as i32), JsValue::from(count as i32)],
+                ctx,
+            );
+        }
+    }
+}
+
 fn insert_into_children(
     parent: &JsObject,
     child: &JsObject,
@@ -9926,18 +9972,23 @@ fn insert_into_children(
     let arr = get_or_create_children(parent, ctx);
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     if before.is_none() {
+        // DOM move semantics (PR #123, c8): an already-attached child is
+        // MOVED to the end, not duplicated — `d.appendChild(firstChild)` on
+        // [b, i, u] used to leave [b, i, u, b] (n=4).
+        if let Some(oi) = mirror_slot_of(parent, child, ctx) {
+            mirror_remove_at(parent, oi, 1, ctx);
+        }
         let _ = arr.push(JsValue::from(child.clone()), ctx);
     } else {
         let ref_node = before.unwrap();
         // Same identity-then-`_arisId` matching as remove_from_children
         // (round-4 S1 of PR #100): the seeded mirror entries are anonymous
         // objects, so an identity-only search never finds the anchor and the
-        // MIRROR splice degrades to an append. NOTE: the parsed TREE is
-        // unaffected either way — insertBefore's tree effect rides
-        // Op::InsertBefore, which resolves the anchor by id on its own — so
-        // this branch has no independent observable pin; it is kept for
-        // mirror consistency with remove_from_children rather than as a
-        // separately-gated behaviour.
+        // MIRROR splice degrades to an append. NOTE (corrected by PR #122
+        // R2 — the old text here claimed the parsed tree was unaffected):
+        // `Op::InsertBefore` DOES reorder the blitz tree; what goes stale is
+        // the JS readback (`getElementsByTagName` iterates the bind-time
+        // `all_element_ids` snapshot) — recorded as L940 c9.
         let ref_id = read_handle_id(&JsValue::from(ref_node.clone()));
         let mut ref_idx = len;
         for i in 0..len {
@@ -25507,6 +25558,71 @@ mod insertbefore_move_tests {
              m6fc=true m6n=4",
             "insertBefore must MOVE an existing child (no duplicates), keep \
              same-position no-ops in place, and place new children correctly"
+        );
+    }
+}
+
+#[cfg(test)]
+mod append_move_tests {
+    //! PR #123 (c8, PR #122 R2 handoff): appending an ALREADY-ATTACHED child
+    //! used to DUPLICATE it — `d.appendChild(firstChild)` on [b, i, u] left
+    //! [b, i, u, b] (n=4). DOM semantics: move to the end.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><b id="b">B</b><i id="i">I</i><u id="u">U</u></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn append_moves_an_existing_child_to_the_end() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var b = document.getElementById('b');
+            var r = [];
+            var ari = function (n) { return n && n._arisId; };
+            r.push('n0=' + d.childNodes.length);
+            // appendChild(firstChild): DOM moves b to the END.
+            d.appendChild(b);
+            r.push('n1=' + d.childNodes.length);
+            r.push('lc=' + (ari(d.lastChild) === ari(b)));
+            r.push('moved=' + (ari(d.firstChild) !== ari(b)));
+            // Sequence after the move must be [i, u, b].
+            r.push('seq=' + (ari(d.childNodes[0]) === ari(document.getElementById('i'))) +
+                '/' + (ari(d.childNodes[1]) === ari(document.getElementById('u'))) +
+                '/' + (ari(d.childNodes[2]) === ari(b)));
+            // Appending a FRESH element still grows the list.
+            var s = document.createElement('span');
+            s.id = 's';
+            d.appendChild(s);
+            r.push('n2=' + d.childNodes.length);
+            r.push('lc2=' + (ari(d.lastChild) === ari(s)));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "n0=3 n1=3 lc=true moved=true seq=true/true/true n2=4 lc2=true",
+            "appendChild must MOVE an existing child to the end (no duplicate) \
+             and still append fresh children"
         );
     }
 }
