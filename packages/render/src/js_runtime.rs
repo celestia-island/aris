@@ -26736,12 +26736,22 @@ mod has_attribute_authority_tests {
 
 #[cfg(test)]
 mod has_attribute_walk_tests {
-    //! Round-3 S1: `walk_handle` calls `make_element_handle` and THEN
-    //! `add_dom_methods`, whose own property-first `hasAttribute` OVERWROTE
-    //! the fixed one — so a handle reached by walking (parentNode,
-    //! firstChild, …) still reported `hasAttribute('tagName')` and
-    //! `('classList')` true. That duplicate install is gone; every mint path
-    //! now shares one contract.
+    //! Round-3 S1 CLAIMED that `add_dom_methods`' own property-first
+    //! `hasAttribute` overwrote the fixed one on walk handles. Round-4
+    //! adjudication REFUTED it: `add_dom_methods` does run after
+    //! `make_element_handle` on `walk_handle`, but `make_element_handle`
+    //! installs its surface through `ObjectInitializer`'s `init.function`,
+    //! which defers into the object at build time — so the AUTHORITATIVE
+    //! copy lands last and wins. Measured on a real `parentNode` handle
+    //! carrying tagName/className/childNodes: `hasAttribute('tagName')`
+    //! false, `('classList')` false, `('class')` false, while a real
+    //! `tagA` attribute reads true (proving the probe can see true).
+    //!
+    //! The duplicate install at `add_dom_methods` is therefore a latent
+    //! false-positive source, NOT a live defect; it is annotated there
+    //! rather than deleted blind. This test documents that every mint path
+    //! shares one contract — it passes whether or not the duplicate exists,
+    //! so it is not a detector for that site.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
