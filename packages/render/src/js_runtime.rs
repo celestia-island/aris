@@ -12755,7 +12755,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     .get(2)
                     .and_then(|o| o.as_object())
                     .and_then(|o| o.get(boa_engine::js_string!("passive"), ctx).ok())
-                    .and_then(|v| v.as_boolean());
+                    // WebIDL ToBoolean, same as `capture` (PR #125 R2 S3:
+                    // `{passive: 1}` used to read as absent).
+                    .map(|v| v.to_boolean());
                 let is_passive_event = matches!(
                     event_type.as_str(),
                     "touchstart" | "touchmove" | "wheel" | "mousewheel"
@@ -14926,7 +14928,8 @@ fn make_element_handle(
                 .get(2)
                 .and_then(|o| o.as_object())
                 .and_then(|o| o.get(boa_engine::js_string!("passive"), ctx).ok())
-                .and_then(|v| v.as_boolean());
+                // WebIDL ToBoolean, same as `capture` (PR #125 R2 S3).
+                .map(|v| v.to_boolean());
             // Determine default passive: touchstart, touchmove, wheel, mousewheel
             // are passive by default on window/document/documentElement/body.
             let is_passive_event = matches!(
@@ -25992,6 +25995,30 @@ mod capture_toboolean_tests {
             out, "n1,s,o,bub",
             "all three truthy capture values must capture (ToBoolean) and run \
              before the target bubble, in registration order"
+        );
+    }
+
+    /// The DOCUMENT surface must apply the same ToBoolean (R2 S2: the
+    /// element-surface tests alone left the document site un-mutatable by
+    /// the suite — reverting it kept all 238 green).
+    #[test]
+    fn document_surface_applies_toboolean() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            document.addEventListener('click', function () { log.push('d-cap'); }, { capture: 1 });
+            document.addEventListener('click', function () { log.push('d-bub'); }, false);
+            host.addEventListener('click', function () { log.push('h-cap'); }, true);
+            btn.addEventListener('click', function () { log.push('b-bub'); }, false);
+        "#,
+        );
+        assert_eq!(
+            out, "d-cap,h-cap,b-bub,d-bub",
+            "{{capture: 1}} on the DOCUMENT must capture (ToBoolean) — it runs \
+             before the node walk, not in the final bubble slot"
         );
     }
 
