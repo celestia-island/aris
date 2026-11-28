@@ -561,12 +561,18 @@ impl JsRuntime {
             // Even with no node-level listener the document may have one.
             // Mint the same click event object (round-2 of PR #111).
             let click_event_value: JsValue = self.mint_click_event(node_id).into();
-            self.dispatch_document_click(&click_event_value);
+            // Both phases: the document is the outermost target (PR #124 R2).
+            self.dispatch_document_click(&click_event_value, true);
+            self.dispatch_document_click(&click_event_value, false);
             self.apply_ops(doc);
             self.harvest_listeners();
             self.harvest_timers();
             return;
         }
+        // Document CAPTURE listeners run BEFORE the node walk (PR #124 R2:
+        // the document is the outermost capture target; it is not a blitz
+        // node, so it is dispatched separately rather than as a chain run).
+        self.dispatch_document_click(&click_event_value, true);
         for entry in entries {
             let name = entry.name.clone();
             // For a FUNCTION listener, `this` is the node the listener is
@@ -709,7 +715,7 @@ impl JsRuntime {
         // separately at the end of the bubble path. stopPropagation halts the
         // bubble here (DOM: the document is the last bubble target).
         if !stop_propagation {
-            self.dispatch_document_click(&click_event_value.into());
+            self.dispatch_document_click(&click_event_value.into(), false);
         } else {
             self.apply_ops(doc);
             self.harvest_listeners();
@@ -832,7 +838,7 @@ impl JsRuntime {
     /// document is not a blitz node: `fire_click` starts from a node id and
     /// the walk steps through `node.parent`, so the document object is never
     /// reachable as a walk step (it has no `_arisId` and no parent).
-    fn dispatch_document_click(&mut self, click_event_value: &JsValue) {
+    fn dispatch_document_click(&mut self, click_event_value: &JsValue, capture_phase: bool) {
         let Ok(doc_val) = self
             .ctx
             .global_object()
@@ -866,7 +872,16 @@ impl JsRuntime {
                 && let Some(obj) = entry.as_object()
                 && let Ok(cb) = obj.get(boa_engine::js_string!("callback"), &mut self.ctx)
             {
-                handlers.push(cb);
+                // Phase filter (PR #124 R2): the document's capture listeners
+                // run BEFORE the node walk, its bubble listeners after.
+                let is_capture = obj
+                    .get(boa_engine::js_string!("capture"), &mut self.ctx)
+                    .ok()
+                    .and_then(|c| c.as_boolean())
+                    .unwrap_or(false);
+                if is_capture == capture_phase {
+                    handlers.push(cb);
+                }
             }
         }
         // DOM: `this` in a document listener is the document object. Passing
@@ -12773,6 +12788,28 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 let _ = listener_obj.insert_property(
                     boa_engine::js_string!("passive"),
                     pd2(JsValue::from(passive)),
+                );
+                // Capture flag on the DOCUMENT listener (PR #124 R2: the
+                // document is the outermost capture target and is NOT a
+                // blitz node, so it is dispatched separately rather than as
+                // a chain run — its capture listeners must run FIRST).
+                let capture_doc = args
+                    .get(2)
+                    .map(|v| {
+                        v.as_boolean().unwrap_or_else(|| {
+                            v.as_object()
+                                .and_then(|o| {
+                                    o.get(boa_engine::js_string!("capture"), ctx)
+                                        .ok()
+                                        .and_then(|c| c.as_boolean())
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let _ = listener_obj.insert_property(
+                    boa_engine::js_string!("capture"),
+                    pd2(JsValue::from(capture_doc)),
                 );
                 let _ = arr.insert_property(len, pd2(listener_obj.into()));
                 let _ = arr.insert_property(
@@ -25801,6 +25838,30 @@ mod capture_phase_tests {
         assert_eq!(
             out, "host-cap,btn-cap,btn-bub,host-bub",
             "DOM order: capture root→target, then bubble target→root"
+        );
+    }
+
+    /// The DOCUMENT is the outermost capture target: its capture listener
+    /// must run FIRST and its bubble listener LAST (PR #124 R2 — it is not a
+    /// blitz node, so it needs its own two-pass dispatch).
+    #[test]
+    fn document_capture_runs_first_and_bubble_last() {
+        let out = click_host_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            var host = document.getElementById('host');
+            var btn = document.getElementById('btn');
+            document.addEventListener('click', function () { log.push('doc-cap'); }, true);
+            document.addEventListener('click', function () { log.push('doc-bub'); }, false);
+            host.addEventListener('click', function () { log.push('host-cap'); }, true);
+            host.addEventListener('click', function () { log.push('host-bub'); }, false);
+            btn.addEventListener('click', function () { log.push('btn-bub'); }, false);
+        "#,
+        );
+        assert_eq!(
+            out, "doc-cap,host-cap,btn-bub,host-bub,doc-bub",
+            "document capture first, document bubble last (DOM ordering)"
         );
     }
 
