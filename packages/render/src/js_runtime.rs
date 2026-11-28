@@ -25841,6 +25841,45 @@ mod capture_phase_tests {
         );
     }
 
+    /// The NO-NODE-LISTENER branch runs both document phases too (R3 S3:
+    /// mutation B showed this path can regress with the suite green — the
+    /// other tests always register a node listener). Click a node with NO
+    /// listeners of its own.
+    #[test]
+    fn document_phases_run_with_no_node_listeners() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="lonely">L</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            document.addEventListener('click', function () { log.push('doc-cap'); }, true);
+            document.addEventListener('click', function () { log.push('doc-bub'); }, false);
+            "#,
+        );
+        let nid = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("lonely"))
+            .map(|(i, _)| i.as_u64())
+            .expect("missing #lonely");
+        rt.fire_click(&mut doc, nid);
+        rt.bind_and_run(
+            &mut doc,
+            r#"document.getElementById('out').setText(window.__log.join(','));"#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "doc-cap,doc-bub",
+            "with no node listeners the document must still run BOTH phases \
+             (capture first), not just the bubble pass"
+        );
+    }
+
     /// The DOCUMENT is the outermost capture target: its capture listener
     /// must run FIRST and its bubble listener LAST (PR #124 R2 — it is not a
     /// blitz node, so it needs its own two-pass dispatch).
