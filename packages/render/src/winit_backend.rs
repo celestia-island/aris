@@ -421,7 +421,6 @@ impl App {
             } else {
                 blitz_traits::shell::ColorScheme::Light
             },
-            ..Default::default()
         };
 
         let net = Arc::new(HttpNetProvider::new());
@@ -1018,7 +1017,7 @@ impl App {
                 .doc
                 .as_ref()
                 .and_then(|d| d.get_hover_node_id())
-                .unwrap_or(Default::default());
+                .unwrap_or_default();
             #[cfg(feature = "js")]
             {
                 // onclick attribute + addEventListener listeners both go through
@@ -1465,6 +1464,11 @@ impl ApplicationHandler for App {
                 if cy < TAB_STRIP_HEIGHT_CSS {
                     // Tab strip: click a tab to switch, click + for new tab.
                     let min_tab = 120.0_f32.min(css_w / (self.tabs.len() as f32 + 1.0).max(1.0));
+                    // `clamp` and `max().min()` are NOT equivalent for NaN:
+                    // clamp propagates it, whereas max(80.0).min(200.0)
+                    // saturates to 80.0. Keep the saturating form so this
+                    // refactor stays literally behaviour-identical.
+                    #[allow(clippy::manual_clamp)]
                     let tab_w = min_tab.max(80.0).min(200.0);
                     let tab_count = self.tabs.len();
                     if cx < tab_w * tab_count as f32 {
@@ -2315,6 +2319,10 @@ fn draw_tab_strip(
     }
 }
 
+// Eleven named drawing parameters is the honest signature for a chrome
+// painter (buffer, geometry, theme, scale, scroll …); bundling them into a
+// struct would only move the arity around.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_chrome(
     buffer: &mut [u32],
     buf_w: usize,
@@ -2851,7 +2859,8 @@ fn draw_find_overlays(
     let border = 0x3A3A4E;
     for ry in 0..bh {
         for rx in 0..bw {
-            let _idx = by * buf_w + bx + rx + ry * 0;
+            // (a dead `_idx` computed as `ry * 0` lived here; the real index
+            // is `idx` below. clippy::erasing_op is deny-by-default.)
             let idx = (by + ry) * buf_w + (bx + rx);
             if idx < buffer.len() {
                 let on_border = rx == 0 || rx == bw - 1 || ry == 0 || ry == bh - 1;
@@ -3216,7 +3225,7 @@ fn render_text_strip_colored(
     // the strip alpha-blends over the chrome bar. Recover alpha: any pixel the
     // rasterizer lit (non-zero color) is treated as opaque text, everything
     // else transparent. This is a heuristic but works for solid-color text.
-    for chunk in frame.rgba.chunks_exact_mut(4) {
+    for chunk in frame.rgba.as_chunks_mut::<4>().0 {
         let lit = chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0;
         // If lit, set alpha to 255 (the text color is already there). Else 0.
         if !lit {
@@ -3292,12 +3301,12 @@ fn composite_canvases(
         };
         crate::js_runtime::CANVASES.with(|cs| {
             let cs = cs.borrow();
-            if let Some(canvas) = cs.get(&cid) {
-                if canvas.has_content() {
-                    let tf = Affine::translate((pos.x as f64 * scale, pos.y as f64 * scale))
-                        * Affine::scale(scale);
-                    scene.append_scene(canvas.scene().clone(), tf);
-                }
+            if let Some(canvas) = cs.get(&cid)
+                && canvas.has_content()
+            {
+                let tf = Affine::translate((pos.x as f64 * scale, pos.y as f64 * scale))
+                    * Affine::scale(scale);
+                scene.append_scene(canvas.scene().clone(), tf);
             }
         });
     }
