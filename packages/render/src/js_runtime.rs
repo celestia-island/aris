@@ -26022,6 +26022,52 @@ mod capture_toboolean_tests {
         );
     }
 
+    /// `passive` goes through the same WebIDL ToBoolean (R3: the `passive`
+    /// patch had NO test coverage). Verified on the lane that honours it —
+    /// a cancelable Event + dispatchEvent, where preventDefault is a no-op
+    /// only when passive.
+    #[test]
+    fn passive_option_applies_toboolean() {
+        let out = click_and_read(
+            r#"
+            window.__log = [];
+            var log = window.__log;
+            // A FRESH element per case: re-using one accumulated listeners
+            // (the earlier draft's removeEventListener passed a different
+            // function, so nothing was removed).
+            function fire(opts, tag) {
+                var el = document.createElement('div');
+                el.addEventListener('ping', function (e) {
+                    e.preventDefault();
+                    log.push(tag + '=' + e.defaultPrevented);
+                }, opts);
+                var ev = new Event('ping', { cancelable: true });
+                el.dispatchEvent(ev);
+            }
+            // passive truthy → preventDefault is a no-op → defaultPrevented false
+            fire({ passive: 1 }, 'p1');
+            // passive falsy → preventDefault works → defaultPrevented true
+            fire({ passive: 0 }, 'p0');
+            // omitted → not passive
+            fire({}, 'pom');
+            // DOCUMENT surface passive (R3: both registration sites were
+            // patched, so both need coverage — the element-only draft left
+            // the document site un-mutatable).
+            document.addEventListener('dping', function (e) {
+                e.preventDefault();
+                log.push('dp=' + e.defaultPrevented);
+            }, { passive: 1 });
+            document.dispatchEvent(new Event('dping', { cancelable: true }));
+            document.getElementById('out').setText(log.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out, "p1=false,p0=true,pom=true,dp=false",
+            "{{passive:1}} must be passive (ToBoolean): preventDefault is a no-op; \
+             {{passive:0}} and omitted are not passive"
+        );
+    }
+
     /// Falsy values do NOT capture — including `0`, `''`, `null`, and the
     /// omitted/undefined members.
     #[test]
