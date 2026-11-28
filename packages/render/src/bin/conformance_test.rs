@@ -603,7 +603,8 @@ fn js_globals_tests() -> Vec<TestResult> {
                 }));
                 // Detail is a plain literal: `format!` with no
                 // interpolation was a `useless_format` lint over this same
-                // string.
+                // string. comment-gate-ok: a lint rewrite of a constant has
+                // no behaviour to guard, so there is no mutation to name.
                 (result.is_ok(), "console.log ran without crash".to_string())
             }
         ),
