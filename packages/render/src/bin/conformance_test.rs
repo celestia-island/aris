@@ -601,12 +601,7 @@ fn js_globals_tests() -> Vec<TestResult> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rt.bind_and_run(&mut doc, &scripts.join("\n;\n"));
                 }));
-                // Detail is a plain literal: `format!` with no
-                // interpolation always produced this same string, so the
-                // emitted JSON never changes.
-                // comment-gate-ok: a lint rewrite of a constant has no
-                // behaviour to guard, so there is no mutation to name here.
-                (result.is_ok(), "console.log ran without crash".to_string())
+                (result.is_ok(), format!("console.log ran without crash"))
             }
         ),
         t!(
