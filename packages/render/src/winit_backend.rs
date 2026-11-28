@@ -1464,7 +1464,12 @@ impl ApplicationHandler for App {
                 if cy < TAB_STRIP_HEIGHT_CSS {
                     // Tab strip: click a tab to switch, click + for new tab.
                     let min_tab = 120.0_f32.min(css_w / (self.tabs.len() as f32 + 1.0).max(1.0));
-                    let tab_w = min_tab.clamp(80.0, 200.0);
+                    // `clamp` and `max().min()` are NOT equivalent for NaN:
+                    // clamp propagates it, whereas max(80.0).min(200.0)
+                    // saturates to 80.0. Keep the saturating form so this
+                    // refactor stays literally behaviour-identical.
+                    #[allow(clippy::manual_clamp)]
+                    let tab_w = min_tab.max(80.0).min(200.0);
                     let tab_count = self.tabs.len();
                     if cx < tab_w * tab_count as f32 {
                         let idx = (cx / tab_w) as usize;
