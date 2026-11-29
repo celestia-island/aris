@@ -2207,7 +2207,10 @@ fn draw_tab_strip(
         let tw = tab_w;
         let tx = (x * scale) as usize;
         let ty = 2;
-        let th = strip_h - 2;
+        // Saturating: `strip_h = (28.0 * scale) as usize` is below 2 when
+        // scale < 1/14, and the plain subtraction overflowed there (round-2 S2 of
+        // PR #146). Identical to `strip_h - 2` at every reachable scale.
+        let th = strip_h.saturating_sub(2);
         let tw_phys = (tw * scale) as usize;
         let color = if i == active { tab_active_bg } else { tab_bg };
         for ry in 0..th {
@@ -2247,20 +2250,22 @@ fn draw_tab_strip(
             let cy = th / 2;
             let half = 3;
             for d in -half..=half {
-                plot(
-                    buffer,
-                    buf_w,
-                    cx + d as usize,
-                    cy + d as usize,
-                    tab_text_dim,
-                );
-                plot(
-                    buffer,
-                    buf_w,
-                    cx + d as usize,
-                    cy - d as usize + 2 * cy,
-                    tab_text_dim,
-                );
+                // Signed offsets. `d as usize` for a negative `d` wraps to
+                // 2^64-|d|, so `cx + d as usize` overflowed for EVERY tab (cx
+                // is ~110 at the default layout), not just near an edge — a
+                // panic in debug, a garbage index in release. The second arm
+                // used to be `cy - d as usize + 2 * cy` (= 3cy - d for d >= 0,
+                // wrapped for d < 0), which drew only half an "x"; it is now
+                // the true anti-diagonal `cy - d`, so the glyph is whole
+                // again (round-3 S1s of PR #146).
+                let px = cx as isize + d as isize;
+                let py_a = cy as isize + d as isize;
+                let py_b = cy as isize - d as isize;
+                if px < 0 || py_a < 0 || py_b < 0 {
+                    continue;
+                }
+                plot(buffer, buf_w, px as usize, py_a as usize, tab_text_dim);
+                plot(buffer, buf_w, px as usize, py_b as usize, tab_text_dim);
             }
         }
         x += tw;
@@ -2276,25 +2281,25 @@ fn draw_tab_strip(
             let dx = rx as f32 - plus_size;
             let dy = ry as f32 - plus_size;
             if dx.hypot(dy) <= plus_size {
-                plot(
-                    buffer,
-                    buf_w,
-                    plus_x + rx,
-                    plus_cy - plus_size as usize + ry,
-                    new_btn_bg,
-                );
+                // Same class as the close glyph. Unreachable at the current
+                // layout (strip_h = 28*scale, so plus_cy ~= 14*scale >
+                // plus_size = 6*scale at every scale >= 1); kept because those
+                // constants are not a contract (round-3 note, PR #146).
+                let py = plus_cy as isize - plus_size as isize + ry as isize;
+                if py >= 0 {
+                    plot(buffer, buf_w, plus_x + rx, py as usize, new_btn_bg);
+                }
             }
         }
     }
     // + cross.
     for d in 0..(plus_size as usize) {
-        plot(
-            buffer,
-            buf_w,
-            plus_x + plus_size as usize,
-            plus_cy - d,
-            tab_text,
-        );
+        // Unreachable at the current layout (see the note above); kept as a
+        // guard for the same reason.
+        let Some(py_up) = plus_cy.checked_sub(d) else {
+            continue;
+        };
+        plot(buffer, buf_w, plus_x + plus_size as usize, py_up, tab_text);
         plot(
             buffer,
             buf_w,
@@ -2633,12 +2638,36 @@ pub fn draw_chrome(
     }
 }
 
+#[cfg(test)]
+mod plot_tests {
+    //! `plot` is the one pixel sink every strip glyph goes through. A huge
+    //! `y` used to overflow `y * buf_w` (L940, PR #146); it must now be a no-op.
+
+    use super::plot;
+
+    #[test]
+    fn huge_y_is_a_no_op_not_a_panic() {
+        let mut buf = vec![0u32; 16];
+        plot(&mut buf, 4, 0, usize::MAX, 0xABCDEF);
+        plot(&mut buf, 4, usize::MAX, 1, 0xABCDEF);
+        assert!(buf.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn in_range_pixel_is_written_and_others_are_not() {
+        let mut buf = vec![0u32; 16];
+        plot(&mut buf, 4, 1, 2, 0xABCDEF);
+        assert_eq!(buf[2 * 4 + 1], 0xABCDEF);
+        assert_eq!(buf.iter().filter(|&&v| v != 0).count(), 1);
+    }
+}
+
 fn plot(buffer: &mut [u32], buf_w: usize, x: usize, y: usize, color: u32) {
-    if (0..buf_w).contains(&x) {
-        let idx = y * buf_w + x;
-        if idx < buffer.len() {
-            buffer[idx] = color;
-        }
+    if (0..buf_w).contains(&x)
+        && let Some(idx) = y.checked_mul(buf_w).and_then(|v| v.checked_add(x))
+        && idx < buffer.len()
+    {
+        buffer[idx] = color;
     }
 }
 
