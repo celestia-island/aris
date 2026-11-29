@@ -1332,6 +1332,54 @@ impl JsRuntime {
                 boa_engine::js_string!("childNodes"),
                 pd(JsValue::from(kids)),
             );
+            // `firstChild` / `lastChild` were `null` on the document (L940,
+            // PR #160). Unlike firstElementChild/lastElementChild these must
+            // NOT skip non-element children, so they read the mirror directly.
+            // Two separate inserts: calling `self.ctx.realm()` while a loop
+            // also holds `self.ctx` is an E0502 borrow conflict. Collecting
+            // the closures first and looping would compile — this shape is
+            // simply the simpler one (round-3 of PR #160 corrected an earlier
+            // note here that wrongly claimed a loop could not compile).
+            let fc_doc = NativeFunction::from_copy_closure(|this, _a, ctx| {
+                let Some(o) = this.as_object() else {
+                    return Ok(JsValue::null());
+                };
+                let arr = get_or_create_children(&o, ctx);
+                Ok(arr.get(0u32, ctx).unwrap_or(JsValue::null()))
+            });
+            let lc_doc = NativeFunction::from_copy_closure(|this, _a, ctx| {
+                let Some(o) = this.as_object() else {
+                    return Ok(JsValue::null());
+                };
+                let arr = get_or_create_children(&o, ctx);
+                let n = arr.length(ctx).unwrap_or(0);
+                if n == 0 {
+                    return Ok(JsValue::null());
+                }
+                Ok(arr.get((n - 1) as u32, ctx).unwrap_or(JsValue::null()))
+            });
+            let _ = doc_obj.insert_property(
+                boa_engine::js_string!("firstChild"),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .get(
+                        boa_engine::object::FunctionObjectBuilder::new(self.ctx.realm(), fc_doc)
+                            .build(),
+                    )
+                    .enumerable(false)
+                    .configurable(true)
+                    .build(),
+            );
+            let _ = doc_obj.insert_property(
+                boa_engine::js_string!("lastChild"),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .get(
+                        boa_engine::object::FunctionObjectBuilder::new(self.ctx.realm(), lc_doc)
+                            .build(),
+                    )
+                    .enumerable(false)
+                    .configurable(true)
+                    .build(),
+            );
         }
         populate_enumerable_sweep(&doc_obj, &mut self.ctx);
     }
@@ -29436,6 +29484,63 @@ mod document_child_views_tests {
             out_of(&doc),
             "ch=1 cn=1 chT=HTML cnT=HTML body=BODY n0=1 n1=2/2 meta=META",
             "the document must expose live children and childNodes views"
+        );
+    }
+}
+
+#[cfg(test)]
+mod document_first_last_child_tests {
+    //! L940 (PR #160): `document.firstChild` / `document.lastChild` were
+    //! `null` — the document had no such views at all.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_document_exposes_first_and_last_child() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = ['fc=' + (document.firstChild && document.firstChild.tagName),
+                     'lc=' + (document.lastChild && document.lastChild.tagName),
+                     'n=' + document.childNodes.length,
+                     // same live handle as childNodes, not a second stub
+                     'same=' + (document.firstChild === document.childNodes[0]),
+                     'keys=' + Object.keys(document).length];
+            // TWO children, so firstChild and lastChild must DIFFER — with a
+            // single child a `lastChild` that returns the first is invisible
+            // (round-2 S2 of PR #160).
+            document.append(document.createElement('meta'));
+            r.push('n2=' + document.childNodes.length);
+            r.push('diff=' + (document.firstChild !== document.lastChild));
+            r.push('lc2=' + document.lastChild.tagName);
+            // A TEXT child must be returned too: firstChild/lastChild must NOT
+            // skip non-element children the way firstElementChild does.
+            document.prepend(document.createTextNode('T'));
+            r.push('fcT=' + document.firstChild.nodeType);
+            r.push('fec=' + (document.firstElementChild && document.firstElementChild.tagName));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "fc=HTML lc=HTML n=1 same=true keys=0 n2=2 diff=true lc2=META fcT=3 fec=HTML",
+            "firstChild/lastChild must be live views over the document mirror, differ once there are two children, return text children, and stay non-enumerable"
         );
     }
 }
