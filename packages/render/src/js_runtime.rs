@@ -2394,33 +2394,110 @@ fn populate_props(
     // object), so it is built with new_array + push, not by sharing the
     // childNodes object.
     {
-        let mirror = new_array(ctx);
-        for &cid in &s.child_ids {
-            let child_obj = make_child_stub(cid, &bridge, ctx);
-            let _ = mirror.push(JsValue::from(child_obj), ctx);
+        // Only seed when absent. `populate_props` runs on every cache hit, so
+        // re-seeding from the bind-time snapshot would overwrite a mirror that
+        // appendChild / removeChild had already corrected (L940, PR #137).
+        let already_seeded = obj
+            .get(boa_engine::js_string!("_children"), ctx)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| JsArray::from_object(o).is_ok()))
+            .unwrap_or(false);
+        if !already_seeded {
+            let mirror = new_array(ctx);
+            for &cid in &s.child_ids {
+                let child_obj = make_child_stub(cid, &bridge, ctx);
+                let _ = mirror.push(JsValue::from(child_obj), ctx);
+            }
+            let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
         }
-        let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
     }
     // children / childElementCount count ELEMENT children only — using the
     // total child count would report text nodes as elements (round-2 S2).
-    let elem_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-    for (i, &cid) in s.element_child_ids.iter().enumerate() {
-        let child_obj = make_child_stub(cid, &bridge, ctx);
-        let _ = elem_arr.insert_property(i as u32, pd(child_obj.into()));
-    }
-    let _ = elem_arr.insert_property(
-        boa_engine::js_string!("length"),
-        pd(JsValue::from(s.element_child_ids.len() as u32)),
+    // `children` / `childElementCount` derive from the LIVE mirror, filtering
+    // by the stub's nodeType. Deriving them from the bind-time snapshot made
+    // them disagree with `childNodes` the moment a child was removed:
+    // `afterRm=1/2` — the list shrank but the count did not (PR #137).
+    let children_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
+        let arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+        let pd2 = |v: JsValue| {
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(v)
+                .writable(true)
+                .enumerable(true)
+                .configurable(true)
+                .build()
+        };
+        let mut n = 0u32;
+        if let Some(o) = this.as_object()
+            && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+            && let Some(ca) = cv.as_object()
+            && let Ok(arr_src) = JsArray::from_object(ca)
+        {
+            let len = arr_src.length(ctx).unwrap_or(0) as u32;
+            for i in 0..len {
+                if let Ok(v) = arr_src.at(i, ctx)
+                    && let Some(vo) = v.as_object()
+                    && vo
+                        .get(boa_engine::js_string!("nodeType"), ctx)
+                        .ok()
+                        .and_then(|t| t.as_number())
+                        == Some(1.0)
+                {
+                    let _ = arr.insert_property(n, pd2(v));
+                    n += 1;
+                }
+            }
+        }
+        let _ = arr.insert_property(boa_engine::js_string!("length"), pd2(JsValue::from(n)));
+        Ok(arr.into())
+    });
+    let children_get_fn =
+        boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), children_get).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("children"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(children_get_fn)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
     );
-    let _ = obj.insert_property(boa_engine::js_string!("children"), pd(elem_arr.into()));
+    let cec_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
+        let mut n = 0u32;
+        if let Some(o) = this.as_object()
+            && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+            && let Some(ca) = cv.as_object()
+            && let Ok(arr_src) = JsArray::from_object(ca)
+        {
+            let len = arr_src.length(ctx).unwrap_or(0) as u32;
+            for i in 0..len {
+                if let Ok(v) = arr_src.at(i, ctx)
+                    && let Some(vo) = v.as_object()
+                    && vo
+                        .get(boa_engine::js_string!("nodeType"), ctx)
+                        .ok()
+                        .and_then(|t| t.as_number())
+                        == Some(1.0)
+                {
+                    n += 1;
+                }
+            }
+        }
+        Ok(JsValue::from(n))
+    });
+    let cec_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cec_get).build();
     let _ = obj.insert_property(
         boa_engine::js_string!("childElementCount"),
-        pd(JsValue::from(s.element_child_ids.len() as u32)),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(cec_get_fn)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
     );
     // (childElementCount is set above from the derived element count.)
-    // firstElementChild / lastElementChild derive from the same
-    // element_child_ids the `children` array uses (L940 ⑤: both were
-    // hardcoded null). Stub objects carrying `_arisId`, matching the
+    // firstElementChild / lastElementChild still derive from the bind-time
+    // `element_child_ids` (L940 ⑤: both were hardcoded null). `children` no
+    // longer does — it reads the live mirror (PR #137) — so these two can be
+    // stale after a mutation where `children` is not. Recorded as a limit. Stub objects carrying `_arisId`, matching the
     // children-entry style; null when the node has no element children.
     // Round-2 S2 correction of this comment: a cached_element_handle here
     // would NOT recurse unboundedly — the element_handle_cache terminates
@@ -11940,6 +12017,17 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // classList is inserted AFTER set_element_prototype to avoid Boa bug
             // where changing prototype makes own properties inaccessible.
             // Element navigation properties (all null/empty for new elements).
+            //
+            // KNOWN LIMIT (round-2 S2 of PR #137): these are DATA props, while
+            // `populate_props` installs `children` / `childElementCount` as
+            // LIVE accessors. A created handle never reaches `populate_props`
+            // (pending nodes are not in `node_props`), so it keeps these
+            // snapshot-shaped values: after `createElement(...).appendChild(x)`
+            // the handle reports `children.length === undefined` and
+            // `childElementCount === 0` while `childNodes.length` grows.
+            // Identical to the pre-#137 behaviour; unifying it needs the
+            // handle-model change (accessors installed in
+            // `make_element_handle`, not `populate_props`).
             let _ = handle.insert_property(
                 boa_engine::js_string!("children"),
                 pd(JsValue::from(
@@ -27298,6 +27386,91 @@ mod child_stub_surface_tests {
             out, "len=2 e0=1/B/b/\"B\" e1=3/#text/\"tail\" elems=1/B",
             "childNodes/children entries must expose nodeType, nodeName, \
              tagName and id from the snapshot"
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_child_views_tests {
+    //! L940 (PR #137): the child views disagreed with each other after a
+    //! mutation, and re-fetching a handle undid the mutation:
+    //!
+    //!   removeChild(a)  ->  childNodes.length 1, childElementCount 2
+    //!   getElementById  ->  childNodes.length back to 2
+    //!
+    //! Both because `populate_props` re-seeded `_children` from the bind-time
+    //! snapshot and derived `children` / `childElementCount` from it.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="a">A</span><span id="b">B</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    /// Pins the ONE state where the three views still disagree: a created
+    /// handle that never reached `populate_props`, so it keeps the
+    /// `createElement` data props (`children` = plain object,
+    /// `childElementCount` = 0) instead of the live accessors. Identical to
+    /// the pre-#137 behaviour; asserting it here keeps the limit visible
+    /// rather than letting a future reader assume the views always agree.
+    #[test]
+    fn created_handle_keeps_the_snapshot_shaped_views() {
+        let out = run(r#"
+            var fresh = document.createElement('div');
+            fresh.appendChild(document.createElement('span'));
+            fresh.appendChild(document.createElement('span'));
+            var r = [];
+            r.push('cn=' + fresh.childNodes.length);
+            r.push('childrenLen=' + String(fresh.children.length));
+            r.push('cec=' + fresh.childElementCount);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "cn=2 childrenLen=undefined cec=0",
+            "KNOWN LIMIT: a created handle keeps the createElement data props, \
+             so children/childElementCount do not follow its childNodes"
+        );
+    }
+
+    #[test]
+    fn child_views_stay_in_step_and_survive_a_refetch() {
+        let out = run(r#"
+            var r = [];
+            var d = document.getElementById('d');
+            r.push('init=' + d.childNodes.length + '/' + d.childElementCount + '/' + d.children.length);
+            d.removeChild(document.getElementById('a'));
+            r.push('afterRm=' + d.childNodes.length + '/' + d.childElementCount + '/' + d.children.length);
+            var d2 = document.getElementById('d');
+            r.push('refetch=' + d2.childNodes.length + '/' + d2.childElementCount);
+            r.push('append=' + (function () {
+                var s = document.createElement('i');
+                s.id = 'c';
+                d2.appendChild(s);
+                return d2.childNodes.length + '/' + d2.childElementCount;
+            })());
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "init=2/2/2 afterRm=1/1/1 refetch=1/1 append=2/2",
+            "childNodes, childElementCount and children must agree after a \
+             mutation, and a re-fetched handle must not undo it"
         );
     }
 }
