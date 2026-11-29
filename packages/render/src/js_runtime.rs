@@ -1973,11 +1973,6 @@ fn materialize_pending(
         return Some(nid);
     }
     let (tag, text, attrs) = pending.get(&pending_id)?;
-    if tag == "#text" {
-        let mut mutator = doc.mutate();
-        let text_id = mutator.create_text_node(text);
-        return Some(text_id.as_u64());
-    }
     let attrs_vec = attrs
         .iter()
         .map(|(k, v)| blitz_dom::Attribute {
@@ -11415,6 +11410,11 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
                     pd(JsValue::from(boa_engine::js_string!(data.clone()))),
                 );
             }
+            // `length` in UTF-16 code units, as the replaced factory did.
+            let _ = obj.insert_property(
+                boa_engine::js_string!("length"),
+                pd(JsValue::from(data.encode_utf16().count() as u32)),
+            );
             let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
             if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
                 && let Some(tc) = text_ctor.as_object()
@@ -27925,7 +27925,7 @@ mod text_node_materialization_tests {
             r#"
             var h = document.getElementById('h');
             var t = document.createTextNode('X');
-            var r = ['nt=' + t.nodeType, 'data=' + t.data, 'pending=' + (typeof t._pending)];
+            var r = ['nt=' + t.nodeType, 'data=' + t.data, 'len=' + t.length, 'pending=' + (typeof t._pending)];
             h.appendChild(t);
             r.push('sameRun=' + h.childNodes.length + '/' + h.children.length);
             document.getElementById('out').setText(r.join(' '));
@@ -27945,7 +27945,7 @@ mod text_node_materialization_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "nt=3 data=X pending=number sameRun=2/0 run2=\"HX\"/2/0/0",
+            "nt=3 data=X len=1 pending=number sameRun=2/0 run2=\"HX\"/2/0/0",
             "a created text node must carry a pending id and materialise into the tree"
         );
     }
