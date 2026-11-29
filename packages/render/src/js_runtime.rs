@@ -2500,9 +2500,14 @@ fn populate_props(
     // `removeChild` they still returned the REMOVED node while `children[0]`
     // had already moved on (L940, PR #138).
     //
-    // KNOWN LIMIT (shared with `children`, see `createElement`): a handle that
-    // never reached `populate_props` keeps the snapshot-shaped data props and
-    // reports `null` here.
+    // KNOWN LIMIT (shared with `children` / `childElementCount`): EVERY handle
+    // built by `createElement` carries data props for these four names, and a
+    // data prop shadows the prototype accessor. So such a handle reports
+    // `null` here (and `undefined` / `0` for `children.length` /
+    // `childElementCount`) EVEN AFTER `appendChild` mounted it on the parsed
+    // tree — `populate_props` only runs for nodes already in `node_props`.
+    // Lifting it means installing these accessors in `make_element_handle`
+    // rather than `populate_props` (handle-model change).
     let mk_edge_accessor = |pick_last: bool| {
         NativeFunction::from_copy_closure(move |this, _args, ctx| {
             let mut found: JsValue = JsValue::null();
@@ -12028,16 +12033,15 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // where changing prototype makes own properties inaccessible.
             // Element navigation properties (all null/empty for new elements).
             //
-            // KNOWN LIMIT (round-2 S2 of PR #137): these are DATA props, while
-            // `populate_props` installs `children` / `childElementCount` as
-            // LIVE accessors. A created handle never reaches `populate_props`
-            // (pending nodes are not in `node_props`), so it keeps these
-            // snapshot-shaped values: after `createElement(...).appendChild(x)`
-            // the handle reports `children.length === undefined` and
-            // `childElementCount === 0` while `childNodes.length` grows.
-            // Identical to the pre-#137 behaviour; unifying it needs the
-            // handle-model change (accessors installed in
-            // `make_element_handle`, not `populate_props`).
+            // KNOWN LIMIT (PR #137 R2, scope corrected by PR #138 R2): these
+            // are DATA props, and a data prop SHADOWS the prototype accessor
+            // that `populate_props` installs for `children` /
+            // `childElementCount` / `firstElementChild` / `lastElementChild`.
+            // Every `createElement` handle therefore keeps these
+            // snapshot-shaped values EVEN AFTER `appendChild` mounts it on the
+            // parsed tree — `populate_props` only runs for nodes already in
+            // `node_props`. Lifting it means installing the accessors in
+            // `make_element_handle` rather than `populate_props`.
             let _ = handle.insert_property(
                 boa_engine::js_string!("children"),
                 pd(JsValue::from(
@@ -27507,7 +27511,7 @@ mod element_edge_live_tests {
 
     fn run(script: &str) -> String {
         let mut doc = HtmlDocument::from_html(
-            r#"<html><body><div id="d"><span id="a">A</span><span id="b">B</span></div><div id="empty"></div><div id="out">i</div></body></html>"#,
+            r#"<html><body><div id="d"><span id="a">A</span><span id="b">B</span></div><div id="txt">lead<b id="x">X</b><i id="y">Y</i>tail</div><div id="empty"></div><div id="out">i</div></body></html>"#,
             DocumentConfig::default(),
         );
         let mut rt = JsRuntime::new();
@@ -27530,10 +27534,20 @@ mod element_edge_live_tests {
                                ari(d.lastElementChild) === ari(d.children[d.children.length - 1])));
             var e = document.getElementById('empty');
             r.push('empty=' + String(e.firstElementChild) + '/' + String(e.lastElementChild));
+            // Text nodes sit BEFORE the first element and AFTER the last one.
+            // Without the `nodeType == 1` filter these two reads return the
+            // TEXT entry, so this pair is what pins the filter (round-2 S1).
+            var t = document.getElementById('txt');
+            r.push('txtFec=' + (ari(t.firstElementChild) === ari(document.getElementById('x'))));
+            r.push('txtLec=' + (ari(t.lastElementChild) === ari(document.getElementById('y'))));
+            r.push('txtCount=' + t.children.length + '/' + t.childElementCount +
+                   '/' + t.childNodes.length);
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
-            out, "init=true/true fec=true lec=true agree=true empty=null/null",
+            out,
+            "init=true/true fec=true lec=true agree=true empty=null/null \
+             txtFec=true txtLec=true txtCount=2/2/4",
             "first/lastElementChild must follow a mutation and agree with children"
         );
     }
