@@ -10327,6 +10327,43 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
     let append = NativeFunction::from_copy_closure(|this, args, ctx| {
         let child = args.first().cloned().unwrap_or(JsValue::null());
         if let (Some(parent_obj), Some(child_obj)) = (this.as_object(), child.as_object()) {
+            // A fragment hands its children over; keeping the fragment object
+            // as one child made a later move see a fragment instead of the real
+            // children (L940, PR #154). This surface has no bridge, so it only
+            // reconciles the mirror — the tree side is `move_fragment_children`.
+            let is_fragment = child_obj
+                .get(boa_engine::js_string!("nodeType"), ctx)
+                .ok()
+                .and_then(|v| v.as_number())
+                == Some(11.0);
+            if is_fragment
+                && let Ok(cv) = child_obj.get(boa_engine::js_string!("_children"), ctx)
+                && let Some(ca) = cv.as_object()
+                && let Ok(src) = JsArray::from_object(ca)
+            {
+                let len = src.length(ctx).unwrap_or(0) as u32;
+                let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
+                for i in 0..len {
+                    if let Ok(v) = src.at(i, ctx) {
+                        kids.push(v);
+                    }
+                }
+                for kid in &kids {
+                    if let Some(ko) = kid.as_object() {
+                        insert_into_children(&parent_obj, &ko, None, ctx);
+                    }
+                }
+                for i in 0..len {
+                    let _ = src.delete_property_or_throw(i, ctx);
+                }
+                let _ = src.set(
+                    boa_engine::js_string!("length"),
+                    JsValue::from(0u32),
+                    true,
+                    ctx,
+                );
+                return Ok(JsValue::from(child_obj));
+            }
             insert_into_children(&parent_obj, &child_obj, None, ctx);
         }
         Ok(child)
@@ -11712,7 +11749,36 @@ fn move_fragment_children(
         let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
         for i in 0..len {
             if let Ok(v) = src.at(i, ctx) {
-                kids.push(v);
+                // `appendChild` on a fragment handle splices (add_dom_methods),
+                // so the nested shape no longer arises there — but a fragment
+                // handle's `insertBefore` never goes through this helper, so
+                // `aFragment.insertBefore(bFragment, ref)` still nests one, and
+                // a fragment-leaf entry has no `children` accessor. This
+                // flattening is what brings those children out on the later
+                // move; `nested_shape_built_via_insert_before_…` pins it
+                // (L940, PR #154).
+                let nested = v
+                    .as_object()
+                    .filter(|o| {
+                        o.get(boa_engine::js_string!("nodeType"), ctx)
+                            .ok()
+                            .and_then(|t| t.as_number())
+                            == Some(11.0)
+                    })
+                    .and_then(|o| o.get(boa_engine::js_string!("_children"), ctx).ok());
+                if let Some(nv) = nested
+                    && let Some(na) = nv.as_object()
+                    && let Ok(narr) = JsArray::from_object(na)
+                {
+                    let nlen = narr.length(ctx).unwrap_or(0) as u32;
+                    for k in 0..nlen {
+                        if let Ok(kv) = narr.at(k, ctx) {
+                            kids.push(kv);
+                        }
+                    }
+                } else {
+                    kids.push(v);
+                }
             }
         }
         for kid in &kids {
@@ -28754,6 +28820,122 @@ mod prepend_fragment_tests {
             out_of(&doc),
             "n=3/3/0 order=I,U,SPAN run2=I,U,SPAN",
             "the moved children must reach the tree after replay, in order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod nested_fragment_tests {
+    //! L940 (PR #154): `aFragment.appendChild(bFragment)` kept the inner
+    //! fragment as one child, and moving `a` then dropped `b`'s children from
+    //! the tree entirely — real data loss (found in review of PR #151).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// The nested shape is ALSO reachable the other way: a fragment handle's
+    /// `insertBefore` does not go through the move helper, so it can still put
+    /// a fragment inside a fragment. The flattening is what saves the children
+    /// on the later move — this test is what pins it (round-3 S1 of PR #154).
+    #[test]
+    fn nested_shape_built_via_insert_before_also_survives_the_move() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var a = document.createDocumentFragment();
+            var b = document.createDocumentFragment();
+            b.appendChild(document.createElement('i'));
+            b.appendChild(document.createTextNode('T'));
+            a.insertBefore(b, null);
+            var r = ['a=' + a.childNodes.length + ' b=' + b.childNodes.length +
+                     ' nested=' + (a.childNodes[0] && a.childNodes[0].nodeType)];
+            d.appendChild(a);
+            r.push('d=' + d.childNodes.length + '/' + d.children.length);
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "a=1 b=2 nested=11 d=3/2 tags=SPAN,I",
+            "insertBefore can still nest a fragment; the move must still bring its children out"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "a=1 b=2 nested=11 d=3/2 tags=SPAN,I run2=3/2/SPAN,I",
+            "the children must reach the tree even when the nesting came from insertBefore"
+        );
+    }
+
+    #[test]
+    fn nested_fragment_children_survive_the_move() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var a = document.createDocumentFragment();
+            var b = document.createDocumentFragment();
+            b.appendChild(document.createElement('i'));
+            b.appendChild(document.createTextNode('T'));
+            a.appendChild(b);
+            var r = ['a=' + a.childNodes.length + ' b=' + b.childNodes.length];
+            d.appendChild(a);
+            r.push('d=' + d.childNodes.length + '/' + d.children.length);
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(',') +
+                '/' + d.childNodes[2].nodeType);
+        "#,
+        );
+        assert_eq!(
+            run1, "a=2 b=0 d=3/2 tags=SPAN,I",
+            "a fragment adopts the inner fragment's children, and moving it keeps them"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "a=2 b=0 d=3/2 tags=SPAN,I run2=3/2/SPAN,I/3",
+            "the inner fragment's element and text must both reach the tree"
         );
     }
 }
