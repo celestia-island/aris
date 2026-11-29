@@ -2265,7 +2265,14 @@ fn make_child_stub(
         );
         let _ = st.insert_property(
             boa_engine::js_string!("textContent"),
-            pd(JsValue::from(boa_engine::js_string!(text))),
+            pd(JsValue::from(boa_engine::js_string!(text.clone()))),
+        );
+        // `collect_text_content` reads `_data` for text/comment entries, so a
+        // stub without it contributes an EMPTY string: a parsed element's
+        // `textContent` lost its bind-time text children (L940, PR #152).
+        let _ = st.insert_property(
+            boa_engine::js_string!("_data"),
+            pd(JsValue::from(boa_engine::js_string!(text.clone()))),
         );
     }
     st
@@ -28614,6 +28621,54 @@ mod append_fragment_tests {
             out_of(&doc),
             "h=4/1/0 order=1,3,3 run2=\"HT!\"",
             "the moved children and the text must reach the tree after replay"
+        );
+    }
+}
+
+#[cfg(test)]
+mod parsed_text_content_tests {
+    //! L940 (PR #152): a parsed element's `textContent` lost its bind-time
+    //! text children — mirror stubs carried `textContent` but not `_data`,
+    //! and `collect_text_content` reads `_data`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn parsed_element_text_content_includes_bind_time_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            h.appendChild(document.createElement('i'));
+            h.appendChild(document.createTextNode('T'));
+            document.getElementById('out').setText('js=' + JSON.stringify(h.textContent));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "js=\"HT\"",
+            "a parsed element's textContent must include its bind-time text children"
+        );
+        // KNOWN LIMIT (round-1 probe of PR #152): the appended <i> element's
+        // own text is still missing — mirror element stubs carry no
+        // `_children`, so collect_text_content cannot recurse into them.
+        // Lifting that needs the stub-to-handle upgrade (recorded).
         );
     }
 }
