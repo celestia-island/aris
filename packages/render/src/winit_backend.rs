@@ -3017,6 +3017,34 @@ fn draw_line(
 /// `start_rad` is the angle (radians, 0 = +x axis, increasing clockwise in
 /// screen coords) where the arc begins; `sweep_rad` is how far it sweeps
 /// (positive = clockwise/increasing angle). Pass `TAU` for a full circle.
+#[cfg(test)]
+mod draw_circle_tests {
+    //! A circle centred near the top-left corner puts negative `px`/`py` in
+    //! play; those used to wrap as `usize` and overflow the add (PR #147).
+
+    use super::draw_circle;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn circle_at_the_corner_does_not_panic_and_draws_in_range_pixels() {
+        let mut buf = vec![0u32; 16 * 16];
+        draw_circle(&mut buf, 16, 3.0, 3.0, 4.0, 2.0, 0xABCDEF, 0.0, TAU);
+        let lit = buf.iter().filter(|&&v| v == 0xABCDEF).count();
+        assert!(lit > 0, "the in-range arc must still be drawn");
+        assert!(
+            buf.iter().all(|&v| v == 0 || v == 0xABCDEF),
+            "no garbage index may be written"
+        );
+    }
+
+    #[test]
+    fn circle_fully_off_screen_is_a_no_op() {
+        let mut buf = vec![0u32; 16 * 16];
+        draw_circle(&mut buf, 16, -10.0, -10.0, 2.0, 1.0, 0xABCDEF, 0.0, TAU);
+        assert!(buf.iter().all(|&v| v == 0));
+    }
+}
+
 fn draw_circle(
     buffer: &mut [u32],
     buf_w: usize,
@@ -3044,13 +3072,15 @@ fn draw_circle(
         for py in -r..=r {
             for px in -r..=r {
                 if (px as f32).hypot(py as f32) <= half {
-                    plot(
-                        buffer,
-                        buf_w,
-                        x as usize + px as usize,
-                        y as usize + py as usize,
-                        color,
-                    );
+                    // Signed offsets: `px`/`py` are negative half the time, and
+                    // `px as usize` wrapped to ~2^64 so the add overflowed
+                    // whenever the circle sat near an edge (L940, PR #147).
+                    let xi = x as isize + px as isize;
+                    let yi = y as isize + py as isize;
+                    if xi < 0 || yi < 0 {
+                        continue;
+                    }
+                    plot(buffer, buf_w, xi as usize, yi as usize, color);
                 }
             }
         }
