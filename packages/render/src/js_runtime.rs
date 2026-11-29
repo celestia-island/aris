@@ -29591,6 +29591,14 @@ mod document_parent_node_tests {
                 document.append(document.createElement('meta'));
                 return document.childNodes.length + '/' + document.lastChild.tagName;
             });
+            // A STRING argument is what makes the install ORDER load-bearing:
+            // the bridge-aware append turns it into a text node, while
+            // add_dom_methods' mirror-only one silently drops it (round-2 S2
+            // of PR #161 — the ordering was claimed but unpinned).
+            t('appendStr', function () {
+                document.append('S');
+                return document.childNodes.length + '/' + document.lastChild.nodeType + '/' + document.lastChild.textContent;
+            });
             t('appendChild', function () {
                 document.appendChild(document.createElement('link'));
                 return document.childNodes.length + '/' + document.lastChild.tagName;
@@ -29609,8 +29617,8 @@ mod document_parent_node_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "append=2/META appendChild=3/LINK insertBefore=4/A removeChild=3 keys=0",
-            "the document must expose the ParentNode methods, and `append` must keep the bridge-aware path"
+            "append=2/META appendStr=3/3/S appendChild=4/LINK insertBefore=5/A removeChild=4 keys=0",
+            "the document must expose the ParentNode methods, and `append` must keep the bridge-aware path (an element AND a string, which is what pins the install order)"
         );
     }
 }
