@@ -11749,9 +11749,12 @@ fn move_fragment_children(
         let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
         for i in 0..len {
             if let Ok(v) = src.at(i, ctx) {
-                // Flatten ONE level of nesting: `a.appendChild(bFragment)` used
-                // to leave the fragment object as a child, and moving `a` then
-                // dropped `b`'s children from the tree entirely (L940, PR #154).
+                // DEFENSIVE, and honest about it: the mirror side above means
+                // `aFragment.appendChild(bFragment)` no longer leaves a nested
+                // fragment as a child, so this flattening is unreachable
+                // through the current API (a mutant disabling it survives the
+                // whole suite). It is kept for any other write path that can
+                // still produce the nested shape — L940, PR #154.
                 let nested = v
                     .as_object()
                     .filter(|o| {
