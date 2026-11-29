@@ -11665,7 +11665,12 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
 /// `appendChild(fragment)` / `insertBefore(fragment, ref)`: the fragment's
 /// CHILDREN move into the parent (before `before`, when given) and the
 /// fragment is left empty — the fragment object itself never enters the tree
-/// (L940, PR #141 for appendChild; PR #150 shares it with insertBefore).
+/// (L940, PR #141 for appendChild; PR #149 shares it with insertBefore).
+///
+/// Known limit, pre-existing and shared with appendChild: the JS mirror
+/// places the children correctly, but the replayed blitz tree appends
+/// materialised pending children at the end — the anchor is not honoured on
+/// that path (round-2 note of PR #149).
 /// Returns false when `child` is not a fragment so the caller takes its
 /// normal path.
 fn move_fragment_children(
@@ -28372,7 +28377,7 @@ mod pending_data_refresh_tests {
 
 #[cfg(test)]
 mod fragment_insert_before_tests {
-    //! L940 (PR #150): `insertBefore(fragment, ref)` inserted the fragment
+    //! L940 (PR #149): `insertBefore(fragment, ref)` inserted the fragment
     //! OBJECT; it now hands the fragment's children over before `ref` (or at
     //! the end for a null ref), through the same helper as appendChild.
 
