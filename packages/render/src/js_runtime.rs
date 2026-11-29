@@ -119,6 +119,9 @@ pub(crate) struct Bridge {
     /// materialized. A second write through the SAME handle must MOVE that
     /// node, not create another copy (round-2 S2: node-leak amplification).
     materialized_pending: HashMap<u32, u64>,
+    /// Live handle per pending id for text/comment nodes, so apply can read
+    /// the CURRENT `_data` instead of the value frozen at creation (PR #148).
+    pending_handles: HashMap<u32, boa_engine::object::JsObject>,
     /// node_id -> THE element handle for this node, used by
     /// **`getElementById` ONLY**.
     ///
@@ -394,6 +397,7 @@ impl JsRuntime {
             // from the previous run are cleared, so those stale writes find
             // no tuple and drop, exactly like master's dropped writes.
             b.pending.clear();
+            b.pending_handles.clear();
             // Actions belong to the ticket that recorded them; a later
             // re-registration must not be killed by a stale record
             // (R3 S1: cross-ticket remove→re-add left the listener dead).
@@ -969,8 +973,25 @@ impl JsRuntime {
         // do not exist: every push site is followed by an apply within the
         // same script run.
         let ops: Vec<Op> = std::mem::take(&mut self.bridge.borrow_mut().ops);
-        let pending: HashMap<u32, (String, String, Vec<(String, String)>)> =
+        let mut pending: HashMap<u32, (String, String, Vec<(String, String)>)> =
             { self.bridge.borrow().pending.clone() };
+        // Text/comment pendings carry the data written so far: a handle's
+        // `_data` may have changed after createTextNode/createComment and
+        // before the append, and the frozen snapshot would materialise the
+        // stale value (L940, PR #148).
+        {
+            let bb = self.bridge.borrow();
+            for (pid, handle) in bb.pending_handles.iter() {
+                if let Some(entry) = pending.get_mut(pid)
+                    && (entry.0 == "#text" || entry.0 == "#comment")
+                    && let Ok(d) =
+                        handle.get(boa_engine::js_string!("_data"), &mut Context::default())
+                    && let Some(txt) = d.as_string()
+                {
+                    entry.1 = txt.to_std_string_escaped();
+                }
+            }
+        }
         // pending_id -> node id for handles materialized earlier in THIS run,
         // so a repeat write moves the node instead of cloning it.
         let mut materialized: HashMap<u32, u64> =
@@ -11477,6 +11498,7 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
                 );
             }
             let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
+            b.borrow_mut().pending_handles.insert(pid, obj.clone());
             if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
                 && let Some(tc) = text_ctor.as_object()
                 && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
@@ -11593,6 +11615,7 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
                 );
             }
             let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
+            b.borrow_mut().pending_handles.insert(pid, obj.clone());
             if let Ok(ctor) = ctx
                 .global_object()
                 .get(boa_engine::js_string!("Comment"), ctx)
@@ -28222,6 +28245,91 @@ mod text_node_materialization_tests {
             out_of(&doc),
             "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZWXYZ/ZWXYZ/ZWXYZ/5|WXYZ!/WXYZ!/5 sameRun=2/0 run2=\"HX\"/2/0/0",
             "a created text node must carry a pending id and materialise into the tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_data_refresh_tests {
+    //! L940 (PR #148): a text/comment pending carried the data frozen at
+    //! creation, so `createTextNode('X'); t.data = 'XY'; el.appendChild(t)`
+    //! materialised "X". Apply now refreshes `#text`/`#comment` pendings from
+    //! the live handle's `_data`, whichever path wrote it.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// The same contract for `#comment` (round-3 S2: the comment half of the
+    /// refresh had no test and a mutation survived).
+    #[test]
+    fn comment_data_written_before_append_reaches_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="w"><div id="h">H</div></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var cm = document.createComment('C'); cm.data = 'CY';
+            var cm2 = document.createComment('C'); cm2.appendData('Z');
+            h.appendChild(cm); h.appendChild(cm2);
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText(
+                'run2=' + document.getElementById('h').childNodes.length + '|' +
+                JSON.stringify(document.getElementById('w').innerHTML));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run2=3|\"<div id=\\\"h\\\">H<!--CY--><!--CZ--></div>\"",
+            "comment data written before the append must reach the tree"
+        );
+    }
+
+    #[test]
+    fn data_written_before_append_reaches_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var t = document.createTextNode('X'); t.data = 'XY';
+            var u = document.createTextNode('X'); u.appendData('Y');
+            var v = document.createTextNode('XYZ'); v.deleteData(0, 1);
+            h.appendChild(t); h.appendChild(u); h.appendChild(v);
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText(
+                'run2=' + JSON.stringify(document.getElementById('h').textContent));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run2=\"HXYXYYZ\"",
+            "text written before the append must be what the tree receives"
         );
     }
 }
