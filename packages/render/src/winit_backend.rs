@@ -2207,7 +2207,10 @@ fn draw_tab_strip(
         let tw = tab_w;
         let tx = (x * scale) as usize;
         let ty = 2;
-        let th = strip_h - 2;
+        // Saturating: `strip_h = (28.0 * scale) as usize` is below 2 when
+        // scale < 1/14, and the plain subtraction overflowed there (round-2 S2 of
+        // PR #146). Identical to `strip_h - 2` at every reachable scale.
+        let th = strip_h.saturating_sub(2);
         let tw_phys = (tw * scale) as usize;
         let color = if i == active { tab_active_bg } else { tab_bg };
         for ry in 0..th {
