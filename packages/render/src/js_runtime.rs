@@ -11749,15 +11749,14 @@ fn move_fragment_children(
         let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
         for i in 0..len {
             if let Ok(v) = src.at(i, ctx) {
-                // DEFENSIVE, and honest about it. `appendChild` on a fragment
-                // handle now splices (see add_dom_methods), so the nested shape
-                // no longer arises there; but `aFragment.insertBefore(bFragment,
-                // ref)` still produces it, and a fragment-leaf stub has no
-                // `children` accessor — so keeping the flatten means the views
-                // cannot throw on such an entry. Disabling it leaves the suite
-                // green (no test builds that shape through insertBefore), which
-                // is why this says "defensive" rather than "pinned" — L940,
-                // PR #154.
+                // `appendChild` on a fragment handle splices (add_dom_methods),
+                // so the nested shape no longer arises there — but a fragment
+                // handle's `insertBefore` never goes through this helper, so
+                // `aFragment.insertBefore(bFragment, ref)` still nests one, and
+                // a fragment-leaf entry has no `children` accessor. This
+                // flattening is what brings those children out on the later
+                // move; `nested_shape_built_via_insert_before_…` pins it
+                // (L940, PR #154).
                 let nested = v
                     .as_object()
                     .filter(|o| {
@@ -28842,6 +28841,56 @@ mod nested_fragment_tests {
             .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
             .unwrap_or_default()
             .unwrap_or_default()
+    }
+
+    /// The nested shape is ALSO reachable the other way: a fragment handle's
+    /// `insertBefore` does not go through the move helper, so it can still put
+    /// a fragment inside a fragment. The flattening is what saves the children
+    /// on the later move — this test is what pins it (round-3 S1 of PR #154).
+    #[test]
+    fn nested_shape_built_via_insert_before_also_survives_the_move() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var a = document.createDocumentFragment();
+            var b = document.createDocumentFragment();
+            b.appendChild(document.createElement('i'));
+            b.appendChild(document.createTextNode('T'));
+            a.insertBefore(b, null);
+            var r = ['a=' + a.childNodes.length + ' b=' + b.childNodes.length +
+                     ' nested=' + (a.childNodes[0] && a.childNodes[0].nodeType)];
+            d.appendChild(a);
+            r.push('d=' + d.childNodes.length + '/' + d.children.length);
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "a=1 b=2 nested=11 d=3/2 tags=SPAN,I",
+            "insertBefore can still nest a fragment; the move must still bring its children out"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "a=1 b=2 nested=11 d=3/2 tags=SPAN,I run2=3/2/SPAN,I",
+            "the children must reach the tree even when the nesting came from insertBefore"
+        );
     }
 
     #[test]
