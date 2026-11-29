@@ -2153,6 +2153,77 @@ fn arg_to_string(args: &[JsValue], idx: usize, ctx: &mut Context) -> String {
     }
 }
 
+/// A light stand-in for a child node in the `childNodes` / `children`
+/// mirrors: identity plus a COPY of the snapshot fields a page reads.
+/// Previously these carried `_arisId` alone, so `childNodes[i]` reported
+/// `nodeType` / `nodeName` / `tagName` / `id` as `undefined` (L940 d2) even
+/// though the data was right there in the snapshot.
+///
+/// These are NOT read-only and NOT live: every property is `writable`, so a
+/// page writing `childNodes[0].id = 'x'` mutates THIS stub only (the tree,
+/// the snapshot and the page's own handle are untouched), and the copied
+/// values go stale after a mutation. A stub is a convenience view, never an
+/// authority — `getElementById` and friends are the live path.
+fn make_child_stub(
+    cid: u64,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) -> boa_engine::object::JsObject {
+    // `ctx` is only used to mint the object; the snapshot values are copied
+    // out first so the borrow never overlaps a `ctx` use.
+    let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    let pd = |v: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(v)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+    // Clone the few fields out of the snapshot so the borrow is released
+    // before any further `ctx` use.
+    let snap = {
+        let bb = bridge.borrow();
+        bb.node_props.get(&cid).map(|n| {
+            (
+                n.node_type,
+                n.tag_name.clone(),
+                n.id.clone(),
+                n.text_content.clone(),
+            )
+        })
+    };
+    if let Some((nt, tag, id, text)) = snap {
+        let node_name = match nt {
+            1 => tag.to_uppercase(),
+            3 => "#text".to_string(),
+            8 => "#comment".to_string(),
+            _ => String::new(),
+        };
+        let _ = st.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(nt)));
+        let _ = st.insert_property(
+            boa_engine::js_string!("nodeName"),
+            pd(JsValue::from(boa_engine::js_string!(node_name.clone()))),
+        );
+        if nt == 1 {
+            let _ = st.insert_property(
+                boa_engine::js_string!("tagName"),
+                pd(JsValue::from(boa_engine::js_string!(node_name))),
+            );
+        }
+        let _ = st.insert_property(
+            boa_engine::js_string!("id"),
+            pd(JsValue::from(boa_engine::js_string!(id))),
+        );
+        let _ = st.insert_property(
+            boa_engine::js_string!("textContent"),
+            pd(JsValue::from(boa_engine::js_string!(text))),
+        );
+    }
+    st
+}
+
 /// Populate a JS element handle with real properties from a node snapshot.
 fn populate_props(
     obj: &JsObject,
@@ -2325,9 +2396,7 @@ fn populate_props(
     {
         let mirror = new_array(ctx);
         for &cid in &s.child_ids {
-            let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-            let _ = child_obj
-                .insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+            let child_obj = make_child_stub(cid, &bridge, ctx);
             let _ = mirror.push(JsValue::from(child_obj), ctx);
         }
         let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
@@ -2336,9 +2405,7 @@ fn populate_props(
     // total child count would report text nodes as elements (round-2 S2).
     let elem_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
     for (i, &cid) in s.element_child_ids.iter().enumerate() {
-        let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ =
-            child_obj.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+        let child_obj = make_child_stub(cid, &bridge, ctx);
         let _ = elem_arr.insert_property(i as u32, pd(child_obj.into()));
     }
     let _ = elem_arr.insert_property(
@@ -9826,12 +9893,12 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
     let arr = get_or_create_children(parent, ctx);
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     // IDENTITY first, then `_arisId` (round-4 S1 of PR #100): the `_children`
-    // mirror is seeded from the tree in populate_props with ANONYMOUS entries
-    // carrying only `_arisId`, so a caller's own handle is never the same
-    // object as the seeded entry. Identity-only matching therefore silently
-    // no-opped every removeChild on a freshly-fetched handle — the mirror
-    // never shrank and one systematic reader (replaceChild's membership
-    // guard) kept seeing the stale set.
+    // mirror is seeded from the tree in populate_props, and a seeded entry is
+    // NOT the caller's own handle object. Identity-only matching therefore
+    // silently no-opped every removeChild on a freshly-fetched handle — the
+    // mirror never shrank and one systematic reader (replaceChild's membership
+    // guard) kept seeing the stale set. The `_arisId` fallback matches the
+    // seeded entry instead.
     let child_id = read_handle_id(&JsValue::from(child.clone()));
     let mut found: Option<u32> = None;
     for i in 0..len {
@@ -9946,8 +10013,8 @@ fn insert_into_children(
             return;
         };
         // Same identity-then-`_arisId` matching as remove_from_children
-        // (round-4 S1 of PR #100): the seeded mirror entries are anonymous
-        // objects, so an identity-only search never finds the anchor and the
+        // (round-4 S1 of PR #100): the seeded mirror entries are not the
+        // caller's object, so an identity-only search never finds the anchor and the
         // MIRROR splice degrades to an append. NOTE (corrected by PR #122
         // R2 — the old text here claimed the parsed tree was unaffected):
         // `Op::InsertBefore` DOES reorder the blitz tree; what goes stale is
@@ -10149,7 +10216,7 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
             // built by add_dom_methods receive `_children` entries exclusively
             // from appendChild/insertBefore, which push the CALLER's own
             // object, and walk_handle (the only other add_dom_methods caller)
-            // seeds `_children` empty. The anonymous id-bearing stubs that
+            // seeds `_children` empty. The id-bearing mirror stubs that
             // make `_arisId` necessary live in populate_props /
             // make_element_handle, which never reach add_dom_methods — an
             // `_arisId` fallback here would be unpinned dead code (round-2 S2,
@@ -10569,10 +10636,11 @@ fn is_void_html_element(tag: &str) -> bool {
 
 /// Serialize one node to HTML from the bridge SNAPSHOT.
 ///
-/// The JS `_children` mirror holds only anonymous `_arisId` stubs, so the
-/// object-based `serialize_node_depth` found no `tagName`/`nodeType` on them
-/// and returned "" for every element — which is why `el.innerHTML` was
-/// ALWAYS empty (L940). Walking the snapshot by node id has the real data.
+/// The JS `_children` mirror holds shallow stubs: they carry no `_children`
+/// of their own and no `_data`, so the object-based `serialize_node_depth`
+/// recursed into nothing and returned "" for every element — which is why
+/// `el.innerHTML` was ALWAYS empty (L940). Walking the snapshot by node id
+/// has the real tree.
 /// True when `nid` is a DESCENDANT of `scope` (strict: scope itself is not
 /// its own descendant, per DOM).
 fn is_snapshot_descendant(bb: &Bridge, nid: u64, scope: u64) -> bool {
@@ -15869,8 +15937,8 @@ fn make_element_handle(
                         .unwrap_or(0.0) as u32;
                     // Identity first, then `_arisId` (same fallback as
                     // remove_from_children, round-5 note): the mirror is
-                    // seeded with anonymous entries, so identity alone never
-                    // matches a caller's handle.
+                    // seeded with entries that are not the caller's object, so
+                    // identity alone never matches a caller's handle.
                     // Identity only, deliberately (round-6 S2): an
                     // `_arisId` fallback here is dead weight — with a stale
                     // mirror entry the downstream bridge `parent_id` check
@@ -17345,9 +17413,10 @@ fn make_element_handle(
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
-    // The getter walks the bridge SNAPSHOT: the `_children` mirror only holds
-    // anonymous `_arisId` stubs, so the object-based serializer produced ""
-    // for every element (L940 — `el.innerHTML` was always empty).
+    // The getter walks the bridge SNAPSHOT: the `_children` mirror holds
+    // shallow stubs (no `_children`, no `_data`), so the object-based
+    // serializer produced "" for every element (L940 — `el.innerHTML` was
+    // always empty).
     let ih_get = NativeFunction::from_copy_closure_with_captures(
         |this, _args, bridge, _ctx| {
             let html = this
@@ -17645,12 +17714,12 @@ fn make_element_handle(
     );
 
     // previousSibling/nextSibling as accessors: find this in parent's _children.
-    // SIBLING LOOKUPS (L940, R5 of #99): the mirror is seeded with ANONYMOUS
-    // entries carrying only `_arisId`, so identity-only matching never finds
+    // SIBLING LOOKUPS (L940, R5 of #99): the mirror is seeded with entries that
+    // are not the caller's object, so identity-only matching never finds
     // `this` and both accessors returned null for every parsed element. Match
     // identity first, then `_arisId` (same fallback as remove_from_children),
     // and resolve the result through make_element_handle so the page gets a
-    // REAL handle rather than the anonymous mirror stub.
+    // REAL handle rather than the bare mirror stub.
     let ps_get = NativeFunction::from_copy_closure_with_captures(
         |this, _args, bridge, ctx| {
             let Some(obj) = this.as_object() else {
@@ -23403,10 +23472,10 @@ mod replace_child_op_tests {
         );
     }
 
-    /// Round-4 S1: the `_children` mirror is seeded with ANONYMOUS entries
-    /// (only `_arisId`), so an identity-only removeChild silently no-opped —
-    /// the mirror never shrank and the membership guard kept reading the
-    /// stale set. The mirror must actually drop the child.
+    /// Round-4 S1: the `_children` mirror is seeded with entries that are not
+    /// the caller's object, so an identity-only removeChild silently no-opped —
+    /// the mirror never shrank and the membership guard kept reading the stale
+    /// set. The mirror must actually drop the child.
     #[test]
     fn remove_child_shrinks_the_children_mirror() {
         let mut doc = HtmlDocument::from_html(
@@ -23506,7 +23575,7 @@ mod replace_child_op_tests {
 mod next_sibling_tests {
     //! L940 (R5 of #99): `nextSibling`/`previousSibling` walked the parent's
     //! `_children` mirror matching by OBJECT IDENTITY, but the mirror is
-    //! seeded with anonymous `{_arisId}` stubs — so both accessors returned
+    //! seeded with shallow `{_arisId}` stubs — so both accessors returned
     //! null for every parsed element. They now fall back to `_arisId` and
     //! resolve the result into a real element handle.
 
@@ -23577,7 +23646,7 @@ mod next_sibling_tests {
     }
 
     /// The returned sibling must be a REAL handle (DOM methods + id), not the
-    /// anonymous mirror stub — the same defect class as the `parentNode` bare
+    /// bare mirror stub — the same defect class as the `parentNode` bare
     /// stub fixed in #99.
     #[test]
     fn returned_sibling_is_a_real_handle() {
@@ -23602,7 +23671,7 @@ mod next_sibling_tests {
         assert_eq!(
             out_of(&doc),
             "id=b tag=LI hasMethods=true parentIsL=true",
-            "the sibling must be a full handle, not an anonymous stub"
+            "the sibling must be a full handle, not a bare stub"
         );
     }
 }
@@ -26947,8 +27016,8 @@ mod get_attribute_absent_tests {
 mod inner_html_tests {
     //! L940 (PR #134): `el.innerHTML` was permanently "" and `el.outerHTML`
     //! was a plain data property that never changed. The getter walked the
-    //! JS `_children` mirror, which holds only anonymous `_arisId` stubs —
-    //! no tagName, no nodeType — so the object-based serializer found nothing
+    //! JS `_children` mirror, which then held `_arisId`-only stubs — no
+    //! tagName, no nodeType — so the object-based serializer found nothing
     //! to emit. Both now walk the bridge SNAPSHOT by node id instead.
 
     use super::JsRuntime;
@@ -27176,6 +27245,59 @@ mod element_query_selector_tests {
         assert_eq!(
             out, "len=2 ids=p1,p2 tags=2 none=0",
             "document.querySelectorAll must return every match, in document order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod child_stub_surface_tests {
+    //! L940 d2 (PR #136): entries of `childNodes` / `children` carried only
+    //! `_arisId`, so `childNodes[i].nodeType` / `.nodeName` / `.tagName` /
+    //! `.id` were all `undefined` even though the bridge snapshot held the
+    //! data. They now copy the snapshot fields — writable copies on a view
+    //! object, never a live handle (see `make_child_stub`).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="b">B</b>tail</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn child_entries_expose_node_type_and_name() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var cn = d.childNodes;
+            var r = [];
+            r.push('len=' + cn.length);
+            r.push('e0=' + cn[0].nodeType + '/' + cn[0].nodeName + '/' + cn[0].id
+                + '/' + JSON.stringify(cn[0].textContent));
+            r.push('e1=' + cn[1].nodeType + '/' + cn[1].nodeName
+                + '/' + JSON.stringify(cn[1].textContent));
+            r.push('elems=' + d.children[0].nodeType + '/' + d.children[0].tagName);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "len=2 e0=1/B/b/\"B\" e1=3/#text/\"tail\" elems=1/B",
+            "childNodes/children entries must expose nodeType, nodeName, \
+             tagName and id from the snapshot"
         );
     }
 }
