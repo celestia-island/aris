@@ -2153,7 +2153,6 @@ fn arg_to_string(args: &[JsValue], idx: usize, ctx: &mut Context) -> String {
     }
 }
 
-/// Populate a JS element handle with real properties from a node snapshot.
 /// A light stand-in for a child node in the `childNodes` / `children`
 /// mirrors: identity plus a COPY of the snapshot fields a page reads.
 /// Previously these carried `_arisId` alone, so `childNodes[i]` reported
@@ -2225,6 +2224,7 @@ fn make_child_stub(
     st
 }
 
+/// Populate a JS element handle with real properties from a node snapshot.
 fn populate_props(
     obj: &JsObject,
     s: &NodePropSnapshot,
@@ -9894,7 +9894,7 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     // IDENTITY first, then `_arisId` (round-4 S1 of PR #100): the `_children`
     // mirror is seeded from the tree in populate_props with ANONYMOUS entries
-    // carrying only `_arisId`, so a caller's own handle is never the same
+    // that are NOT the caller's own handle, so identity-only matching
     // object as the seeded entry. Identity-only matching therefore silently
     // no-opped every removeChild on a freshly-fetched handle — the mirror
     // never shrank and one systematic reader (replaceChild's membership
@@ -10013,8 +10013,8 @@ fn insert_into_children(
             return;
         };
         // Same identity-then-`_arisId` matching as remove_from_children
-        // (round-4 S1 of PR #100): the seeded mirror entries are anonymous
-        // objects, so an identity-only search never finds the anchor and the
+        // (round-4 S1 of PR #100): the seeded mirror entries are not the
+        // caller's object, so an identity-only search never finds the anchor and the
         // MIRROR splice degrades to an append. NOTE (corrected by PR #122
         // R2 — the old text here claimed the parsed tree was unaffected):
         // `Op::InsertBefore` DOES reorder the blitz tree; what goes stale is
@@ -17713,7 +17713,7 @@ fn make_element_handle(
 
     // previousSibling/nextSibling as accessors: find this in parent's _children.
     // SIBLING LOOKUPS (L940, R5 of #99): the mirror is seeded with ANONYMOUS
-    // entries carrying only `_arisId`, so identity-only matching never finds
+    // entries that are not the caller's object, so identity-only matching never finds
     // `this` and both accessors returned null for every parsed element. Match
     // identity first, then `_arisId` (same fallback as remove_from_children),
     // and resolve the result through make_element_handle so the page gets a
@@ -23471,7 +23471,7 @@ mod replace_child_op_tests {
     }
 
     /// Round-4 S1: the `_children` mirror is seeded with ANONYMOUS entries
-    /// (only `_arisId`), so an identity-only removeChild silently no-opped —
+    /// (entries are not the caller's object), so an identity-only removeChild silently no-opped —
     /// the mirror never shrank and the membership guard kept reading the
     /// stale set. The mirror must actually drop the child.
     #[test]
