@@ -11749,12 +11749,15 @@ fn move_fragment_children(
         let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
         for i in 0..len {
             if let Ok(v) = src.at(i, ctx) {
-                // DEFENSIVE, and honest about it: the mirror side above means
-                // `aFragment.appendChild(bFragment)` no longer leaves a nested
-                // fragment as a child, so this flattening is unreachable
-                // through the current API (a mutant disabling it survives the
-                // whole suite). It is kept for any other write path that can
-                // still produce the nested shape — L940, PR #154.
+                // DEFENSIVE, and honest about it. `appendChild` on a fragment
+                // handle now splices (see add_dom_methods), so the nested shape
+                // no longer arises there; but `aFragment.insertBefore(bFragment,
+                // ref)` still produces it, and a fragment-leaf stub has no
+                // `children` accessor — so keeping the flatten means the views
+                // cannot throw on such an entry. Disabling it leaves the suite
+                // green (no test builds that shape through insertBefore), which
+                // is why this says "defensive" rather than "pinned" — L940,
+                // PR #154.
                 let nested = v
                     .as_object()
                     .filter(|o| {
