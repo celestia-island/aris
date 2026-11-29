@@ -312,6 +312,7 @@ impl JsRuntime {
         install_timers(&mut ctx, &bridge);
         install_event_api(&mut ctx);
         install_dom_globals(&mut ctx);
+        install_pending_create_text_node(&mut ctx, Gc::clone(&bridge));
         // Sweep the document surface non-enumerable (install_document's
         // ObjectInitializer installs its members enumerable).
         if let Ok(doc_val) = ctx
@@ -428,6 +429,7 @@ impl JsRuntime {
         // link and left every element non-`instanceof EventTarget`).
         install_event_api(&mut self.ctx);
         install_dom_globals(&mut self.ctx);
+        install_pending_create_text_node(&mut self.ctx, Gc::clone(&self.bridge));
         install_window(&mut self.ctx, url.to_string());
 
         // Populate document.documentElement / body / head with real element
@@ -1914,6 +1916,14 @@ fn create_and_append(
     text: &str,
     attrs: &[(String, String)],
 ) -> u64 {
+    // A `#text` pending is a bare text node: materialise it directly under
+    // the parent, with no wrapping element (L940, PR #143).
+    if tag == "#text" {
+        let mut mutator = doc.mutate();
+        let text_id = mutator.create_text_node(text);
+        mutator.append_children(blitz_traits::NodeId::from_u64(parent_id), &[text_id]);
+        return text_id.as_u64();
+    }
     let attrs_vec = attrs
         .iter()
         .map(|(k, v)| blitz_dom::Attribute {
@@ -1963,6 +1973,11 @@ fn materialize_pending(
         return Some(nid);
     }
     let (tag, text, attrs) = pending.get(&pending_id)?;
+    if tag == "#text" {
+        let mut mutator = doc.mutate();
+        let text_id = mutator.create_text_node(text);
+        return Some(text_id.as_u64());
+    }
     let attrs_vec = attrs
         .iter()
         .map(|(k, v)| blitz_dom::Attribute {
@@ -11351,6 +11366,87 @@ fn install_console(ctx: &mut Context) {
             .value(console)
             .writable(true)
             .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+}
+
+/// Install the pending-aware `document.createTextNode` AFTER
+/// `install_dom_globals`, whose own factories carry no `_pending` and would
+/// otherwise win by being installed last (L940, PR #143).
+fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) {
+    let Some(document) = ctx
+        .global_object()
+        .get(boa_engine::js_string!("document"), ctx)
+        .ok()
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    let ct_fn = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, ctx| {
+            let data = arg_to_string(args, 0, ctx);
+            let pid = {
+                let mut bb = b.borrow_mut();
+                let pid = bb.next_pending;
+                bb.next_pending += 1;
+                bb.pending
+                    .insert(pid, ("#text".to_string(), data.clone(), Vec::new()));
+                pid
+            };
+            let obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+            let pd = |v: JsValue| {
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(v)
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true)
+                    .build()
+            };
+            let _ =
+                obj.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(3u32)));
+            let _ = obj.insert_property(
+                boa_engine::js_string!("nodeName"),
+                pd(JsValue::from(boa_engine::js_string!("#text"))),
+            );
+            for name in ["data", "textContent", "nodeValue"] {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(name),
+                    pd(JsValue::from(boa_engine::js_string!(data.clone()))),
+                );
+            }
+            let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
+            if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
+                && let Some(tc) = text_ctor.as_object()
+                && let Ok(proto_val) = tc.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
+            {
+                let _ = obj.set_prototype(Some(proto));
+            }
+            if let Ok(doc_val) = ctx
+                .global_object()
+                .get(boa_engine::js_string!("document"), ctx)
+            {
+                let _ = obj.insert_property(boa_engine::js_string!("ownerDocument"), pd(doc_val));
+            }
+            // Text nodes have no children.
+            let empty = new_array(ctx);
+            let _ = obj.insert_property(boa_engine::js_string!("childNodes"), pd(empty.into()));
+            for name in ["firstChild", "lastChild", "parentNode"] {
+                let _ = obj.insert_property(boa_engine::js_string!(name), pd(JsValue::null()));
+            }
+            Ok(obj.into())
+        },
+        Gc::clone(&bridge),
+    );
+    let _ = document.insert_property(
+        boa_engine::js_string!("createTextNode"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ct_fn).build(),
+            ))
+            .writable(true)
+            .enumerable(true)
             .configurable(true)
             .build(),
     );
@@ -27792,6 +27888,65 @@ mod document_dispatch_lifecycle_tests {
             "during=true/true/true afterTarget=true afterCT=null",
             "document.dispatchEvent must set target/currentTarget, bind this to \
              the document, and reset currentTarget afterwards"
+        );
+    }
+}
+
+#[cfg(test)]
+mod text_node_materialization_tests {
+    //! L940 (PR #143): `createTextNode` produced an object with neither
+    //! `_arisId` nor `_pending`, so `appendChild(text)` matched no dispatch
+    //! branch, pushed no op, and the text never reached the tree. The
+    //! pending-aware factory now registers a `#text` pending, and the two
+    //! materialisers turn that into a bare text node (no wrapper element).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn created_text_node_reaches_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var t = document.createTextNode('X');
+            var r = ['nt=' + t.nodeType, 'data=' + t.data, 'pending=' + (typeof t._pending)];
+            h.appendChild(t);
+            r.push('sameRun=' + h.childNodes.length + '/' + h.children.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        // Second run: the op has been applied — the text must be in the tree.
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + JSON.stringify(h.textContent) + '/' + h.childNodes.length +
+                '/' + h.children.length + '/' + h.childElementCount);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "nt=3 data=X pending=number sameRun=2/0 run2=\"HX\"/2/0/0",
+            "a created text node must carry a pending id and materialise into the tree"
         );
     }
 }
