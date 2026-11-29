@@ -13090,6 +13090,21 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 // start so a REUSED Event object starts clean (round-3 S3: a stale
                 // _stopImmediate silently killed the second dispatch).
                 if let Some(ev_obj) = event.as_object() {
+                    // WHATWG: target and currentTarget are the dispatching
+                    // object for the whole dispatch (PR #142).
+                    let pd_ev = |v: JsValue| {
+                        boa_engine::property::PropertyDescriptor::builder()
+                            .value(v)
+                            .writable(true)
+                            .enumerable(true)
+                            .configurable(true)
+                            .build()
+                    };
+                    let doc_val = JsValue::from(doc_for_disp.clone());
+                    let _ = ev_obj
+                        .insert_property(boa_engine::js_string!("target"), pd_ev(doc_val.clone()));
+                    let _ = ev_obj
+                        .insert_property(boa_engine::js_string!("currentTarget"), pd_ev(doc_val));
                     for flag in ["_stopImmediate", "_stopPropagation"] {
                         let _ = ev_obj.insert_property(
                             boa_engine::js_string!(flag),
@@ -13155,8 +13170,10 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             // F2 of PR #103).
                             if let Some(fn_obj) = callback.as_object() {
                                 if fn_obj.is_callable() {
+                                    // `this` is the current target, i.e. the
+                                    // document itself (L940 backlog ④, PR #142).
                                     let _ = fn_obj.call(
-                                        &JsValue::null(),
+                                        &JsValue::from(doc_for_disp.clone()),
                                         std::slice::from_ref(&event),
                                         ctx,
                                     );
@@ -13199,6 +13216,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             }
                         }
                     }
+                }
+                // WHATWG: currentTarget is only set during the dispatch.
+                if let Some(ev_obj) = event.as_object() {
+                    let _ = ev_obj.insert_property(
+                        boa_engine::js_string!("currentTarget"),
+                        boa_engine::property::PropertyDescriptor::builder()
+                            .value(JsValue::null())
+                            .writable(true)
+                            .enumerable(true)
+                            .configurable(true)
+                            .build(),
+                    );
                 }
                 Ok(JsValue::from(not_canceled))
             },
@@ -27709,6 +27738,60 @@ mod fragment_adoption_tests {
             out_of(&doc),
             "hostBefore=0/0 fragBefore=2 hostAfter=2/1 firstId=fb fragAfter=0",
             "appendChild(fragment) must move the fragment's children and empty it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod document_dispatch_lifecycle_tests {
+    //! L940 backlog ④ (PR #142): the document-level `dispatchEvent` never set
+    //! `target` / `currentTarget` and invoked listeners with `this = null`.
+    //! An earlier attempt was abandoned on the theory that the script's
+    //! `document` and the closure's captured one were different objects — a
+    //! marker probe showed they are the SAME object (`docIsGlobal=true
+    //! capIsDoc=true`); the closure simply never assigned them.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn document_dispatch_sets_target_and_resets_current_target() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = [];
+            var hits = [];
+            document.addEventListener('probe', function (e) {
+                hits.push((this === document) + '/' + (e.currentTarget === document) + '/' + (e.target === document));
+            });
+            var ev = { type: 'probe' };
+            document.dispatchEvent(ev);
+            r.push('during=' + hits.join(','));
+            r.push('afterTarget=' + (ev.target === document));
+            r.push('afterCT=' + String(ev.currentTarget));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "during=true/true/true afterTarget=true afterCT=null",
+            "document.dispatchEvent must set target/currentTarget, bind this to \
+             the document, and reset currentTarget afterwards"
         );
     }
 }
