@@ -28864,7 +28864,8 @@ mod nested_fragment_tests {
     /// a fragment inside a fragment. The flattening is what saves the children
     /// on the later move — this test is what pins it (round-3 S1 of PR #154).
     /// Three levels: the one-level flatten left the innermost children behind
-    /// (round-3 P8 of PR #154). The unroll now runs to any depth.
+    /// (round-3 P8 of PR #154). The unroll is bounded — see the LIMIT note on
+    /// `move_fragment_children`; a chain deeper than 17 levels still loses.
     /// Five levels need FOUR unroll passes, so a cap of two cannot pass this
     /// (round-2 S1 of PR #155: the three-level test needed only two passes).
     #[test]
