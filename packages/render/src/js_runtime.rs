@@ -28488,7 +28488,7 @@ mod fragment_insert_before_tests {
 
 #[cfg(test)]
 mod fragment_pending_anchor_tests {
-    //! L940 (PR #151): a PENDING child moved through a fragment used to be
+    //! L940 (PR #150): a PENDING child moved through a fragment used to be
     //! materialised at the end of the parent on replay, even when the mirror
     //! had placed it before the ref (PR #149 recorded the limit). The pending
     //! now travels as an InsertBefore with the anchor, so the tree agrees.
