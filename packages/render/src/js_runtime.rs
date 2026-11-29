@@ -10573,6 +10573,122 @@ fn is_void_html_element(tag: &str) -> bool {
 /// object-based `serialize_node_depth` found no `tagName`/`nodeType` on them
 /// and returned "" for every element — which is why `el.innerHTML` was
 /// ALWAYS empty (L940). Walking the snapshot by node id has the real data.
+/// True when `nid` is a DESCENDANT of `scope` (strict: scope itself is not
+/// its own descendant, per DOM).
+fn is_snapshot_descendant(bb: &Bridge, nid: u64, scope: u64) -> bool {
+    let mut cur = bb.node_props.get(&nid).map(|s| s.parent_id).unwrap_or(0);
+    let mut guard = 0u32;
+    while cur != 0 && guard < 10_000 {
+        if cur == scope {
+            return true;
+        }
+        cur = bb.node_props.get(&cur).map(|s| s.parent_id).unwrap_or(0);
+        guard += 1;
+    }
+    false
+}
+
+/// All element ids matching a simple selector, in document order.
+///
+/// `scope = Some(nid)` restricts the result to that node's descendants (the
+/// `element.querySelectorAll` contract); `None` searches the document.
+/// Supports the three selector forms the document-level `querySelector`
+/// already handled: `#id`, `.class`, and a bare tag name.
+fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u64> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Vec::new();
+    }
+    let in_scope = |nid: u64| match scope {
+        Some(root) => is_snapshot_descendant(bb, nid, root),
+        None => true,
+    };
+    if let Some(id) = sel.strip_prefix('#') {
+        // Prefer the id index, then fall back to a snapshot scan (a same-run
+        // setAttribute('id', …) only updates the property, not the index).
+        let indexed = bb.query_by_id.get(id).copied();
+        let found = indexed.filter(|&nid| in_scope(nid)).or_else(|| {
+            bb.all_element_ids.iter().copied().find(|&nid| {
+                in_scope(nid) && bb.node_props.get(&nid).map(|s| s.id == id).unwrap_or(false)
+            })
+        });
+        return found.into_iter().collect();
+    }
+    if let Some(cls) = sel.strip_prefix('.') {
+        return bb
+            .all_element_ids
+            .iter()
+            .copied()
+            .filter(|&nid| {
+                in_scope(nid)
+                    && bb
+                        .node_props
+                        .get(&nid)
+                        .map(|s| {
+                            s.node_type == 1 && s.class_name.split_whitespace().any(|c| c == cls)
+                        })
+                        .unwrap_or(false)
+            })
+            .collect();
+    }
+    let tag_lower = sel.to_lowercase();
+    bb.all_element_ids
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            in_scope(nid)
+                && bb
+                    .node_props
+                    .get(&nid)
+                    .map(|s| s.node_type == 1 && s.tag_name.to_lowercase() == tag_lower)
+                    .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Materialize ids as an array-like with `length` and `item()`, routing each
+/// element through the handle cache so a later fetch sees the same object.
+fn build_element_list(
+    ids: &[u64],
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    let pd = |v: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(v)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    for (i, nid) in ids.iter().enumerate() {
+        let handle = cached_element_handle(*nid, bridge, ctx)?;
+        let _ = arr.insert_property(i as u32, pd(handle.into()));
+    }
+    let _ = arr.insert_property(
+        boa_engine::js_string!("length"),
+        pd(JsValue::from(ids.len() as u32)),
+    );
+    let item = NativeFunction::from_copy_closure(|this, args, ctx| {
+        let idx = args.first().and_then(|v| v.as_number()).unwrap_or(-1.0);
+        if idx < 0.0 {
+            return Ok(JsValue::null());
+        }
+        match this.as_object().and_then(|o| o.get(idx as u32, ctx).ok()) {
+            Some(v) if !v.is_undefined() => Ok(v),
+            _ => Ok(JsValue::null()),
+        }
+    });
+    let _ = arr.insert_property(
+        boa_engine::js_string!("item"),
+        pd(JsValue::from(
+            boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), item).build(),
+        )),
+    );
+    Ok(arr.into())
+}
+
 fn serialize_node_from_snapshot(bb: &Bridge, nid: u64, depth: u32) -> String {
     if depth > 100 {
         return String::new();
@@ -12597,37 +12713,25 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
         Gc::clone(&bridge),
     );
 
-    // querySelectorAll on document — returns empty NodeList with NodeList.prototype.
-    let doc_qsa = NativeFunction::from_copy_closure(|_t, _a, ctx| {
-        let nl = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let pd = |v: JsValue| {
-            boa_engine::property::PropertyDescriptor::builder()
-                .value(v)
-                .writable(true)
-                .enumerable(true)
-                .configurable(true)
-                .build()
-        };
-        let _ = nl.insert_property(boa_engine::js_string!("length"), pd(JsValue::from(0u32)));
-        // Set NodeList.prototype.
-        if let Ok(nl_ctor) = ctx
-            .global_object()
-            .get(boa_engine::js_string!("NodeList"), ctx)
-            && let Some(nlc) = nl_ctor.as_object()
-            && let Ok(pv) = nlc.get(boa_engine::js_string!("prototype"), ctx)
-            && let Some(p) = pv.as_object()
-        {
-            let _ = nl.set_prototype(Some(p));
-        }
-        Ok(JsValue::from(nl))
-    });
+    // querySelectorAll on document — real (L940 d1 carried the stub too).
+    let doc_qsa_real = NativeFunction::from_copy_closure_with_captures(
+        |_t, args, bridge, ctx| {
+            let sel = arg_string(args, 0);
+            let ids = {
+                let bb = bridge.borrow();
+                query_selector_ids(&bb, &sel, None)
+            };
+            build_element_list(&ids, bridge, ctx)
+        },
+        Gc::clone(&bridge),
+    );
 
     let document = ObjectInitializer::new(ctx)
         .function(get_by_id, boa_engine::js_string!("getElementById"), 1)
         .function(create_el, boa_engine::js_string!("createElement"), 1)
         .function(create_el_ns, boa_engine::js_string!("createElementNS"), 2)
         .function(query_sel, boa_engine::js_string!("querySelector"), 1)
-        .function(doc_qsa, boa_engine::js_string!("querySelectorAll"), 1)
+        .function(doc_qsa_real, boa_engine::js_string!("querySelectorAll"), 1)
         .function(
             doc_by_tag,
             boa_engine::js_string!("getElementsByTagName"),
@@ -16995,12 +17099,46 @@ fn make_element_handle(
         1,
     );
 
-    // querySelector / querySelectorAll on element — returns null / empty.
-    let qs = NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::null()));
+    // querySelector / querySelectorAll on element — SCOPED to descendants
+    // (L940 d1: both used to be stubs returning null / an empty object).
+    let qs = NativeFunction::from_copy_closure_with_captures(
+        |this, args, bridge, ctx| {
+            let sel = arg_string(args, 0);
+            let Some(scope) = this
+                .as_object()
+                .and_then(|o| read_handle_id(&JsValue::from(o)))
+            else {
+                return Ok(JsValue::null());
+            };
+            let first = {
+                let bb = bridge.borrow();
+                query_selector_ids(&bb, &sel, Some(scope)).first().copied()
+            };
+            match first {
+                Some(nid) => Ok(cached_element_handle(nid, bridge, ctx)?.into()),
+                None => Ok(JsValue::null()),
+            }
+        },
+        Gc::clone(&bridge),
+    );
     init.function(qs, boa_engine::js_string!("querySelector"), 1);
-    let qsa = NativeFunction::from_copy_closure(|_this, _args, ctx| {
-        Ok(boa_engine::object::JsObject::with_object_proto(ctx.intrinsics()).into())
-    });
+    let qsa = NativeFunction::from_copy_closure_with_captures(
+        |this, args, bridge, ctx| {
+            let sel = arg_string(args, 0);
+            let Some(scope) = this
+                .as_object()
+                .and_then(|o| read_handle_id(&JsValue::from(o)))
+            else {
+                return build_element_list(&[], bridge, ctx);
+            };
+            let ids = {
+                let bb = bridge.borrow();
+                query_selector_ids(&bb, &sel, Some(scope))
+            };
+            build_element_list(&ids, bridge, ctx)
+        },
+        Gc::clone(&bridge),
+    );
     init.function(qsa, boa_engine::js_string!("querySelectorAll"), 1);
 
     // ── CharacterData methods ──
@@ -26932,6 +27070,82 @@ mod inner_html_tests {
         assert_eq!(
             out, "b=<b id=\"b\">B</b> empty=<div id=\"empty\"></div>",
             "outerHTML must emit the element's own tag, attributes and children"
+        );
+    }
+}
+
+#[cfg(test)]
+mod element_query_selector_tests {
+    //! L940 d1 (PR #135): `element.querySelector` returned null and
+    //! `element.querySelectorAll` returned a bare object, and
+    //! `document.querySelectorAll` had a stub too (length was always 0) —
+    //! so only `document.querySelector` ever worked.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><p class="k" id="p1">A</p><span id="s1">B</span></div>
+            <div id="e2"><p class="k" id="p2">C</p></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn element_queries_are_scoped_to_descendants() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('tag=' + d.querySelector('p').id);
+            r.push('class=' + d.querySelector('.k').id);
+            r.push('id=' + d.querySelector('#p1').id);
+            r.push('miss=' + String(d.querySelector('table')));
+            // Scope: #d contains ONE .k (#p1); #p2 lives outside it.
+            var all = d.querySelectorAll('.k');
+            r.push('len=' + all.length);
+            r.push('only=p1:' + (all.length === 1 && all[0].id === 'p1'));
+            r.push('item=' + (all.item(0) && all.item(0).id));
+            r.push('itemOOR=' + String(all.item(9)));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "tag=p1 class=p1 id=p1 miss=null len=1 only=p1:true item=p1 itemOOR=null",
+            "element.querySelector(All) must be scoped to that element's \
+             descendants and support length/item"
+        );
+    }
+
+    #[test]
+    fn document_query_selector_all_is_real() {
+        let out = run(r#"
+            var r = [];
+            var all = document.querySelectorAll('.k');
+            r.push('len=' + all.length);
+            r.push('ids=' + all[0].id + ',' + all[1].id);
+            r.push('tags=' + document.querySelectorAll('p').length);
+            r.push('none=' + document.querySelectorAll('table').length);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "len=2 ids=p1,p2 tags=2 none=0",
+            "document.querySelectorAll must return every match, in document order"
         );
     }
 }
