@@ -2247,20 +2247,18 @@ fn draw_tab_strip(
             let cy = th / 2;
             let half = 3;
             for d in -half..=half {
-                plot(
-                    buffer,
-                    buf_w,
-                    cx + d as usize,
-                    cy + d as usize,
-                    tab_text_dim,
-                );
-                plot(
-                    buffer,
-                    buf_w,
-                    cx + d as usize,
-                    cy - d as usize + 2 * cy,
-                    tab_text_dim,
-                );
+                // Signed offsets: `d as usize` for a negative `d` wraps to a
+                // huge value and the addition overflowed (a panic in debug, a
+                // garbage index in release) whenever the close button sat near
+                // the left edge (L940, PR #146).
+                let px = cx as isize + d as isize;
+                let py_a = cy as isize + d as isize;
+                let py_b = cy as isize - d as isize;
+                if px < 0 || py_a < 0 || py_b < 0 {
+                    continue;
+                }
+                plot(buffer, buf_w, px as usize, py_a as usize, tab_text_dim);
+                plot(buffer, buf_w, px as usize, py_b as usize, tab_text_dim);
             }
         }
         x += tw;
@@ -2634,11 +2632,11 @@ pub fn draw_chrome(
 }
 
 fn plot(buffer: &mut [u32], buf_w: usize, x: usize, y: usize, color: u32) {
-    if (0..buf_w).contains(&x) {
-        let idx = y * buf_w + x;
-        if idx < buffer.len() {
-            buffer[idx] = color;
-        }
+    if (0..buf_w).contains(&x)
+        && let Some(idx) = y.checked_mul(buf_w).and_then(|v| v.checked_add(x))
+        && idx < buffer.len()
+    {
+        buffer[idx] = color;
     }
 }
 
