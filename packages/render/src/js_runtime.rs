@@ -11756,11 +11756,12 @@ fn move_fragment_children(
         // two-level chain, but a THREE-level one (a holds b, b holds c) lost
         // the innermost children (round-3 P8 of PR #154, L940 PR #155).
         //
-        // LIMIT: 16 passes. That is enough for any nesting a page can build
-        // during one script, and it also stops a fragment that contains itself
-        // from spinning — but it is a FUNCTIONAL limit, not only an anti-cycle
-        // guard: a legitimate chain deeper than 16 silently keeps master's
-        // behaviour (round-2 S1 of PR #155). Raised only with a visited-set.
+        // LIMIT: 16 expansion passes, i.e. a chain up to 17 levels deep. That
+        // is far beyond anything a page builds in one script, and the bound
+        // also stops a fragment that contains itself from spinning — but it is
+        // a FUNCTIONAL limit, not only an anti-cycle guard: a deeper chain
+        // silently keeps master's behaviour (round-2 S1, depth measured by
+        // round-5 of PR #155). Lifting it needs a visited-set.
         let mut passes = 0u32;
         loop {
             passes += 1;
