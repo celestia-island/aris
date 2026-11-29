@@ -28081,12 +28081,16 @@ mod text_node_materialization_tests {
                 document.getElementById('out').textContent +
                 ' h=' + h.childNodes.length + '/' + h.children.length +
                 ' body=' + b.childNodes.length + '/' + b.children.length +
-                ' text=' + JSON.stringify(h.textContent));
+                ' text=' + JSON.stringify(h.textContent) +
+                // Comments are excluded from textContent, so a comment that
+                // leaked in as TEXT shows up here (round-3 S2 of PR #144: the
+                // cardinality-only `body=` could not see node KIND).
+                ' btext=' + JSON.stringify(b.textContent));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "nt=8 len=1 pending=number h=2/0 body=3/2 text=\"H\"",
+            "nt=8 len=1 pending=number h=2/0 body=3/2 text=\"H\" btext=\"Hi\"",
             "a created comment must carry a pending id and materialise as a comment node"
         );
     }
