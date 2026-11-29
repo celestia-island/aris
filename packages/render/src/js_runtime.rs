@@ -15965,6 +15965,62 @@ fn make_element_handle(
     let append = NativeFunction::from_copy_closure_with_captures(
         |this, args, b, ctx| {
             let child = args.first().cloned().unwrap_or(JsValue::null());
+            // `appendChild(fragment)` hands over the fragment's CHILDREN and
+            // leaves it empty; inserting the fragment object itself would put a
+            // nodeType-11 object in the tree (L940, PR #141). None of the
+            // branches below can match a fragment — it is neither pending, nor a
+            // canvas, nor an id-bearing tree node — so it is handled here.
+            if let Some(child_obj) = child.as_object()
+                && child_obj
+                    .get(boa_engine::js_string!("nodeType"), ctx)
+                    .ok()
+                    .and_then(|v| v.as_number())
+                    == Some(11.0)
+            {
+                let parent_id = read_handle_id(this);
+                if let Some(parent_obj) = this.as_object()
+                    && let Ok(cv) = child_obj.get(boa_engine::js_string!("_children"), ctx)
+                    && let Some(ca) = cv.as_object()
+                    && let Ok(src) = JsArray::from_object(ca)
+                {
+                    let len = src.length(ctx).unwrap_or(0) as u32;
+                    let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        if let Ok(v) = src.at(i, ctx) {
+                            kids.push(v);
+                        }
+                    }
+                    for kid in &kids {
+                        // Same dispatch a direct appendChild would take.
+                        if let (Some(pid), Some(pending)) = (parent_id, read_pending(kid)) {
+                            b.borrow_mut().ops.push(Op::AppendChild {
+                                parent_id: pid,
+                                pending_id: pending,
+                            });
+                        } else if let (Some(pid), Some(cid)) = (parent_id, read_handle_id(kid)) {
+                            b.borrow_mut().ops.push(Op::InsertBefore {
+                                parent_id: pid,
+                                child_id: cid,
+                                anchor_id: 0,
+                                pending_id: None,
+                            });
+                        }
+                        if let Some(ko) = kid.as_object() {
+                            insert_into_children(&parent_obj, &ko, None, ctx);
+                        }
+                    }
+                    for i in 0..len {
+                        let _ = src.delete_property_or_throw(i, ctx);
+                    }
+                    let _ = src.set(
+                        boa_engine::js_string!("length"),
+                        JsValue::from(0u32),
+                        true,
+                        ctx,
+                    );
+                }
+                return Ok(JsValue::from(child_obj));
+            }
             let parent_id = read_handle_id(this);
             let child_pending = read_pending(&child);
             if let (Some(parent_id), Some(child_pending)) = (parent_id, child_pending) {
@@ -27598,6 +27654,61 @@ mod fragment_views_tests {
             out_of(&doc),
             "empty=0/0/null cn=3 ch=2/2 fec=true lec=true",
             "a DocumentFragment must expose the same live child views as an element"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_adoption_tests {
+    //! L940 (PR #141): `parent.appendChild(fragment)` inserted the fragment
+    //! OBJECT itself instead of moving its children, so the parent gained a
+    //! nodeType-11 child, the fragment kept everything, and neither the element
+    //! nor the text was adopted. Spec behaviour: the children move, the
+    //! fragment is emptied.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn append_child_of_a_fragment_moves_its_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="host"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var host = document.getElementById('host');
+            var f = document.createDocumentFragment();
+            var b = document.createElement('b');
+            b.id = 'fb';
+            f.appendChild(b);
+            f.appendChild(document.createTextNode('T'));
+            var r = [];
+            r.push('hostBefore=' + host.childNodes.length + '/' + host.children.length);
+            r.push('fragBefore=' + f.childNodes.length);
+            host.appendChild(f);
+            r.push('hostAfter=' + host.childNodes.length + '/' + host.children.length);
+            r.push('firstId=' + (host.children[0] && host.children[0].id));
+            r.push('fragAfter=' + f.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "hostBefore=0/0 fragBefore=2 hostAfter=2/1 firstId=fb fragAfter=0",
+            "appendChild(fragment) must move the fragment's children and empty it"
         );
     }
 }
