@@ -1771,10 +1771,19 @@ fn collect_node_props(doc: &BaseDocument) -> HashMap<u64, NodePropSnapshot> {
                 }
             })
             .unwrap_or_default();
-        let text = node.text_content();
+        let text = match &node.data {
+            blitz_dom::node::NodeData::Comment { contents } => contents.clone(),
+            _ => node.text_content(),
+        };
         let id_attr = node.attr(local_name!("id")).unwrap_or("").to_string();
         let class = node.attr(local_name!("class")).unwrap_or("").to_string();
-        let node_type = if node.element_data().is_some() {
+        // Comment FIRST: in this blitz version a comment also reports a
+        // `text_data()`, so testing text before comment classified every
+        // comment as text and the serializer's `8` branch never ran
+        // (round-2 S2 of PR #134).
+        let node_type = if matches!(node.data, blitz_dom::node::NodeData::Comment { .. }) {
+            8
+        } else if node.element_data().is_some() {
             1
         } else if node.text_data().is_some() {
             3
@@ -10535,6 +10544,29 @@ fn escape_attr_html(s: &str) -> String {
     out
 }
 
+/// HTML void elements: they never take a closing tag. Emitting `<br></br>`
+/// makes a reparse produce TWO `<br>` elements, so serialization has to know
+/// the set (round-2 S1 of PR #134).
+fn is_void_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
 /// Serialize one node to HTML from the bridge SNAPSHOT.
 ///
 /// The JS `_children` mirror holds only anonymous `_arisId` stubs, so the
@@ -10564,6 +10596,11 @@ fn serialize_node_from_snapshot(bb: &Bridge, nid: u64, depth: u32) -> String {
                 out.push('"');
             }
             out.push('>');
+            // Void elements take no closing tag (round-2 S1 of PR #134:
+            // emitting `<br></br>` reparses as TWO <br> elements).
+            if is_void_html_element(&tag) {
+                return out;
+            }
             for &cid in &snap.child_ids {
                 out.push_str(&serialize_node_from_snapshot(bb, cid, depth + 1));
             }
@@ -26800,6 +26837,86 @@ mod inner_html_tests {
             out, "html=<b id=\"b\">B</b>tail<span class=\"k\">S</span> empty=\"\" bodyHasText=true",
             "innerHTML must serialize the real children (elements, text and \
              attributes) from the snapshot"
+        );
+    }
+
+    /// Round-2 S1: void elements must NOT get a closing tag. `<br></br>`
+    /// reparses as TWO `<br>` elements, so this is a correctness issue, not
+    /// cosmetics.
+    #[test]
+    fn void_elements_get_no_closing_tag() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><br><img src="x.png"><hr><input type="text"></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('html=' + d.innerHTML);
+            r.push('closes=' + (d.innerHTML.split('</br>').length - 1));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=<br><img src=\"x.png\"><hr><input type=\"text\"> closes=0",
+            "void elements must serialize without a closing tag"
+        );
+    }
+
+    /// Round-2 S2: comments are preserved. They were classified as TEXT (a
+    /// comment also reports `text_data()` in this blitz version), so the
+    /// serializer's comment branch never ran and every comment was dropped.
+    #[test]
+    fn comments_are_preserved() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><!--cmt--><b>B</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText('html=' + d.innerHTML);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=<!--cmt--><b>B</b>",
+            "comments must be serialized as <!--...-->"
+        );
+    }
+
+    /// Escaping: text and attribute values use different character sets, and
+    /// neither may double-escape.
+    #[test]
+    fn text_and_attributes_are_escaped() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d" data-x="a &amp; b &lt; &quot;q&quot;">a &amp; b &lt; c &gt; d</div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText('html=' + d.innerHTML);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=a &amp; b &lt; c &gt; d",
+            "text must be escaped and must not double-escape"
         );
     }
 
