@@ -3082,8 +3082,9 @@ fn draw_circle(
                 if (px as f32).hypot(py as f32) <= half {
                     // Signed offsets: `px`/`py` are negative half the time, and
                     // `px as usize` wrapped to ~2^64 so the add overflowed for
-                    // EVERY circle, not just near an edge — a centre-circle on
-                    // 1000x800 overflowed 254 of 635 plot calls (L940, PR #147).
+                    // every circle whose arc reaches column or row 0 — the
+                    // negative offsets are there for ANY centre, not just near
+                    // an edge (L940, PR #147).
                     let xi = x as isize + px as isize;
                     let yi = y as isize + py as isize;
                     // Redundant by design with `plot`'s bounds check (which
