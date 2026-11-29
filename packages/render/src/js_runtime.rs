@@ -29423,12 +29423,18 @@ mod document_child_views_tests {
                      'chT=' + document.children[0].tagName,
                      'cnT=' + document.childNodes[0].tagName,
                      'body=' + (document.body && document.body.tagName)];
+            // LIVENESS: the comment claims the mirror array IS the store, so a
+            // NodeList copy must not pass. Appending must grow BOTH views.
+            var n0 = document.childNodes.length;
+            document.append(document.createElement('meta'));
+            r.push('n0=' + n0 + ' n1=' + document.childNodes.length + '/' + document.children.length);
+            r.push('meta=' + document.children[document.children.length - 1].tagName);
             document.getElementById('out').setText(r.join(' '));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "ch=1 cn=1 chT=HTML cnT=HTML body=BODY",
+            "ch=1 cn=1 chT=HTML cnT=HTML body=BODY n0=1 n1=2/2 meta=META",
             "the document must expose live children and childNodes views"
         );
     }
