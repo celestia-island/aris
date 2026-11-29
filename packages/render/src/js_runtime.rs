@@ -11667,10 +11667,9 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
 /// fragment is left empty — the fragment object itself never enters the tree
 /// (L940, PR #141 for appendChild; PR #149 shares it with insertBefore).
 ///
-/// Known limit, pre-existing and shared with appendChild: the JS mirror
-/// places the children correctly, but the replayed blitz tree appends
-/// materialised pending children at the end — the anchor is not honoured on
-/// that path (round-2 note of PR #149).
+/// The anchor is honoured on the replay path since PR #150: pending children
+/// travel as `Op::InsertBefore` instead of `Op::AppendChild`, so mirror and
+/// tree agree (the appends-at-the-end limit recorded under PR #149 is gone).
 /// Returns false when `child` is not a fragment so the caller takes its
 /// normal path.
 fn move_fragment_children(
@@ -11706,7 +11705,7 @@ fn move_fragment_children(
             if let (Some(pid), Some(pending)) = (parent_id, read_pending(kid)) {
                 // InsertBefore carries the anchor; AppendChild would land the
                 // materialised pending at the end no matter where the mirror
-                // put it (L940, PR #151 — the limit PR #149 recorded).
+                // put it (L940, PR #150 — the limit PR #149 recorded).
                 b.borrow_mut().ops.push(Op::InsertBefore {
                     parent_id: pid,
                     child_id: 0,
@@ -28401,8 +28400,9 @@ mod fragment_insert_before_tests {
 
     /// The anchor is load-bearing for a PARSED child: moved through a
     /// fragment and inserted before a ref, it must land before the ref in the
-    /// replayed tree too (round-3 S2: a pending child's op carries no anchor,
-    /// so only a parsed child can pin it).
+    /// replayed tree. (Round-3 S2 of PR #149: at the time, a pending child's
+    /// op carried no anchor, so only a parsed child could pin it — PR #150
+    /// extended that to pending children.)
     #[test]
     fn parsed_child_in_fragment_lands_before_ref_in_the_tree() {
         let mut doc = HtmlDocument::from_html(
