@@ -4560,13 +4560,14 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             let _ = df.insert_property(boa_engine::js_string!("nodeValue"), pd3(JsValue::null()));
             add_dom_methods(&df, ctx);
-            // NOTE (L940, PR #139): a DocumentFragment has NO `children`
-            // member anywhere on its prototype chain, so the read answers
-            // `undefined` (before #139 it answered `{}` only because a data
-            // prop from `make_element_handle` leaked in). Adding
-            // `install_live_child_views(&df, ctx)` here did not take effect —
-            // the fragment keeps no `_children` mirror for it to read — so the
-            // gap is recorded rather than half-fixed.
+            // NOTE (L940, PR #140): this factory does NOT serve the global
+            // `document` — that one is the `create_frag` closure further down,
+            // and it is the only factory patched with the live child views.
+            // Patching this copy too was tried and had no effect on
+            // `document.implementation.createHTMLDocument(...).
+            // createDocumentFragment()`, so that path still reports
+            // `children === undefined` and is recorded as a scope limit rather
+            // than half-fixed.
             Ok(df.into())
         });
         let _ = d.insert_property(
