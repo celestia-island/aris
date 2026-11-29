@@ -16757,7 +16757,7 @@ fn make_element_handle(
                 // which is stable.
                 let ref_id = read_handle_id(&old_child);
                 let this_id = read_handle_id(&JsValue::from(parent_obj.clone()));
-                if let (Some(rid), Some(_tid)) = (ref_id, this_id) {
+                if let (Some(rid), Some(tid)) = (ref_id, this_id) {
                     let old_is_child = match parent_obj
                         .get(boa_engine::js_string!("_children"), ctx)
                         .ok()
@@ -16789,6 +16789,32 @@ fn make_element_handle(
                                     "NotFoundError: The node to be replaced is not a child of this node",
                                 )
                                 .into());
+                    }
+                    // A fragment hands its children over: they land BEFORE
+                    // `old` (anchor = its id), then `old` goes away. Per spec
+                    // the fragment itself is never inserted (L940, PR #157).
+                    let is_frag = new_obj
+                        .get(boa_engine::js_string!("nodeType"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        == Some(11.0);
+                    if is_frag
+                        && move_fragment_children(
+                            &parent_obj,
+                            Some(tid),
+                            &new_obj,
+                            Some(old_obj.clone()),
+                            rid,
+                            b,
+                            ctx,
+                        )
+                    {
+                        remove_from_children(&parent_obj, &old_obj, ctx);
+                        b.borrow_mut().ops.push(Op::RemoveChild {
+                            parent_id: tid,
+                            child_id: rid,
+                        });
+                        return Ok(old_child);
                     }
                 }
                 // Build the replacement item: a PENDING createElement arg
@@ -29103,6 +29129,67 @@ mod nested_fragment_tests {
             out_of(&doc),
             "a=2 b=0 d=3/2 tags=SPAN,I run2=3/2/SPAN,I/3",
             "the inner fragment's element and text must both reach the tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod replace_with_fragment_tests {
+    //! L940 (PR #157): `.replaceChild(fragment, old)` inserted the fragment
+    //! object. Per spec the fragment's children take `old`'s place.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn replace_child_with_a_fragment_puts_its_children_in_place() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="a">A</b><span id="s">S</span><b id="z">Z</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.createElement('i'));
+            f.appendChild(document.createTextNode('T'));
+            d.replaceChild(f, document.getElementById('s'));
+            var r = ['d=' + d.childNodes.length + '/' + d.children.length + ' f=' + f.childNodes.length];
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            r.push('kinds=' + Array.prototype.map.call(d.childNodes, function (n) { return n.nodeType; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "d=4/3 f=0 tags=B,I,B kinds=1,1,3,1",
+            "the fragment children take the replaced node's place, in order"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "d=4/3 f=0 tags=B,I,B kinds=1,1,3,1 run2=4/3/B,I,B",
+            "the tree must hold the same shape after replay"
         );
     }
 }
