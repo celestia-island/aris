@@ -28869,8 +28869,12 @@ mod nested_fragment_tests {
     /// Five levels need FOUR unroll passes, so a cap of two cannot pass this
     /// (round-2 S1 of PR #155: the three-level test needed only two passes).
     /// A nested fragment carrying SEVERAL children: the unroll must hoist them
-    /// in source order (round-3 mutant (e) of PR #155 survived because every
-    /// nested fixture had a single child).
+    /// in source order. This is a WATCHDOG for hoist-order mutants, not a
+    /// regression probe — it passes on master too, because master's ascending
+    /// `narr.at(k)` loop already orders correctly; the gap PR #155's round 3
+    /// recorded was that a REVERSED hoist survived the suite, since every
+    /// nested fixture there had a single child. Reversing, truncating or
+    /// sorting the hoist now reds this.
     #[test]
     fn nested_fragment_with_several_children_keeps_their_order() {
         let mut doc = HtmlDocument::from_html(
