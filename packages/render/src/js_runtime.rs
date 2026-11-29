@@ -10389,6 +10389,108 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
         }
         Ok(child)
     });
+    // `append` / `prepend`: DocumentFragment is a ParentNode, so it must carry
+    // both. This surface has no bridge (a fragment is never in the tree), so
+    // these only reconcile the mirror — the tree side is move_fragment_children
+    // when the fragment itself is later appended somewhere (L940, PR #158).
+    fn splat_into(
+        parent_obj: &JsObject,
+        arg: &JsValue,
+        before: Option<JsObject>,
+        ctx: &mut Context,
+    ) {
+        // KNOWN LIMIT (L940, PR #158): only real nodes are accepted. A bare
+        // string WOULD become a text node via `value_to_node`, but that object
+        // carries no pending id, so it would sit in the fragment's mirror and
+        // then vanish when the fragment moves into the tree — a mirror/tree
+        // split, which is worse than not supporting it here. Strings therefore
+        // need the bridge, which this surface does not have.
+        let Some(child_obj) = arg.as_object() else {
+            return;
+        };
+        let is_frag = child_obj
+            .get(boa_engine::js_string!("nodeType"), ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            == Some(11.0);
+        if is_frag
+            && let Ok(cv) = child_obj.get(boa_engine::js_string!("_children"), ctx)
+            && let Some(ca) = cv.as_object()
+            && let Ok(src) = JsArray::from_object(ca)
+        {
+            let len = src.length(ctx).unwrap_or(0) as u32;
+            let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                if let Ok(v) = src.at(i, ctx) {
+                    kids.push(v);
+                }
+            }
+            for kid in &kids {
+                if let Some(ko) = kid.as_object() {
+                    insert_into_children(parent_obj, &ko, before.clone(), ctx);
+                }
+            }
+            for i in 0..len {
+                let _ = src.delete_property_or_throw(i, ctx);
+            }
+            let _ = src.set(
+                boa_engine::js_string!("length"),
+                JsValue::from(0u32),
+                true,
+                ctx,
+            );
+            return;
+        }
+        insert_into_children(parent_obj, &child_obj, before, ctx);
+    }
+    let append = NativeFunction::from_copy_closure(|this, args, ctx| {
+        if let Some(parent_obj) = this.as_object() {
+            for arg in args.iter() {
+                splat_into(&parent_obj, arg, None, ctx);
+            }
+        }
+        Ok(JsValue::undefined())
+    });
+    let _ = obj.insert_property(
+        boa_engine::js_string!("append"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), append).build(),
+            ))
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+    let prepend = NativeFunction::from_copy_closure(|this, args, ctx| {
+        if let Some(parent_obj) = this.as_object() {
+            // Capture the head ONCE so a multi-arg prepend keeps its order.
+            let head = parent_obj
+                .get(boa_engine::js_string!("_children"), ctx)
+                .ok()
+                .and_then(|v| v.as_object())
+                .and_then(|a| a.get(0u32, ctx).ok())
+                .and_then(|v| v.as_object());
+            let mut pending: Vec<JsValue> = args.to_vec();
+            // Insert back-to-front before the captured head.
+            pending.reverse();
+            for arg in pending.iter() {
+                splat_into(&parent_obj, arg, head.clone(), ctx);
+            }
+        }
+        Ok(JsValue::undefined())
+    });
+    let _ = obj.insert_property(
+        boa_engine::js_string!("prepend"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), prepend).build(),
+            ))
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
     let _ = obj.insert_property(
         boa_engine::js_string!("insertBefore"),
         boa_engine::property::PropertyDescriptor::builder()
@@ -29190,6 +29292,72 @@ mod replace_with_fragment_tests {
             out_of(&doc),
             "d=4/3 f=0 tags=B,I,B kinds=1,1,3,1 run2=4/3/B,I,B",
             "the tree must hold the same shape after replay"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_append_prepend_tests {
+    //! L940 (PR #158): a DocumentFragment is a ParentNode, so it must carry
+    //! `append` / `prepend`. Both used to be `TypeError: not a callable
+    //! function` on a fragment handle.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_fragment_offers_append_and_prepend() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var f = document.createDocumentFragment();
+            var g = document.createDocumentFragment();
+            g.appendChild(document.createElement('u'));
+            f.append(document.createElement('i'), document.createTextNode('X'));
+            f.append(g, document.createElement('b'));
+            f.prepend(document.createElement('em'));
+            var r = ['f=' + f.childNodes.length + ' g=' + g.childNodes.length];
+            r.push('tags=' + Array.prototype.map.call(f.children, function (e) { return e.tagName; }).join(','));
+            r.push('kinds=' + Array.prototype.map.call(f.childNodes, function (n) { return n.nodeType; }).join(','));
+            d.appendChild(f);
+            r.push('d=' + d.childNodes.length + '/' + d.children.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "f=5 g=0 tags=EM,I,U,B kinds=1,1,3,1,1 d=6/5",
+            "append/prepend must splice nodes (and nested fragment children) in order"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "f=5 g=0 tags=EM,I,U,B kinds=1,1,3,1,1 d=6/5 run2=6/5/SPAN,EM,I,U,B",
+            "the same shape must reach the tree after replay"
         );
     }
 }
