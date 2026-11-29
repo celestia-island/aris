@@ -27252,7 +27252,8 @@ mod child_stub_surface_tests {
     //! L940 d2 (PR #136): entries of `childNodes` / `children` carried only
     //! `_arisId`, so `childNodes[i].nodeType` / `.nodeName` / `.tagName` /
     //! `.id` were all `undefined` even though the bridge snapshot held the
-    //! data. They now expose the read-only snapshot fields.
+    //! data. They now copy the snapshot fields — writable copies on a view
+    //! object, never a live handle (see `make_child_stub`).
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
