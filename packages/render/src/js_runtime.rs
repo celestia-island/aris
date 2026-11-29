@@ -17081,6 +17081,21 @@ fn make_element_handle(
                 let parent_id = read_handle_id(&JsValue::from(parent_obj.clone()));
                 for arg in args.iter() {
                     let node = value_to_node(arg, ctx);
+                    // A fragment argument hands over its children (L940, PR
+                    // #151) — the same move appendChild takes, anchor 0 = end.
+                    if let Some(child_obj) = node.as_object()
+                        && move_fragment_children(
+                            &parent_obj,
+                            parent_id,
+                            &child_obj,
+                            None,
+                            0,
+                            b,
+                            ctx,
+                        )
+                    {
+                        continue;
+                    }
                     if let Some(child_obj) = node.as_object() {
                         // Real tree node: DOM append() MOVES it to the end, same
                         // as appendChild (#88). Mirror-only left the tree stale.
@@ -28537,6 +28552,68 @@ mod fragment_pending_anchor_tests {
             out_of(&doc),
             "run1=SPAN,I,SPAN run2=SPAN,I,SPAN",
             "a pending child moved through a fragment must land before the ref in the tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod append_fragment_tests {
+    //! L940 (PR #151 follow-up): `.append(fragment)` inserted the fragment
+    //! OBJECT; it now hands the children over via the same move as
+    //! appendChild, and mixed fragment/text arguments keep their order.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn append_a_fragment_moves_its_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.createElement('i'));
+            f.appendChild(document.createTextNode('T'));
+            var t = document.createTextNode('!');
+            h.append(f, t);
+            var r = ['h=' + h.childNodes.length + '/' + h.children.length + '/' + f.childNodes.length];
+            r.push('order=' + h.childNodes[1].nodeType + ',' + h.childNodes[2].nodeType + ',' + h.childNodes[3].nodeType);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + JSON.stringify(h.textContent));
+        "#,
+        );
+        assert_eq!(
+            run1, "h=4/1/0 order=1,3,3",
+            "append(fragment, text) must move the children in order and empty the fragment"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "h=4/1/0 order=1,3,3 run2=\"HT!\"",
+            "the moved children and the text must reach the tree after replay"
         );
     }
 }
