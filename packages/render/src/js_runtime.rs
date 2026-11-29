@@ -4560,13 +4560,14 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             let _ = df.insert_property(boa_engine::js_string!("nodeValue"), pd3(JsValue::null()));
             add_dom_methods(&df, ctx);
-            // NOTE (L940, PR #139): a DocumentFragment has NO `children`
-            // member anywhere on its prototype chain, so the read answers
-            // `undefined` (before #139 it answered `{}` only because a data
-            // prop from `make_element_handle` leaked in). Adding
-            // `install_live_child_views(&df, ctx)` here did not take effect —
-            // the fragment keeps no `_children` mirror for it to read — so the
-            // gap is recorded rather than half-fixed.
+            // NOTE (L940, PR #140): this factory does NOT serve the global
+            // `document` — that one is the `create_frag` closure further down,
+            // and it is the only factory patched with the live child views.
+            // Patching this copy too was tried and had no effect on
+            // `document.implementation.createHTMLDocument(...).
+            // createDocumentFragment()`, so that path still reports
+            // `children === undefined` and is recorded as a scope limit rather
+            // than half-fixed.
             Ok(df.into())
         });
         let _ = d.insert_property(
@@ -6149,6 +6150,7 @@ fn install_dom_globals(ctx: &mut Context) {
                 let _ = obj.set_prototype(Some(proto));
             }
             add_dom_methods(&obj, ctx);
+            install_live_child_views(&obj, ctx);
             Ok(obj.into())
         });
         let _ = doc_obj.insert_property(
@@ -27544,6 +27546,58 @@ mod element_edge_live_tests {
             "init=true/true fec=true lec=true agree=true empty=null/null \
              txtFec=true txtLec=true txtCount=2/2/4",
             "first/lastElementChild must follow a mutation and agree with children"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_views_tests {
+    //! L940 (PR #140): `document.createDocumentFragment()` produced an object
+    //! with no `children` at all — the read was `undefined`. Three factories
+    //! exist for it inside `install_dom_globals`; a marker probe proved the
+    //! live one is the `create_frag` closure, and the views are now installed
+    //! there.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn fragment_has_live_child_views() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var f = document.createDocumentFragment();
+            var r = [];
+            r.push('empty=' + f.children.length + '/' + f.childElementCount + '/' + String(f.firstElementChild));
+            f.appendChild(document.createElement('b'));
+            f.appendChild(document.createTextNode('t'));
+            f.appendChild(document.createElement('i'));
+            r.push('cn=' + f.childNodes.length);
+            r.push('ch=' + f.children.length + '/' + f.childElementCount);
+            r.push('fec=' + (f.firstElementChild === f.children[0]));
+            r.push('lec=' + (f.lastElementChild === f.children[1]));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "empty=0/0/null cn=3 ch=2/2 fec=true lec=true",
+            "a DocumentFragment must expose the same live child views as an element"
         );
     }
 }
