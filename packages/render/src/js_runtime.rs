@@ -1917,11 +1917,15 @@ fn create_and_append(
 ) -> u64 {
     // A `#text` pending is a bare text node: materialise it directly under
     // the parent, with no wrapping element (L940, PR #143).
-    if tag == "#text" {
+    if tag == "#text" || tag == "#comment" {
         let mut mutator = doc.mutate();
-        let text_id = mutator.create_text_node(text);
-        mutator.append_children(blitz_traits::NodeId::from_u64(parent_id), &[text_id]);
-        return text_id.as_u64();
+        let new_node = if tag == "#comment" {
+            mutator.create_comment_node(text)
+        } else {
+            mutator.create_text_node(text)
+        };
+        mutator.append_children(blitz_traits::NodeId::from_u64(parent_id), &[new_node]);
+        return new_node.as_u64();
     }
     let attrs_vec = attrs
         .iter()
@@ -1976,10 +1980,14 @@ fn materialize_pending(
     // it must become a bare text node, never a `<#text>` element
     // (round-5 S1 of PR #143: removing this made those calls
     // materialise a fake element where master had been a no-op).
-    if tag == "#text" {
+    if tag == "#text" || tag == "#comment" {
         let mut mutator = doc.mutate();
-        let text_id = mutator.create_text_node(text);
-        return Some(text_id.as_u64());
+        let new_node = if tag == "#comment" {
+            mutator.create_comment_node(text)
+        } else {
+            mutator.create_text_node(text)
+        };
+        return Some(new_node.as_u64());
     }
     let attrs_vec = attrs
         .iter()
@@ -11456,6 +11464,90 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
         boa_engine::property::PropertyDescriptor::builder()
             .value(JsValue::from(
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ct_fn).build(),
+            ))
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+    // document.createComment — same treatment (L940, PR #144): the
+    // install_dom_globals factory carried no `_pending`, so a created comment
+    // never reached the tree either.
+    let cc_fn = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, ctx| {
+            let data = arg_to_string(args, 0, ctx);
+            let pid = {
+                let mut bb = b.borrow_mut();
+                let pid = bb.next_pending;
+                bb.next_pending += 1;
+                bb.pending
+                    .insert(pid, ("#comment".to_string(), data.clone(), Vec::new()));
+                pid
+            };
+            let obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+            let pd = |v: JsValue| {
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(v)
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true)
+                    .build()
+            };
+            let _ =
+                obj.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(8u32)));
+            let _ = obj.insert_property(
+                boa_engine::js_string!("nodeName"),
+                pd(JsValue::from(boa_engine::js_string!("#comment"))),
+            );
+            for name in ["data", "textContent", "nodeValue"] {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(name),
+                    pd(JsValue::from(boa_engine::js_string!(data.clone()))),
+                );
+            }
+            let _ = obj.insert_property(
+                boa_engine::js_string!("length"),
+                pd(JsValue::from(data.encode_utf16().count() as u32)),
+            );
+            let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
+            if let Ok(ctor) = ctx
+                .global_object()
+                .get(boa_engine::js_string!("Comment"), ctx)
+                && let Some(c) = ctor.as_object()
+                && let Ok(proto_val) = c.get(boa_engine::js_string!("prototype"), ctx)
+                && let Some(proto) = proto_val.as_object()
+            {
+                let _ = obj.set_prototype(Some(proto));
+            }
+            if let Ok(doc_val) = ctx
+                .global_object()
+                .get(boa_engine::js_string!("document"), ctx)
+            {
+                let _ = obj.insert_property(boa_engine::js_string!("ownerDocument"), pd(doc_val));
+            }
+            let empty = new_array(ctx);
+            let _ = obj.insert_property(boa_engine::js_string!("childNodes"), pd(empty.into()));
+            for name in ["firstChild", "lastChild", "parentNode"] {
+                let _ = obj.insert_property(boa_engine::js_string!(name), pd(JsValue::null()));
+            }
+            let has_child_nodes =
+                NativeFunction::from_copy_closure(|_t, _a, _ctx| Ok(JsValue::from(false)));
+            let _ = obj.insert_property(
+                boa_engine::js_string!("hasChildNodes"),
+                pd(JsValue::from(
+                    boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), has_child_nodes)
+                        .build(),
+                )),
+            );
+            Ok(obj.into())
+        },
+        Gc::clone(&bridge),
+    );
+    let _ = document.insert_property(
+        boa_engine::js_string!("createComment"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cc_fn).build(),
             ))
             .writable(true)
             .enumerable(true)
@@ -27957,6 +28049,45 @@ mod text_node_materialization_tests {
             out_of(&doc),
             "h=2/0 body=3/2",
             "after(text) must add a text node, never a <#text> element"
+        );
+    }
+
+    /// Comments share the text-node path: a `#comment` pending becomes a real
+    /// comment node via appendChild AND via after() (L940, PR #144).
+    #[test]
+    fn created_comment_reaches_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var c = document.createComment('C');
+            h.appendChild(c);
+            h.after(document.createComment('D'));
+            document.getElementById('out').setText(
+                'nt=' + c.nodeType + ' len=' + c.length + ' pending=' + (typeof c._pending));
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var b = document.body;
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' h=' + h.childNodes.length + '/' + h.children.length +
+                ' body=' + b.childNodes.length + '/' + b.children.length +
+                ' text=' + JSON.stringify(h.textContent));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "nt=8 len=1 pending=number h=2/0 body=3/2 text=\"H\"",
+            "a created comment must carry a pending id and materialise as a comment node"
         );
     }
 
