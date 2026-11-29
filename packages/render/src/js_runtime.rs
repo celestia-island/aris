@@ -312,7 +312,6 @@ impl JsRuntime {
         install_timers(&mut ctx, &bridge);
         install_event_api(&mut ctx);
         install_dom_globals(&mut ctx);
-        install_pending_create_text_node(&mut ctx, Gc::clone(&bridge));
         // Sweep the document surface non-enumerable (install_document's
         // ObjectInitializer installs its members enumerable).
         if let Ok(doc_val) = ctx
@@ -1960,6 +1959,13 @@ fn create_and_append(
 /// the same mutator path as `create_and_append` so it gets stylo style data
 /// and, once inserted, `process_added_subtree` (IS_IN_DOCUMENT + damage) —
 /// the materialization the raw create_node dance skipped.
+// NOTE (PR #143): `#text` pendings are materialised only by
+// `create_and_append` (appendChild / append / insertBefore). They do not reach
+// this function in practice because its callers are `before` / `after` /
+// `replaceWith`, which gate on a truthy `_arisId` and a freshly created handle
+// carries `_arisId: 0` — the batch op is dropped before materialisation. If a
+// future route lifts that gate, a `#text` arriving here would materialise as a
+// literal `<#text>` element; add the text branch back at that point.
 fn materialize_pending(
     doc: &mut BaseDocument,
     pending: &HashMap<u32, (String, String, Vec<(String, String)>)>,
@@ -11369,6 +11375,10 @@ fn install_console(ctx: &mut Context) {
 /// Install the pending-aware `document.createTextNode` AFTER
 /// `install_dom_globals`, whose own factories carry no `_pending` and would
 /// otherwise win by being installed last (L940, PR #143).
+///
+/// Only the bind path (`bind_and_run`) is load-bearing: `install_document`
+/// builds a FRESH global `document` on every bind, so a call made from
+/// `JsRuntime::new()` is replaced before any page script runs (round-3 note).
 fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) {
     let Some(document) = ctx
         .global_object()
@@ -27931,7 +27941,6 @@ mod text_node_materialization_tests {
             document.getElementById('out').setText(r.join(' '));
         "#,
         );
-        let run1 = out_of(&doc);
         // Second run: the op has been applied — the text must be in the tree.
         rt.bind_and_run(
             &mut doc,
