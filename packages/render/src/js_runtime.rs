@@ -28220,7 +28220,7 @@ mod text_node_materialization_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZWXYZ/ZWXYZ/ZWXYZ/5|WXYZ!/WXYZ!/6 sameRun=2/0 run2=\"HX\"/2/0/0",
+            "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZWXYZ/ZWXYZ/ZWXYZ/5|WXYZ!/WXYZ!/5 sameRun=2/0 run2=\"HX\"/2/0/0",
             "a created text node must carry a pending id and materialise into the tree"
         );
     }
