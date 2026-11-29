@@ -10471,10 +10471,11 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
                 .and_then(|v| v.as_object())
                 .and_then(|a| a.get(0u32, ctx).ok())
                 .and_then(|v| v.as_object());
-            let mut pending: Vec<JsValue> = args.to_vec();
-            // Insert back-to-front before the captured head.
-            pending.reverse();
-            for arg in pending.iter() {
+            // FORWARD order, before the head captured ONCE: each insert lands
+            // in front of that same head, so A then B gives A,B,old. Reversing
+            // here instead produced C,B,A for prepend(a,b,c) — an S1 caught by
+            // review (round-2 of PR #158).
+            for arg in args.iter() {
                 splat_into(&parent_obj, arg, head.clone(), ctx);
             }
         }
@@ -29332,6 +29333,11 @@ mod fragment_append_prepend_tests {
             f.append(document.createElement('i'), document.createTextNode('X'));
             f.append(g, document.createElement('b'));
             f.prepend(document.createElement('em'));
+            // Multi-arg prepend must keep its order: three args, and a
+            // fragment arg in the middle (round-2 S1 of PR #158).
+            var h = document.createDocumentFragment();
+            h.append(document.createElement('s'), document.createElement('q'));
+            f.prepend(document.createElement('n1'), h, document.createElement('n3'));
             var r = ['f=' + f.childNodes.length + ' g=' + g.childNodes.length];
             r.push('tags=' + Array.prototype.map.call(f.children, function (e) { return e.tagName; }).join(','));
             r.push('kinds=' + Array.prototype.map.call(f.childNodes, function (n) { return n.nodeType; }).join(','));
@@ -29351,12 +29357,12 @@ mod fragment_append_prepend_tests {
         "#,
         );
         assert_eq!(
-            run1, "f=5 g=0 tags=EM,I,U,B kinds=1,1,3,1,1 d=6/5",
+            run1, "f=9 g=0 tags=N1,S,Q,N3,EM,I,U,B kinds=1,1,1,1,1,1,3,1,1 d=10/9",
             "append/prepend must splice nodes (and nested fragment children) in order"
         );
         assert_eq!(
             out_of(&doc),
-            "f=5 g=0 tags=EM,I,U,B kinds=1,1,3,1,1 d=6/5 run2=6/5/SPAN,EM,I,U,B",
+            "f=9 g=0 tags=N1,S,Q,N3,EM,I,U,B kinds=1,1,1,1,1,1,3,1,1 d=10/9 run2=10/9/SPAN,N1,S,Q,N3,EM,I,U,B",
             "the same shape must reach the tree after replay"
         );
     }
