@@ -2494,45 +2494,60 @@ fn populate_props(
             .build(),
     );
     // (childElementCount is set above from the derived element count.)
-    // firstElementChild / lastElementChild still derive from the bind-time
-    // `element_child_ids` (L940 ⑤: both were hardcoded null). `children` no
-    // longer does — it reads the live mirror (PR #137) — so these two can be
-    // stale after a mutation where `children` is not. Recorded as a limit. Stub objects carrying `_arisId`, matching the
-    // children-entry style; null when the node has no element children.
-    // Round-2 S2 correction of this comment: a cached_element_handle here
-    // would NOT recurse unboundedly — the element_handle_cache terminates
-    // the recursion in one frame (the earlier stack overflow came from
-    // `make_element_handle` on cyclic snapshot data, not from the cache).
-    // Stubs are kept for consistency with the `children` entries; upgrading
-    // them to full cached handles is the recorded handle-model refactor.
-    // KNOWN LIMIT: the stub is NOT a live element — no DOM surface, not
-    // identical to `children[0]`, stale after mutation (shared with
-    // `children`, pre-existing).
-    let mk_elem_stub = |nid: u64| {
-        let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(nid)));
-        st
+    // firstElementChild / lastElementChild read the LIVE mirror, filtering by
+    // the stub's nodeType — same basis as `children`. They used to come from
+    // the bind-time `element_child_ids`, which is never mutated, so after a
+    // `removeChild` they still returned the REMOVED node while `children[0]`
+    // had already moved on (L940, PR #138).
+    //
+    // KNOWN LIMIT (shared with `children` / `childElementCount`): EVERY handle
+    // built by `createElement` carries data props for these four names, and a
+    // data prop shadows the prototype accessor. So such a handle reports
+    // `null` here (and `undefined` / `0` for `children.length` /
+    // `childElementCount`) EVEN AFTER `appendChild` mounted it on the parsed
+    // tree — `populate_props` only runs for nodes already in `node_props`.
+    // Lifting it means installing these accessors in `make_element_handle`
+    // rather than `populate_props` (handle-model change).
+    let mk_edge_accessor = |pick_last: bool| {
+        NativeFunction::from_copy_closure(move |this, _args, ctx| {
+            let mut found: JsValue = JsValue::null();
+            if let Some(o) = this.as_object()
+                && let Ok(cv) = o.get(boa_engine::js_string!("_children"), ctx)
+                && let Some(ca) = cv.as_object()
+                && let Ok(arr_src) = JsArray::from_object(ca)
+            {
+                let len = arr_src.length(ctx).unwrap_or(0) as u32;
+                for i in 0..len {
+                    if let Ok(v) = arr_src.at(i, ctx)
+                        && let Some(vo) = v.as_object()
+                        && vo
+                            .get(boa_engine::js_string!("nodeType"), ctx)
+                            .ok()
+                            .and_then(|t| t.as_number())
+                            == Some(1.0)
+                    {
+                        if pick_last {
+                            found = v;
+                        } else {
+                            found = v;
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        })
     };
-    if let Some(&first_elem) = s.element_child_ids.first() {
+    for (name, pick_last) in [("firstElementChild", false), ("lastElementChild", true)] {
+        let f = mk_edge_accessor(pick_last);
+        let f = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), f).build();
         let _ = obj.insert_property(
-            boa_engine::js_string!("firstElementChild"),
-            pd(mk_elem_stub(first_elem).into()),
-        );
-    } else {
-        let _ = obj.insert_property(
-            boa_engine::js_string!("firstElementChild"),
-            pd(JsValue::null()),
-        );
-    }
-    if let Some(&last_elem) = s.element_child_ids.last() {
-        let _ = obj.insert_property(
-            boa_engine::js_string!("lastElementChild"),
-            pd(mk_elem_stub(last_elem).into()),
-        );
-    } else {
-        let _ = obj.insert_property(
-            boa_engine::js_string!("lastElementChild"),
-            pd(JsValue::null()),
+            boa_engine::js_string!(name),
+            boa_engine::property::PropertyDescriptor::builder()
+                .get(f)
+                .enumerable(false)
+                .configurable(true)
+                .build(),
         );
     }
     let _ = obj.insert_property(
@@ -12018,16 +12033,15 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // where changing prototype makes own properties inaccessible.
             // Element navigation properties (all null/empty for new elements).
             //
-            // KNOWN LIMIT (round-2 S2 of PR #137): these are DATA props, while
-            // `populate_props` installs `children` / `childElementCount` as
-            // LIVE accessors. A created handle never reaches `populate_props`
-            // (pending nodes are not in `node_props`), so it keeps these
-            // snapshot-shaped values: after `createElement(...).appendChild(x)`
-            // the handle reports `children.length === undefined` and
-            // `childElementCount === 0` while `childNodes.length` grows.
-            // Identical to the pre-#137 behaviour; unifying it needs the
-            // handle-model change (accessors installed in
-            // `make_element_handle`, not `populate_props`).
+            // KNOWN LIMIT (PR #137 R2, scope corrected by PR #138 R2): these
+            // are DATA props, and a data prop SHADOWS the prototype accessor
+            // that `populate_props` installs for `children` /
+            // `childElementCount` / `firstElementChild` / `lastElementChild`.
+            // Every `createElement` handle therefore keeps these
+            // snapshot-shaped values EVEN AFTER `appendChild` mounts it on the
+            // parsed tree — `populate_props` only runs for nodes already in
+            // `node_props`. Lifting it means installing the accessors in
+            // `make_element_handle` rather than `populate_props`.
             let _ = handle.insert_property(
                 boa_engine::js_string!("children"),
                 pd(JsValue::from(
@@ -27471,6 +27485,70 @@ mod live_child_views_tests {
             out, "init=2/2/2 afterRm=1/1/1 refetch=1/1 append=2/2",
             "childNodes, childElementCount and children must agree after a \
              mutation, and a re-fetched handle must not undo it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod element_edge_live_tests {
+    //! L940 (PR #138): `firstElementChild` / `lastElementChild` came from the
+    //! bind-time `element_child_ids`, which is never mutated, so after a
+    //! `removeChild` they still returned the REMOVED node while `children[0]`
+    //! had already moved on. They now read the live mirror like `children`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="a">A</span><span id="b">B</span></div><div id="txt">lead<b id="x">X</b><i id="y">Y</i>tail</div><div id="empty"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn edges_follow_a_removal_like_children_does() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var ari = function (n) { return n && n._arisId; };
+            var r = [];
+            r.push('init=' + (ari(d.firstElementChild) === ari(document.getElementById('a'))) +
+                   '/' + (ari(d.lastElementChild) === ari(document.getElementById('b'))));
+            d.removeChild(document.getElementById('a'));
+            r.push('fec=' + (ari(d.firstElementChild) === ari(document.getElementById('b'))));
+            r.push('lec=' + (ari(d.lastElementChild) === ari(document.getElementById('b'))));
+            r.push('agree=' + (ari(d.firstElementChild) === ari(d.children[0]) &&
+                               ari(d.lastElementChild) === ari(d.children[d.children.length - 1])));
+            var e = document.getElementById('empty');
+            r.push('empty=' + String(e.firstElementChild) + '/' + String(e.lastElementChild));
+            // Text nodes sit BEFORE the first element and AFTER the last one.
+            // Without the `nodeType == 1` filter these two reads return the
+            // TEXT entry, so this pair is what pins the filter (round-2 S1).
+            var t = document.getElementById('txt');
+            r.push('txtFec=' + (ari(t.firstElementChild) === ari(document.getElementById('x'))));
+            r.push('txtLec=' + (ari(t.lastElementChild) === ari(document.getElementById('y'))));
+            r.push('txtCount=' + t.children.length + '/' + t.childElementCount +
+                   '/' + t.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out,
+            "init=true/true fec=true lec=true agree=true empty=null/null \
+             txtFec=true txtLec=true txtCount=2/2/4",
+            "first/lastElementChild must follow a mutation and agree with children"
         );
     }
 }
