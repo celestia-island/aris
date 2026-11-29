@@ -3030,7 +3030,15 @@ mod draw_circle_tests {
         let mut buf = vec![0u32; 16 * 16];
         draw_circle(&mut buf, 16, 3.0, 3.0, 4.0, 2.0, 0xABCDEF, 0.0, TAU);
         let lit = buf.iter().filter(|&&v| v == 0xABCDEF).count();
-        assert!(lit > 0, "the in-range arc must still be drawn");
+        // Exact shape, not just "something was drawn": an off-by-one in the
+        // guard drops the whole column 0 and row 0 (53 -> 38 lit, round-3 S1).
+        assert_eq!(lit, 53, "the in-range arc must be drawn whole");
+        let col0 = (0..16).filter(|&y| buf[y * 16] == 0xABCDEF).count();
+        let row0 = (0..16).filter(|&x| buf[x] == 0xABCDEF).count();
+        assert!(
+            col0 > 0 && row0 > 0,
+            "column 0 and row 0 are part of the arc"
+        );
         assert!(
             buf.iter().all(|&v| v == 0 || v == 0xABCDEF),
             "no garbage index may be written"
@@ -3073,10 +3081,15 @@ fn draw_circle(
             for px in -r..=r {
                 if (px as f32).hypot(py as f32) <= half {
                     // Signed offsets: `px`/`py` are negative half the time, and
-                    // `px as usize` wrapped to ~2^64 so the add overflowed
-                    // whenever the circle sat near an edge (L940, PR #147).
+                    // `px as usize` wrapped to ~2^64 so the add overflowed for
+                    // EVERY circle, not just near an edge — a centre-circle on
+                    // 1000x800 overflowed 254 of 635 plot calls (L940, PR #147).
                     let xi = x as isize + px as isize;
                     let yi = y as isize + py as isize;
+                    // Redundant by design with `plot`'s bounds check (which
+                    // rejects a wrapped index anyway), so no external test can
+                    // pin it; kept so the arithmetic never relies on
+                    // wrap-then-reject (round-3 note of PR #147).
                     if xi < 0 || yi < 0 {
                         continue;
                     }
