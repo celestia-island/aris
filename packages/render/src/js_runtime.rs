@@ -397,6 +397,7 @@ impl JsRuntime {
             // from the previous run are cleared, so those stale writes find
             // no tuple and drop, exactly like master's dropped writes.
             b.pending.clear();
+            b.pending_handles.clear();
             // Actions belong to the ticket that recorded them; a later
             // re-registration must not be killed by a stale record
             // (R3 S1: cross-ticket remove→re-add left the listener dead).
@@ -28266,6 +28267,39 @@ mod pending_data_refresh_tests {
             .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
             .unwrap_or_default()
             .unwrap_or_default()
+    }
+
+    /// The same contract for `#comment` (round-3 S2: the comment half of the
+    /// refresh had no test and a mutation survived).
+    #[test]
+    fn comment_data_written_before_append_reaches_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="w"><div id="h">H</div></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var cm = document.createComment('C'); cm.data = 'CY';
+            var cm2 = document.createComment('C'); cm2.appendData('Z');
+            h.appendChild(cm); h.appendChild(cm2);
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText(
+                'run2=' + document.getElementById('h').childNodes.length + '|' +
+                JSON.stringify(document.getElementById('w').innerHTML));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run2=3|\"<div id=\\\"h\\\">H<!--CY--><!--CZ--></div>\"",
+            "comment data written before the append must reach the tree"
+        );
     }
 
     #[test]
