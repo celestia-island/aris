@@ -2322,14 +2322,9 @@ fn install_live_child_views(obj: &JsObject, ctx: &mut Context) {
     // `removeChild` they still returned the REMOVED node while `children[0]`
     // had already moved on (L940, PR #138).
     //
-    // KNOWN LIMIT (shared with `children` / `childElementCount`): EVERY handle
-    // built by `createElement` carries data props for these four names, and a
-    // data prop shadows the prototype accessor. So such a handle reports
-    // `null` here (and `undefined` / `0` for `children.length` /
-    // `childElementCount`) EVEN AFTER `appendChild` mounted it on the parsed
-    // tree — `populate_props` only runs for nodes already in `node_props`.
-    // Lifting it means installing these accessors in `make_element_handle`
-    // rather than `populate_props` (handle-model change).
+    // Installed by `install_live_child_views`, which `make_element_handle`
+    // calls — so a pending `createElement` handle has these views too, not
+    // only a handle that went through `populate_props` (L940, PR #139).
     let mk_edge_accessor = |pick_last: bool| {
         NativeFunction::from_copy_closure(move |this, _args, ctx| {
             let mut found: JsValue = JsValue::null();
@@ -4565,6 +4560,12 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             let _ = df.insert_property(boa_engine::js_string!("nodeValue"), pd3(JsValue::null()));
             add_dom_methods(&df, ctx);
+            // NOTE (L940, PR #139): a DocumentFragment does NOT get the live
+            // child views — its `children` resolves through the prototype data
+            // property and answers `undefined`. Adding
+            // `install_live_child_views(&df, ctx)` here did not take effect
+            // (the mirrors differ), so the gap is recorded rather than
+            // half-fixed.
             Ok(df.into())
         });
         let _ = d.insert_property(
@@ -12040,14 +12041,14 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cl_item).build(),
                 )),
             );
+            // `children` / `childElementCount` / `firstElementChild` /
+            // `lastElementChild` come from `install_live_child_views`, which
+            // `make_element_handle` calls — so the promise holds for a pending
+            // handle too, and no data props are installed for them here
+            // (L940, PR #139).
+            //
             // classList is inserted AFTER set_element_prototype to avoid Boa bug
             // where changing prototype makes own properties inaccessible.
-            // `children` / `childElementCount` / `firstElementChild` /
-            // `lastElementChild` are live ACCESSORS from `make_element_handle`.
-            // They used to be shadowed by data props installed here, which made
-            // a created handle report `undefined` / `0` / `null` even after it
-            // was mounted (L940, PR #139 — the props are gone, the accessor
-            // stands).
             let _ = handle.insert_property(
                 boa_engine::js_string!("nextElementSibling"),
                 pd(JsValue::null()),
