@@ -2494,9 +2494,10 @@ fn populate_props(
             .build(),
     );
     // (childElementCount is set above from the derived element count.)
-    // firstElementChild / lastElementChild derive from the same
-    // element_child_ids the `children` array uses (L940 ⑤: both were
-    // hardcoded null). Stub objects carrying `_arisId`, matching the
+    // firstElementChild / lastElementChild still derive from the bind-time
+    // `element_child_ids` (L940 ⑤: both were hardcoded null). `children` no
+    // longer does — it reads the live mirror (PR #137) — so these two can be
+    // stale after a mutation where `children` is not. Recorded as a limit. Stub objects carrying `_arisId`, matching the
     // children-entry style; null when the node has no element children.
     // Round-2 S2 correction of this comment: a cached_element_handle here
     // would NOT recurse unboundedly — the element_handle_cache terminates
@@ -12016,6 +12017,17 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // classList is inserted AFTER set_element_prototype to avoid Boa bug
             // where changing prototype makes own properties inaccessible.
             // Element navigation properties (all null/empty for new elements).
+            //
+            // KNOWN LIMIT (round-2 S2 of PR #137): these are DATA props, while
+            // `populate_props` installs `children` / `childElementCount` as
+            // LIVE accessors. A created handle never reaches `populate_props`
+            // (pending nodes are not in `node_props`), so it keeps these
+            // snapshot-shaped values: after `createElement(...).appendChild(x)`
+            // the handle reports `children.length === undefined` and
+            // `childElementCount === 0` while `childNodes.length` grows.
+            // Identical to the pre-#137 behaviour; unifying it needs the
+            // handle-model change (accessors installed in
+            // `make_element_handle`, not `populate_props`).
             let _ = handle.insert_property(
                 boa_engine::js_string!("children"),
                 pd(JsValue::from(
@@ -27410,6 +27422,31 @@ mod live_child_views_tests {
         let mut rt = JsRuntime::new();
         rt.bind_and_run(&mut doc, script);
         out_of(&doc)
+    }
+
+    /// Pins the ONE state where the three views still disagree: a created
+    /// handle that never reached `populate_props`, so it keeps the
+    /// `createElement` data props (`children` = plain object,
+    /// `childElementCount` = 0) instead of the live accessors. Identical to
+    /// the pre-#137 behaviour; asserting it here keeps the limit visible
+    /// rather than letting a future reader assume the views always agree.
+    #[test]
+    fn created_handle_keeps_the_snapshot_shaped_views() {
+        let out = run(r#"
+            var fresh = document.createElement('div');
+            fresh.appendChild(document.createElement('span'));
+            fresh.appendChild(document.createElement('span'));
+            var r = [];
+            r.push('cn=' + fresh.childNodes.length);
+            r.push('childrenLen=' + String(fresh.children.length));
+            r.push('cec=' + fresh.childElementCount);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "cn=2 childrenLen=undefined cec=0",
+            "KNOWN LIMIT: a created handle keeps the createElement data props, \
+             so children/childElementCount do not follow its childNodes"
+        );
     }
 
     #[test]
