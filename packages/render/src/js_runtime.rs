@@ -9893,12 +9893,12 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
     let arr = get_or_create_children(parent, ctx);
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     // IDENTITY first, then `_arisId` (round-4 S1 of PR #100): the `_children`
-    // mirror is seeded from the tree in populate_props with ANONYMOUS entries
-    // that are NOT the caller's own handle, so identity-only matching
-    // object as the seeded entry. Identity-only matching therefore silently
-    // no-opped every removeChild on a freshly-fetched handle — the mirror
-    // never shrank and one systematic reader (replaceChild's membership
-    // guard) kept seeing the stale set.
+    // mirror is seeded from the tree in populate_props, and a seeded entry is
+    // NOT the caller's own handle object. Identity-only matching therefore
+    // silently no-opped every removeChild on a freshly-fetched handle — the
+    // mirror never shrank and one systematic reader (replaceChild's membership
+    // guard) kept seeing the stale set. The `_arisId` fallback matches the
+    // seeded entry instead.
     let child_id = read_handle_id(&JsValue::from(child.clone()));
     let mut found: Option<u32> = None;
     for i in 0..len {
@@ -10216,7 +10216,7 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
             // built by add_dom_methods receive `_children` entries exclusively
             // from appendChild/insertBefore, which push the CALLER's own
             // object, and walk_handle (the only other add_dom_methods caller)
-            // seeds `_children` empty. The anonymous id-bearing stubs that
+            // seeds `_children` empty. The id-bearing mirror stubs that
             // make `_arisId` necessary live in populate_props /
             // make_element_handle, which never reach add_dom_methods — an
             // `_arisId` fallback here would be unpinned dead code (round-2 S2,
@@ -10636,10 +10636,11 @@ fn is_void_html_element(tag: &str) -> bool {
 
 /// Serialize one node to HTML from the bridge SNAPSHOT.
 ///
-/// The JS `_children` mirror holds only anonymous `_arisId` stubs, so the
-/// object-based `serialize_node_depth` found no `tagName`/`nodeType` on them
-/// and returned "" for every element — which is why `el.innerHTML` was
-/// ALWAYS empty (L940). Walking the snapshot by node id has the real data.
+/// The JS `_children` mirror holds shallow stubs: they carry no `_children`
+/// of their own and no `_data`, so the object-based `serialize_node_depth`
+/// recursed into nothing and returned "" for every element — which is why
+/// `el.innerHTML` was ALWAYS empty (L940). Walking the snapshot by node id
+/// has the real tree.
 /// True when `nid` is a DESCENDANT of `scope` (strict: scope itself is not
 /// its own descendant, per DOM).
 fn is_snapshot_descendant(bb: &Bridge, nid: u64, scope: u64) -> bool {
@@ -15936,8 +15937,8 @@ fn make_element_handle(
                         .unwrap_or(0.0) as u32;
                     // Identity first, then `_arisId` (same fallback as
                     // remove_from_children, round-5 note): the mirror is
-                    // seeded with anonymous entries, so identity alone never
-                    // matches a caller's handle.
+                    // seeded with entries that are not the caller's object, so
+                    // identity alone never matches a caller's handle.
                     // Identity only, deliberately (round-6 S2): an
                     // `_arisId` fallback here is dead weight — with a stale
                     // mirror entry the downstream bridge `parent_id` check
@@ -17412,9 +17413,10 @@ fn make_element_handle(
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
-    // The getter walks the bridge SNAPSHOT: the `_children` mirror only holds
-    // anonymous `_arisId` stubs, so the object-based serializer produced ""
-    // for every element (L940 — `el.innerHTML` was always empty).
+    // The getter walks the bridge SNAPSHOT: the `_children` mirror holds
+    // shallow stubs (no `_children`, no `_data`), so the object-based
+    // serializer produced "" for every element (L940 — `el.innerHTML` was
+    // always empty).
     let ih_get = NativeFunction::from_copy_closure_with_captures(
         |this, _args, bridge, _ctx| {
             let html = this
@@ -17712,12 +17714,12 @@ fn make_element_handle(
     );
 
     // previousSibling/nextSibling as accessors: find this in parent's _children.
-    // SIBLING LOOKUPS (L940, R5 of #99): the mirror is seeded with ANONYMOUS
-    // entries that are not the caller's object, so identity-only matching never finds
+    // SIBLING LOOKUPS (L940, R5 of #99): the mirror is seeded with entries that
+    // are not the caller's object, so identity-only matching never finds
     // `this` and both accessors returned null for every parsed element. Match
     // identity first, then `_arisId` (same fallback as remove_from_children),
     // and resolve the result through make_element_handle so the page gets a
-    // REAL handle rather than the anonymous mirror stub.
+    // REAL handle rather than the bare mirror stub.
     let ps_get = NativeFunction::from_copy_closure_with_captures(
         |this, _args, bridge, ctx| {
             let Some(obj) = this.as_object() else {
@@ -23470,10 +23472,10 @@ mod replace_child_op_tests {
         );
     }
 
-    /// Round-4 S1: the `_children` mirror is seeded with ANONYMOUS entries
-    /// (entries are not the caller's object), so an identity-only removeChild silently no-opped —
-    /// the mirror never shrank and the membership guard kept reading the
-    /// stale set. The mirror must actually drop the child.
+    /// Round-4 S1: the `_children` mirror is seeded with entries that are not
+    /// the caller's object, so an identity-only removeChild silently no-opped —
+    /// the mirror never shrank and the membership guard kept reading the stale
+    /// set. The mirror must actually drop the child.
     #[test]
     fn remove_child_shrinks_the_children_mirror() {
         let mut doc = HtmlDocument::from_html(
@@ -23573,7 +23575,7 @@ mod replace_child_op_tests {
 mod next_sibling_tests {
     //! L940 (R5 of #99): `nextSibling`/`previousSibling` walked the parent's
     //! `_children` mirror matching by OBJECT IDENTITY, but the mirror is
-    //! seeded with anonymous `{_arisId}` stubs — so both accessors returned
+    //! seeded with shallow `{_arisId}` stubs — so both accessors returned
     //! null for every parsed element. They now fall back to `_arisId` and
     //! resolve the result into a real element handle.
 
@@ -23644,7 +23646,7 @@ mod next_sibling_tests {
     }
 
     /// The returned sibling must be a REAL handle (DOM methods + id), not the
-    /// anonymous mirror stub — the same defect class as the `parentNode` bare
+    /// bare mirror stub — the same defect class as the `parentNode` bare
     /// stub fixed in #99.
     #[test]
     fn returned_sibling_is_a_real_handle() {
@@ -23669,7 +23671,7 @@ mod next_sibling_tests {
         assert_eq!(
             out_of(&doc),
             "id=b tag=LI hasMethods=true parentIsL=true",
-            "the sibling must be a full handle, not an anonymous stub"
+            "the sibling must be a full handle, not a bare stub"
         );
     }
 }
@@ -27014,8 +27016,8 @@ mod get_attribute_absent_tests {
 mod inner_html_tests {
     //! L940 (PR #134): `el.innerHTML` was permanently "" and `el.outerHTML`
     //! was a plain data property that never changed. The getter walked the
-    //! JS `_children` mirror, which holds only anonymous `_arisId` stubs —
-    //! no tagName, no nodeType — so the object-based serializer found nothing
+    //! JS `_children` mirror, which then held `_arisId`-only stubs — no
+    //! tagName, no nodeType — so the object-based serializer found nothing
     //! to emit. Both now walk the bridge SNAPSHOT by node id instead.
 
     use super::JsRuntime;
