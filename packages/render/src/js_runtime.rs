@@ -17172,6 +17172,21 @@ fn make_element_handle(
                     .and_then(|v| v.as_object());
                 for arg in args.iter() {
                     let node = value_to_node(arg, ctx);
+                    // A fragment argument hands over its children at the head,
+                    // like appendChild does at the tail (L940, PR #153).
+                    if let Some(child_obj) = node.as_object()
+                        && move_fragment_children(
+                            &parent_obj,
+                            parent_id,
+                            &child_obj,
+                            first_child.clone(),
+                            anchor_id,
+                            b,
+                            ctx,
+                        )
+                    {
+                        continue;
+                    }
                     if let Some(child_obj) = node.as_object() {
                         if let Some(child_pending) = read_pending(&node) {
                             if let Some(pid) = parent_id {
@@ -28679,5 +28694,66 @@ mod parsed_text_content_tests {
         // own text is still missing — mirror element stubs carry no
         // `_children`, so collect_text_content cannot recurse into them.
         // Lifting that needs the stub-to-handle upgrade (recorded).
+    }
+}
+
+#[cfg(test)]
+mod prepend_fragment_tests {
+    //! L940 (PR #153): `.prepend(fragment)` was mirror-only — the tree kept
+    //! only its old children. A fragment now hands its children over at the
+    //! head, through the same helper appendChild/insertBefore/.append use.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn prepend_a_fragment_moves_its_children_to_the_head() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><span id="a">A</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.createElement('i'));
+            f.appendChild(document.createElement('u'));
+            h.prepend(f);
+            var r = ['n=' + h.childNodes.length + '/' + h.children.length + '/' + f.childNodes.length];
+            r.push('order=' + h.children[0].tagName + ',' + h.children[1].tagName + ',' + h.children[2].tagName);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + h.children[0].tagName + ',' + h.children[1].tagName + ',' + h.children[2].tagName);
+        "#,
+        );
+        assert_eq!(
+            run1, "n=3/3/0 order=I,U,SPAN",
+            "prepend(fragment) must move the children to the head and empty the fragment"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "n=3/3/0 order=I,U,SPAN run2=I,U,SPAN",
+            "the moved children must reach the tree after replay, in order"
+        );
     }
 }
