@@ -28197,7 +28197,11 @@ mod text_node_materialization_tests {
                 // Sync check on a SEPARATE node: the appended one must keep 'X'.
                 // (Known gap, recorded: a pending's text is frozen at creation,
                 // so a later data write does not reach the tree.)
-                ' sync=' + (function () { var u = document.createTextNode('XY'); u.data = 'ZW'; return u.data + '/' + u.nodeValue + '/' + u.textContent + '/' + u.length; })()];
+                // Different lengths, so a stale `length` cannot hide (round-2 note).
+                ' sync=' + (function () { var u = document.createTextNode('XY'); u.data = 'ZWXYZ';
+                    var a = u.data + '/' + u.nodeValue + '/' + u.textContent + '/' + u.length;
+                    u.appendData('!'); u.deleteData(0, 1);
+                    return a + '|' + u.data + '/' + u.nodeValue + '/' + u.length; })()];
             h.appendChild(t);
             r.push('sameRun=' + h.childNodes.length + '/' + h.children.length);
             document.getElementById('out').setText(r.join(' '));
@@ -28216,7 +28220,7 @@ mod text_node_materialization_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZW/ZW/ZW/2 sameRun=2/0 run2=\"HX\"/2/0/0",
+            "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZWXYZ/ZWXYZ/ZWXYZ/5|WXYZ!/WXYZ!/6 sameRun=2/0 run2=\"HX\"/2/0/0",
             "a created text node must carry a pending id and materialise into the tree"
         );
     }
