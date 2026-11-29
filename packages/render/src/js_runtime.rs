@@ -11704,9 +11704,14 @@ fn move_fragment_children(
         for kid in &kids {
             // Same dispatch a direct appendChild would take.
             if let (Some(pid), Some(pending)) = (parent_id, read_pending(kid)) {
-                b.borrow_mut().ops.push(Op::AppendChild {
+                // InsertBefore carries the anchor; AppendChild would land the
+                // materialised pending at the end no matter where the mirror
+                // put it (L940, PR #151 — the limit PR #149 recorded).
+                b.borrow_mut().ops.push(Op::InsertBefore {
                     parent_id: pid,
-                    pending_id: pending,
+                    child_id: 0,
+                    anchor_id,
+                    pending_id: Some(pending),
                 });
             } else if let (Some(pid), Some(cid)) = (parent_id, read_handle_id(kid)) {
                 b.borrow_mut().ops.push(Op::InsertBefore {
@@ -28477,6 +28482,61 @@ mod fragment_insert_before_tests {
             out_of(&doc),
             "ins=5/4/0 order=SPAN,I,U,SPAN app=6/5/0 run2=6/5",
             "after replay the tree holds the moved children, text included"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_pending_anchor_tests {
+    //! L940 (PR #151): a PENDING child moved through a fragment used to be
+    //! materialised at the end of the parent on replay, even when the mirror
+    //! had placed it before the ref (PR #149 recorded the limit). The pending
+    //! now travels as an InsertBefore with the anchor, so the tree agrees.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn pending_child_in_fragment_lands_before_ref_in_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><span id="a">A</span><span id="b">B</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.createElement('i'));
+            h.insertBefore(f, document.getElementById('b'));
+            document.getElementById('out').setText(
+                'run1=' + h.children[0].tagName + ',' + h.children[1].tagName + ',' + h.children[2].tagName);
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + h.children[0].tagName + ',' + h.children[1].tagName + ',' + h.children[2].tagName);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run1=SPAN,I,SPAN run2=SPAN,I,SPAN",
+            "a pending child moved through a fragment must land before the ref in the tree"
         );
     }
 }
