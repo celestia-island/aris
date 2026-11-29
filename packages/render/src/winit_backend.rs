@@ -3017,6 +3017,42 @@ fn draw_line(
 /// `start_rad` is the angle (radians, 0 = +x axis, increasing clockwise in
 /// screen coords) where the arc begins; `sweep_rad` is how far it sweeps
 /// (positive = clockwise/increasing angle). Pass `TAU` for a full circle.
+#[cfg(test)]
+mod draw_circle_tests {
+    //! A circle centred near the top-left corner puts negative `px`/`py` in
+    //! play; those used to wrap as `usize` and overflow the add (PR #147).
+
+    use super::draw_circle;
+    use std::f32::consts::TAU;
+
+    #[test]
+    fn circle_at_the_corner_does_not_panic_and_draws_in_range_pixels() {
+        let mut buf = vec![0u32; 16 * 16];
+        draw_circle(&mut buf, 16, 3.0, 3.0, 4.0, 2.0, 0xABCDEF, 0.0, TAU);
+        let lit = buf.iter().filter(|&&v| v == 0xABCDEF).count();
+        // Exact shape, not just "something was drawn": an off-by-one in the
+        // guard drops the whole column 0 and row 0 (53 -> 38 lit, round-3 S1).
+        assert_eq!(lit, 53, "the in-range arc must be drawn whole");
+        let col0 = (0..16).filter(|&y| buf[y * 16] == 0xABCDEF).count();
+        let row0 = (0..16).filter(|&x| buf[x] == 0xABCDEF).count();
+        assert!(
+            col0 > 0 && row0 > 0,
+            "column 0 and row 0 are part of the arc"
+        );
+        assert!(
+            buf.iter().all(|&v| v == 0 || v == 0xABCDEF),
+            "no garbage index may be written"
+        );
+    }
+
+    #[test]
+    fn circle_fully_off_screen_is_a_no_op() {
+        let mut buf = vec![0u32; 16 * 16];
+        draw_circle(&mut buf, 16, -10.0, -10.0, 2.0, 1.0, 0xABCDEF, 0.0, TAU);
+        assert!(buf.iter().all(|&v| v == 0));
+    }
+}
+
 fn draw_circle(
     buffer: &mut [u32],
     buf_w: usize,
@@ -3044,13 +3080,21 @@ fn draw_circle(
         for py in -r..=r {
             for px in -r..=r {
                 if (px as f32).hypot(py as f32) <= half {
-                    plot(
-                        buffer,
-                        buf_w,
-                        x as usize + px as usize,
-                        y as usize + py as usize,
-                        color,
-                    );
+                    // Signed offsets: `px`/`py` are negative half the time, and
+                    // `px as usize` wrapped to ~2^64 so the add overflowed for
+                    // every circle whose arc reaches column or row 0 — the
+                    // negative offsets are there for ANY centre, not just near
+                    // an edge (L940, PR #147).
+                    let xi = x as isize + px as isize;
+                    let yi = y as isize + py as isize;
+                    // Redundant by design with `plot`'s bounds check (which
+                    // rejects a wrapped index anyway), so no external test can
+                    // pin it; kept so the arithmetic never relies on
+                    // wrap-then-reject (round-3 note of PR #147).
+                    if xi < 0 || yi < 0 {
+                        continue;
+                    }
+                    plot(buffer, buf_w, xi as usize, yi as usize, color);
                 }
             }
         }
