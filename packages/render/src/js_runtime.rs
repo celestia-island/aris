@@ -11499,16 +11499,58 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
                 boa_engine::js_string!("nodeName"),
                 pd(JsValue::from(boa_engine::js_string!("#comment"))),
             );
-            for name in ["data", "textContent", "nodeValue"] {
-                let _ = obj.insert_property(
-                    boa_engine::js_string!(name),
-                    pd(JsValue::from(boa_engine::js_string!(data.clone()))),
-                );
-            }
+            // Same CharacterData surface the replaced factory had (round-2
+            // S2): `_data` is the backing store the methods and accessors
+            // share, and write_data_utf16 keeps data/nodeValue/textContent and
+            // length in step.
+            let _ = obj.insert_property(
+                boa_engine::js_string!("_data"),
+                pd(JsValue::from(boa_engine::js_string!(data.clone()))),
+            );
             let _ = obj.insert_property(
                 boa_engine::js_string!("length"),
                 pd(JsValue::from(data.encode_utf16().count() as u32)),
             );
+            let cd_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
+                let units = read_data_utf16(this, ctx);
+                Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
+            });
+            let cd_set = NativeFunction::from_copy_closure(|this, args, ctx| {
+                let val = match args.first() {
+                    Some(v) if v.is_null() => String::new(),
+                    Some(v) => match v.to_string(ctx) {
+                        Ok(s) => s.to_std_string_escaped(),
+                        Err(_) => String::new(),
+                    },
+                    None => String::new(),
+                };
+                let units: Vec<u16> = val.encode_utf16().collect();
+                write_data_utf16(this, &units, ctx);
+                Ok(JsValue::undefined())
+            });
+            let cd_get_fn =
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cd_get).build();
+            let cd_set_fn =
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cd_set).build();
+            for name in ["data", "nodeValue", "textContent"] {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(name),
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .get(cd_get_fn.clone())
+                        .set(cd_set_fn.clone())
+                        .enumerable(true)
+                        .configurable(true)
+                        .build(),
+                );
+            }
+            for (mname, mfn) in build_character_data_methods() {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(mname),
+                    pd(JsValue::from(
+                        boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), mfn).build(),
+                    )),
+                );
+            }
             let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
             if let Ok(ctor) = ctx
                 .global_object()
@@ -28057,7 +28099,7 @@ mod text_node_materialization_tests {
     #[test]
     fn created_comment_reaches_the_tree() {
         let mut doc = HtmlDocument::from_html(
-            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            r#"<html><body><div id="w"><div id="h">H</div></div><div id="out">i</div></body></html>"#,
             DocumentConfig::default(),
         );
         let mut rt = JsRuntime::new();
@@ -28069,28 +28111,29 @@ mod text_node_materialization_tests {
             h.appendChild(c);
             h.after(document.createComment('D'));
             document.getElementById('out').setText(
-                'nt=' + c.nodeType + ' len=' + c.length + ' pending=' + (typeof c._pending));
+                'nt=' + c.nodeType + ' len=' + c.length + ' pending=' + (typeof c._pending) +
+                ' m=' + (typeof c.appendData) + (typeof c.substringData) + (typeof c.replaceWith) +
+                ' hasData=' + Object.prototype.hasOwnProperty.call(c, '_data'));
         "#,
         );
         rt.bind_and_run(
             &mut doc,
             r#"
             var h = document.getElementById('h');
-            var b = document.body;
+            var w = document.getElementById('w');
             document.getElementById('out').setText(
                 document.getElementById('out').textContent +
                 ' h=' + h.childNodes.length + '/' + h.children.length +
-                ' body=' + b.childNodes.length + '/' + b.children.length +
-                ' text=' + JSON.stringify(h.textContent) +
+                ' w=' + w.childNodes.length + '/' + w.children.length +
                 // Comments are excluded from textContent, so a comment that
                 // leaked in as TEXT shows up here (round-3 S2 of PR #144: the
-                // cardinality-only `body=` could not see node KIND).
-                ' btext=' + JSON.stringify(b.textContent));
+                // cardinality-only count could not see node KIND).
+                ' wtext=' + JSON.stringify(w.textContent));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "nt=8 len=1 pending=number h=2/0 body=3/2 text=\"H\" btext=\"Hi\"",
+            "nt=8 len=1 pending=number m=functionfunctionfunction hasData=true h=2/0 w=2/1 wtext=\"H\"",
             "a created comment must carry a pending id and materialise as a comment node"
         );
     }
