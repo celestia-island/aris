@@ -2274,25 +2274,21 @@ fn draw_tab_strip(
             let dx = rx as f32 - plus_size;
             let dy = ry as f32 - plus_size;
             if dx.hypot(dy) <= plus_size {
-                plot(
-                    buffer,
-                    buf_w,
-                    plus_x + rx,
-                    plus_cy - plus_size as usize + ry,
-                    new_btn_bg,
-                );
+                // Same class as the close glyph: `plus_cy - plus_size`
+                // underflows when the strip is shorter than the button.
+                let py = plus_cy as isize - plus_size as isize + ry as isize;
+                if py >= 0 {
+                    plot(buffer, buf_w, plus_x + rx, py as usize, new_btn_bg);
+                }
             }
         }
     }
     // + cross.
     for d in 0..(plus_size as usize) {
-        plot(
-            buffer,
-            buf_w,
-            plus_x + plus_size as usize,
-            plus_cy - d,
-            tab_text,
-        );
+        let Some(py_up) = plus_cy.checked_sub(d) else {
+            continue;
+        };
+        plot(buffer, buf_w, plus_x + plus_size as usize, py_up, tab_text);
         plot(
             buffer,
             buf_w,
