@@ -29519,13 +29519,25 @@ mod document_first_last_child_tests {
                      // same live handle as childNodes, not a second stub
                      'same=' + (document.firstChild === document.childNodes[0]),
                      'keys=' + Object.keys(document).length];
+            // TWO children, so firstChild and lastChild must DIFFER — with a
+            // single child a `lastChild` that returns the first is invisible
+            // (round-2 S2 of PR #160).
+            document.append(document.createElement('meta'));
+            r.push('n2=' + document.childNodes.length);
+            r.push('diff=' + (document.firstChild !== document.lastChild));
+            r.push('lc2=' + document.lastChild.tagName);
+            // A TEXT child must be returned too: firstChild/lastChild must NOT
+            // skip non-element children the way firstElementChild does.
+            document.prepend(document.createTextNode('T'));
+            r.push('fcT=' + document.firstChild.nodeType);
+            r.push('fec=' + (document.firstElementChild && document.firstElementChild.tagName));
             document.getElementById('out').setText(r.join(' '));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "fc=HTML lc=HTML n=1 same=true keys=0",
-            "firstChild/lastChild must be live views over the document mirror, and stay non-enumerable"
+            "fc=HTML lc=HTML n=1 same=true keys=0 n2=2 diff=true lc2=META fcT=3 fec=HTML",
+            "firstChild/lastChild must be live views over the document mirror, differ once there are two children, return text children, and stay non-enumerable"
         );
     }
 }
