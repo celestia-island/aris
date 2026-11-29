@@ -11424,17 +11424,58 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
                 boa_engine::js_string!("nodeName"),
                 pd(JsValue::from(boa_engine::js_string!("#text"))),
             );
-            for name in ["data", "textContent", "nodeValue"] {
-                let _ = obj.insert_property(
-                    boa_engine::js_string!(name),
-                    pd(JsValue::from(boa_engine::js_string!(data.clone()))),
-                );
-            }
-            // `length` in UTF-16 code units, as the replaced factory did.
+            // Same CharacterData surface the replaced factory had (the #143
+            // replacement dropped it — round-2 finding of PR #145): `_data` is
+            // the backing store the methods and accessors share, and
+            // write_data_utf16 keeps data/nodeValue/textContent and length in step.
+            let _ = obj.insert_property(
+                boa_engine::js_string!("_data"),
+                pd(JsValue::from(boa_engine::js_string!(data.clone()))),
+            );
             let _ = obj.insert_property(
                 boa_engine::js_string!("length"),
                 pd(JsValue::from(data.encode_utf16().count() as u32)),
             );
+            let cd_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
+                let units = read_data_utf16(this, ctx);
+                Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
+            });
+            let cd_set = NativeFunction::from_copy_closure(|this, args, ctx| {
+                let val = match args.first() {
+                    Some(v) if v.is_null() => String::new(),
+                    Some(v) => match v.to_string(ctx) {
+                        Ok(s) => s.to_std_string_escaped(),
+                        Err(_) => String::new(),
+                    },
+                    None => String::new(),
+                };
+                let units: Vec<u16> = val.encode_utf16().collect();
+                write_data_utf16(this, &units, ctx);
+                Ok(JsValue::undefined())
+            });
+            let cd_get_fn =
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cd_get).build();
+            let cd_set_fn =
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cd_set).build();
+            for name in ["data", "nodeValue", "textContent"] {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(name),
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .get(cd_get_fn.clone())
+                        .set(cd_set_fn.clone())
+                        .enumerable(true)
+                        .configurable(true)
+                        .build(),
+                );
+            }
+            for (mname, mfn) in build_character_data_methods() {
+                let _ = obj.insert_property(
+                    boa_engine::js_string!(mname),
+                    pd(JsValue::from(
+                        boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), mfn).build(),
+                    )),
+                );
+            }
             let _ = obj.insert_property(boa_engine::js_string!("_pending"), pd(JsValue::from(pid)));
             if let Ok(text_ctor) = ctx.global_object().get(boa_engine::js_string!("Text"), ctx)
                 && let Some(tc) = text_ctor.as_object()
@@ -28150,7 +28191,17 @@ mod text_node_materialization_tests {
             r#"
             var h = document.getElementById('h');
             var t = document.createTextNode('X');
-            var r = ['nt=' + t.nodeType, 'data=' + t.data, 'len=' + t.length, 'pending=' + (typeof t._pending)];
+            var r = ['nt=' + t.nodeType, 'data=' + t.data, 'len=' + t.length, 'pending=' + (typeof t._pending),
+                'm=' + (typeof t.appendData) + (typeof t.substringData) + (typeof t.replaceWith) +
+                ' hasData=' + Object.prototype.hasOwnProperty.call(t, '_data') +
+                // Sync check on a SEPARATE node: the appended one must keep 'X'.
+                // (Known gap, recorded: a pending's text is frozen at creation,
+                // so a later data write does not reach the tree.)
+                // Different lengths, so a stale `length` cannot hide (round-2 note).
+                ' sync=' + (function () { var u = document.createTextNode('XY'); u.data = 'ZWXYZ';
+                    var a = u.data + '/' + u.nodeValue + '/' + u.textContent + '/' + u.length;
+                    u.appendData('!'); u.deleteData(0, 1);
+                    return a + '|' + u.data + '/' + u.nodeValue + '/' + u.length; })()];
             h.appendChild(t);
             r.push('sameRun=' + h.childNodes.length + '/' + h.children.length);
             document.getElementById('out').setText(r.join(' '));
@@ -28169,7 +28220,7 @@ mod text_node_materialization_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "nt=3 data=X len=1 pending=number sameRun=2/0 run2=\"HX\"/2/0/0",
+            "nt=3 data=X len=1 pending=number m=functionfunctionfunction hasData=true sync=ZWXYZ/ZWXYZ/ZWXYZ/5|WXYZ!/WXYZ!/5 sameRun=2/0 run2=\"HX\"/2/0/0",
             "a created text node must carry a pending id and materialise into the tree"
         );
     }
