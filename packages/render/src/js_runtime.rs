@@ -10631,6 +10631,8 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
             })
             .collect();
     }
+    // `*` is supported for parity with `getElementsByTagName('*')`
+    // (round-2 S3 of PR #135 — the sibling API already handled it).
     let tag_lower = sel.to_lowercase();
     bb.all_element_ids
         .iter()
@@ -10640,7 +10642,10 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
                 && bb
                     .node_props
                     .get(&nid)
-                    .map(|s| s.node_type == 1 && s.tag_name.to_lowercase() == tag_lower)
+                    .map(|s| {
+                        s.node_type == 1
+                            && (tag_lower == "*" || s.tag_name.to_lowercase() == tag_lower)
+                    })
                     .unwrap_or(false)
         })
         .collect()
@@ -10686,6 +10691,18 @@ fn build_element_list(
             boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), item).build(),
         )),
     );
+    // `NodeList.prototype` must be attached: the deleted document stub used to
+    // do it, and without it pages lose `forEach` / `values` / `for…of` /
+    // `Symbol.toStringTag` that master shipped (round-2 S1 of PR #135).
+    if let Ok(nl_ctor) = ctx
+        .global_object()
+        .get(boa_engine::js_string!("NodeList"), ctx)
+        && let Some(nlc) = nl_ctor.as_object()
+        && let Ok(pv) = nlc.get(boa_engine::js_string!("prototype"), ctx)
+        && let Some(proto) = pv.as_object()
+    {
+        let _ = arr.set_prototype(Some(proto));
+    }
     Ok(arr.into())
 }
 
@@ -27123,10 +27140,23 @@ mod element_query_selector_tests {
             r.push('only=p1:' + (all.length === 1 && all[0].id === 'p1'));
             r.push('item=' + (all.item(0) && all.item(0).id));
             r.push('itemOOR=' + String(all.item(9)));
+            // Self and ancestors are NOT descendants (round-2 S2: a mutation
+            // that treated the scope as its own descendant survived).
+            r.push('selfQS=' + String(d.querySelector('#d')));
+            r.push('selfQSA=' + d.querySelectorAll('#d').length);
+            r.push('selfTag=' + d.querySelectorAll('div').length);
+            r.push('ancQS=' + String(d.querySelector('#out')));
+            // `*` works like getElementsByTagName('*').
+            r.push('star=' + (d.querySelectorAll('*').length > 0));
+            // NodeList.prototype is attached (forEach / toStringTag).
+            r.push('isNL=' + (all instanceof NodeList));
+            r.push('forEach=' + (typeof all.forEach));
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
-            out, "tag=p1 class=p1 id=p1 miss=null len=1 only=p1:true item=p1 itemOOR=null",
+            out,
+            "tag=p1 class=p1 id=p1 miss=null len=1 only=p1:true item=p1 itemOOR=null \
+                 selfQS=null selfQSA=0 selfTag=0 ancQS=null star=true isNL=true forEach=function",
             "element.querySelector(All) must be scoped to that element's \
              descendants and support length/item"
         );
