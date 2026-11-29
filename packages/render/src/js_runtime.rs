@@ -28868,6 +28868,60 @@ mod nested_fragment_tests {
     /// `move_fragment_children`; a chain deeper than 17 levels still loses.
     /// Five levels need FOUR unroll passes, so a cap of two cannot pass this
     /// (round-2 S1 of PR #155: the three-level test needed only two passes).
+    /// A nested fragment carrying SEVERAL children: the unroll must hoist them
+    /// in source order. This is a WATCHDOG for hoist-order mutants, not a
+    /// regression probe — it passes on master too, because master's ascending
+    /// `narr.at(k)` loop already orders correctly; the gap PR #155's round 3
+    /// recorded was that a REVERSED hoist survived the suite, since every
+    /// nested fixture there had a single child. Reversing, truncating or
+    /// sorting the hoist now reds this.
+    #[test]
+    fn nested_fragment_with_several_children_keeps_their_order() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var a = document.createDocumentFragment();
+            var b = document.createDocumentFragment();
+            b.appendChild(document.createElement('i'));
+            b.appendChild(document.createTextNode('X'));
+            b.appendChild(document.createElement('u'));
+            b.appendChild(document.createTextNode('Y'));
+            a.insertBefore(b, null);
+            d.appendChild(a);
+            var r = ['d=' + d.childNodes.length + '/' + d.children.length];
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            r.push('kinds=' + Array.prototype.map.call(d.childNodes, function (n) { return n.nodeType; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "d=5/3 tags=SPAN,I,U kinds=1,1,3,1,3",
+            "a multi-child nested fragment must hoist its children in source order"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "d=5/3 tags=SPAN,I,U kinds=1,1,3,1,3 run2=5/3/SPAN,I,U",
+            "the tree must keep that order after replay"
+        );
+    }
+
     #[test]
     fn five_level_nesting_keeps_the_innermost_children() {
         let mut doc = HtmlDocument::from_html(
