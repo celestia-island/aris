@@ -28669,6 +28669,5 @@ mod parsed_text_content_tests {
         // own text is still missing — mirror element stubs carry no
         // `_children`, so collect_text_content cannot recurse into them.
         // Lifting that needs the stub-to-handle upgrade (recorded).
-        );
     }
 }
