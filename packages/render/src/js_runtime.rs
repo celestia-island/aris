@@ -1315,6 +1315,24 @@ impl JsRuntime {
         // The re-installed documentElement/head/body handles (and everything
         // else on the document object) must stay non-enumerable — sweep the
         // document surface after the (re)install.
+        // The document surface had no `_children` and no live child views, so
+        // `document.children` / `document.childNodes` threw `TypeError: cannot
+        // convert 'null' or 'undefined' to object` (L940, PR #159). Seed the
+        // mirror with `documentElement`, install the element-style views, and
+        // expose the SAME array as `childNodes` — a NodeList is live, and the
+        // mirror array is the live store.
+        if let Some(nid) = html_id
+            && let Some(s) = snapshot.get(&nid)
+        {
+            let kids = get_or_create_children(&doc_obj, &mut self.ctx);
+            let handle = mk(nid, s, &mut self.ctx);
+            let _ = kids.push(handle, &mut self.ctx);
+            install_live_child_views(&doc_obj, &mut self.ctx);
+            let _ = doc_obj.insert_property(
+                boa_engine::js_string!("childNodes"),
+                pd(JsValue::from(kids)),
+            );
+        }
         populate_enumerable_sweep(&doc_obj, &mut self.ctx);
     }
 
@@ -29367,6 +29385,51 @@ mod fragment_append_prepend_tests {
             out_of(&doc),
             "f=9 g=0 tags=N1,S,Q,N3,EM,I,U,B kinds=1,1,1,1,1,1,3,1,1 d=10/9 run2=10/9/SPAN,N1,S,Q,N3,EM,I,U,B",
             "the same shape must reach the tree after replay"
+        );
+    }
+}
+
+#[cfg(test)]
+mod document_child_views_tests {
+    //! L940 (PR #159): the document object had no `_children` and no live
+    //! child views, so `document.children` and `document.childNodes` threw
+    //! `TypeError: cannot convert 'null' or 'undefined' to object`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_document_exposes_children_and_child_nodes() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = ['ch=' + document.children.length,
+                     'cn=' + document.childNodes.length,
+                     'chT=' + document.children[0].tagName,
+                     'cnT=' + document.childNodes[0].tagName,
+                     'body=' + (document.body && document.body.tagName)];
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ch=1 cn=1 chT=HTML cnT=HTML body=BODY",
+            "the document must expose live children and childNodes views"
         );
     }
 }
