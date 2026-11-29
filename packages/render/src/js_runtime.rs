@@ -4560,12 +4560,13 @@ fn install_dom_globals(ctx: &mut Context) {
             );
             let _ = df.insert_property(boa_engine::js_string!("nodeValue"), pd3(JsValue::null()));
             add_dom_methods(&df, ctx);
-            // NOTE (L940, PR #139): a DocumentFragment does NOT get the live
-            // child views — its `children` resolves through the prototype data
-            // property and answers `undefined`. Adding
-            // `install_live_child_views(&df, ctx)` here did not take effect
-            // (the mirrors differ), so the gap is recorded rather than
-            // half-fixed.
+            // NOTE (L940, PR #139): a DocumentFragment has NO `children`
+            // member anywhere on its prototype chain, so the read answers
+            // `undefined` (before #139 it answered `{}` only because a data
+            // prop from `make_element_handle` leaked in). Adding
+            // `install_live_child_views(&df, ctx)` here did not take effect —
+            // the fragment keeps no `_children` mirror for it to read — so the
+            // gap is recorded rather than half-fixed.
             Ok(df.into())
         });
         let _ = d.insert_property(
@@ -12046,9 +12047,6 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // `make_element_handle` calls — so the promise holds for a pending
             // handle too, and no data props are installed for them here
             // (L940, PR #139).
-            //
-            // classList is inserted AFTER set_element_prototype to avoid Boa bug
-            // where changing prototype makes own properties inaccessible.
             let _ = handle.insert_property(
                 boa_engine::js_string!("nextElementSibling"),
                 pd(JsValue::null()),
@@ -12103,6 +12101,8 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cl_getter).build();
             let cl_set_fn =
                 boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cl_noop).build();
+            // classList is inserted AFTER set_element_prototype to avoid a Boa
+            // bug where changing the prototype makes own properties inaccessible.
             let _ = handle.insert_property(
                 boa_engine::js_string!("classList"),
                 boa_engine::property::PropertyDescriptor::builder()
