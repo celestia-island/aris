@@ -1959,13 +1959,6 @@ fn create_and_append(
 /// the same mutator path as `create_and_append` so it gets stylo style data
 /// and, once inserted, `process_added_subtree` (IS_IN_DOCUMENT + damage) —
 /// the materialization the raw create_node dance skipped.
-// NOTE (PR #143): `#text` pendings are materialised only by
-// `create_and_append` (appendChild / append / insertBefore). They do not reach
-// this function in practice because its callers are `before` / `after` /
-// `replaceWith`, which gate on a truthy `_arisId` and a freshly created handle
-// carries `_arisId: 0` — the batch op is dropped before materialisation. If a
-// future route lifts that gate, a `#text` arriving here would materialise as a
-// literal `<#text>` element; add the text branch back at that point.
 fn materialize_pending(
     doc: &mut BaseDocument,
     pending: &HashMap<u32, (String, String, Vec<(String, String)>)>,
@@ -1979,6 +1972,15 @@ fn materialize_pending(
         return Some(nid);
     }
     let (tag, text, attrs) = pending.get(&pending_id)?;
+    // A `#text` pending arrives here through before / after / replaceWith;
+    // it must become a bare text node, never a `<#text>` element
+    // (round-5 S1 of PR #143: removing this made those calls
+    // materialise a fake element where master had been a no-op).
+    if tag == "#text" {
+        let mut mutator = doc.mutate();
+        let text_id = mutator.create_text_node(text);
+        return Some(text_id.as_u64());
+    }
     let attrs_vec = attrs
         .iter()
         .map(|(k, v)| blitz_dom::Attribute {
@@ -27921,6 +27923,41 @@ mod text_node_materialization_tests {
             .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
             .unwrap_or_default()
             .unwrap_or_default()
+    }
+
+    /// `before(text)` / `after(text)` reach `materialize_pending`, so the
+    /// `#text` branch there is load-bearing: without it the pending becomes a
+    /// literal `<#text>` element (round-5 S1). Master was a silent no-op.
+    #[test]
+    fn after_with_a_created_text_node_adds_text_not_a_fake_element() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h">H</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            h.appendChild(document.createTextNode('T'));
+            h.after(document.createTextNode('S'));
+        "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var b = document.body;
+            document.getElementById('out').setText(
+                'h=' + h.childNodes.length + '/' + h.children.length +
+                ' body=' + b.childNodes.length + '/' + b.children.length);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "h=2/0 body=3/2",
+            "after(text) must add a text node, never a <#text> element"
+        );
     }
 
     #[test]
