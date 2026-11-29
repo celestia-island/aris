@@ -2154,6 +2154,69 @@ fn arg_to_string(args: &[JsValue], idx: usize, ctx: &mut Context) -> String {
 }
 
 /// Populate a JS element handle with real properties from a node snapshot.
+/// A light stand-in for a child node in the `childNodes` / `children`
+/// mirrors: identity plus the READ-ONLY snapshot fields a page actually
+/// touches. Previously these carried `_arisId` alone, so `childNodes[i]`
+/// reported `nodeType` / `nodeName` / `tagName` / `id` as `undefined`
+/// (L940 d2) even though the data was right there in the snapshot.
+fn make_child_stub(
+    cid: u64,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) -> boa_engine::object::JsObject {
+    let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    let pd = |v: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(v)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+    // Clone the few fields out of the snapshot, then drop the borrow before
+    // touching `ctx`.
+    let snap = {
+        let bb = bridge.borrow();
+        bb.node_props.get(&cid).map(|n| {
+            (
+                n.node_type,
+                n.tag_name.clone(),
+                n.id.clone(),
+                n.text_content.clone(),
+            )
+        })
+    };
+    if let Some((nt, tag, id, text)) = snap {
+        let node_name = match nt {
+            1 => tag.to_uppercase(),
+            3 => "#text".to_string(),
+            8 => "#comment".to_string(),
+            _ => String::new(),
+        };
+        let _ = st.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(nt)));
+        let _ = st.insert_property(
+            boa_engine::js_string!("nodeName"),
+            pd(JsValue::from(boa_engine::js_string!(node_name.clone()))),
+        );
+        if nt == 1 {
+            let _ = st.insert_property(
+                boa_engine::js_string!("tagName"),
+                pd(JsValue::from(boa_engine::js_string!(node_name))),
+            );
+        }
+        let _ = st.insert_property(
+            boa_engine::js_string!("id"),
+            pd(JsValue::from(boa_engine::js_string!(id))),
+        );
+        let _ = st.insert_property(
+            boa_engine::js_string!("textContent"),
+            pd(JsValue::from(boa_engine::js_string!(text))),
+        );
+    }
+    st
+}
+
 fn populate_props(
     obj: &JsObject,
     s: &NodePropSnapshot,
@@ -2325,9 +2388,7 @@ fn populate_props(
     {
         let mirror = new_array(ctx);
         for &cid in &s.child_ids {
-            let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-            let _ = child_obj
-                .insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+            let child_obj = make_child_stub(cid, &bridge, ctx);
             let _ = mirror.push(JsValue::from(child_obj), ctx);
         }
         let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
@@ -2336,9 +2397,7 @@ fn populate_props(
     // total child count would report text nodes as elements (round-2 S2).
     let elem_arr = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
     for (i, &cid) in s.element_child_ids.iter().enumerate() {
-        let child_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
-        let _ =
-            child_obj.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
+        let child_obj = make_child_stub(cid, &bridge, ctx);
         let _ = elem_arr.insert_property(i as u32, pd(child_obj.into()));
     }
     let _ = elem_arr.insert_property(
@@ -27176,6 +27235,56 @@ mod element_query_selector_tests {
         assert_eq!(
             out, "len=2 ids=p1,p2 tags=2 none=0",
             "document.querySelectorAll must return every match, in document order"
+        );
+    }
+}
+
+#[cfg(test)]
+mod child_stub_surface_tests {
+    //! L940 d2 (PR #136): entries of `childNodes` / `children` carried only
+    //! `_arisId`, so `childNodes[i].nodeType` / `.nodeName` / `.tagName` /
+    //! `.id` were all `undefined` even though the bridge snapshot held the
+    //! data. They now expose the read-only snapshot fields.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="b">B</b>tail</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn child_entries_expose_node_type_and_name() {
+        let out = run(r#"
+            var d = document.getElementById('d');
+            var cn = d.childNodes;
+            var r = [];
+            r.push('len=' + cn.length);
+            r.push('e0=' + cn[0].nodeType + '/' + cn[0].nodeName + '/' + cn[0].id);
+            r.push('e1=' + cn[1].nodeType + '/' + cn[1].nodeName);
+            r.push('elems=' + d.children[0].nodeType + '/' + d.children[0].tagName);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "len=2 e0=1/B/b e1=3/#text elems=1/B",
+            "childNodes/children entries must expose nodeType, nodeName, \
+             tagName and id from the snapshot"
         );
     }
 }
