@@ -11752,10 +11752,18 @@ fn move_fragment_children(
                 kids.push(v);
             }
         }
-        // Unroll nested fragments to any depth: one level left a two-deep
-        // chain losing its innermost children (round-3 P8 of PR #154, L940
-        // PR #155). The bound stops a fragment that contains itself.
-        for _ in 0..16 {
+        // Unroll nested fragments: one level of expansion was enough for a
+        // two-level chain, but a THREE-level one (a holds b, b holds c) lost
+        // the innermost children (round-3 P8 of PR #154, L940 PR #155).
+        //
+        // LIMIT: 16 passes. That is enough for any nesting a page can build
+        // during one script, and it also stops a fragment that contains itself
+        // from spinning — but it is a FUNCTIONAL limit, not only an anti-cycle
+        // guard: a legitimate chain deeper than 16 silently keeps master's
+        // behaviour (round-2 S1 of PR #155). Raised only with a visited-set.
+        let mut passes = 0u32;
+        loop {
+            passes += 1;
             let mut again = false;
             let mut next: Vec<JsValue> = Vec::with_capacity(kids.len());
             for v in kids {
@@ -11784,7 +11792,7 @@ fn move_fragment_children(
                 }
             }
             kids = next;
-            if !again {
+            if !again || passes >= 16 {
                 break;
             }
         }
@@ -28856,6 +28864,53 @@ mod nested_fragment_tests {
     /// on the later move — this test is what pins it (round-3 S1 of PR #154).
     /// Three levels: the one-level flatten left the innermost children behind
     /// (round-3 P8 of PR #154). The unroll now runs to any depth.
+    /// Five levels need FOUR unroll passes, so a cap of two cannot pass this
+    /// (round-2 S1 of PR #155: the three-level test needed only two passes).
+    #[test]
+    fn five_level_nesting_keeps_the_innermost_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><span id="s">S</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var chain = [];
+            for (var n = 0; n < 5; n++) { chain.push(document.createDocumentFragment()); }
+            chain[4].appendChild(document.createElement('i'));
+            chain[4].appendChild(document.createTextNode('T'));
+            for (var n = 4; n > 0; n--) { chain[n - 1].insertBefore(chain[n], null); }
+            var a = chain[0];
+            d.appendChild(a);
+            var r = ['d=' + d.childNodes.length + '/' + d.children.length];
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + d.childNodes.length + '/' + d.children.length +
+                '/' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+        "#,
+        );
+        assert_eq!(
+            run1, "d=3/2 tags=SPAN,I",
+            "five levels of nesting must still bring the innermost children out"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "d=3/2 tags=SPAN,I run2=3/2/SPAN,I",
+            "the tree must hold them after replay too"
+        );
+    }
+
     #[test]
     fn three_level_nesting_keeps_the_innermost_children() {
         let mut doc = HtmlDocument::from_html(
