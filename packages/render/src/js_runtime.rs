@@ -2270,9 +2270,17 @@ fn make_child_stub(
         // `collect_text_content` reads `_data` for text/comment entries, so a
         // stub without it contributes an EMPTY string: a parsed element's
         // `textContent` lost its bind-time text children (L940, PR #152).
+        // Non-enumerable: every other `_data` in the tree is an internal
+        // store, and an enumerable one leaked a sixth key into the stub
+        // surface (round-2 S2 of PR #152).
         let _ = st.insert_property(
             boa_engine::js_string!("_data"),
-            pd(JsValue::from(boa_engine::js_string!(text.clone()))),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(JsValue::from(boa_engine::js_string!(text.clone())))
+                .writable(true)
+                .enumerable(false)
+                .configurable(true)
+                .build(),
         );
     }
     st
@@ -28657,12 +28665,14 @@ mod parsed_text_content_tests {
             var h = document.getElementById('h');
             h.appendChild(document.createElement('i'));
             h.appendChild(document.createTextNode('T'));
-            document.getElementById('out').setText('js=' + JSON.stringify(h.textContent));
+            var stub = h.childNodes[0];
+            document.getElementById('out').setText('js=' + JSON.stringify(h.textContent) +
+                ' keys=' + Object.keys(stub).length + ' dataReadable=' + (stub._data === 'H'));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "js=\"HT\"",
+            "js=\"HT\" keys=5 dataReadable=true",
             "a parsed element's textContent must include its bind-time text children"
         );
         // KNOWN LIMIT (round-1 probe of PR #152): the appended <i> element's
