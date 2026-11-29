@@ -10390,9 +10390,11 @@ fn add_dom_methods(obj: &JsObject, ctx: &mut Context) {
         Ok(child)
     });
     // `append` / `prepend`: DocumentFragment is a ParentNode, so it must carry
-    // both. This surface has no bridge (a fragment is never in the tree), so
-    // these only reconcile the mirror — the tree side is move_fragment_children
-    // when the fragment itself is later appended somewhere (L940, PR #158).
+    // both. They go through `insert_into_children`, which mirrors AND pushes an
+    // op for children that carry `_pending`/`_arisId` — so a created node added
+    // to a fragment really does reach the tree. What is NOT supported here is a
+    // bare STRING argument: it would need a pending id, which this surface
+    // cannot mint (L940, PR #158).
     fn splat_into(
         parent_obj: &JsObject,
         arg: &JsValue,
