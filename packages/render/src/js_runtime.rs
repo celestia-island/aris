@@ -28394,6 +28394,46 @@ mod fragment_insert_before_tests {
             .unwrap_or_default()
     }
 
+    /// The anchor is load-bearing for a PARSED child: moved through a
+    /// fragment and inserted before a ref, it must land before the ref in the
+    /// replayed tree too (round-3 S2: a pending child's op carries no anchor,
+    /// so only a parsed child can pin it).
+    #[test]
+    fn parsed_child_in_fragment_lands_before_ref_in_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><span id="a">A</span><span id="b">B</span><span id="x">X</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.getElementById('x'));
+            h.insertBefore(f, document.getElementById('b'));
+            document.getElementById('out').setText(
+                'run1=' + h.children[0].id + ',' + h.children[1].id + ',' + h.children[2].id);
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + h.children[0].id + ',' + h.children[1].id + ',' + h.children[2].id);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run1=a,x,b run2=a,x,b",
+            "a parsed child moved through a fragment must land before the ref in the tree"
+        );
+        let _ = run1;
+    }
+
     #[test]
     fn insert_before_a_fragment_moves_its_children() {
         let mut doc = HtmlDocument::from_html(
