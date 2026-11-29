@@ -1335,8 +1335,11 @@ impl JsRuntime {
             // `firstChild` / `lastChild` were `null` on the document (L940,
             // PR #160). Unlike firstElementChild/lastElementChild these must
             // NOT skip non-element children, so they read the mirror directly.
-            // Two separate inserts on purpose: this block only has
-            // `&mut self.ctx`, so a loop cannot build the function objects.
+            // Two separate inserts: calling `self.ctx.realm()` while a loop
+            // also holds `self.ctx` is an E0502 borrow conflict. Collecting
+            // the closures first and looping would compile — this shape is
+            // simply the simpler one (round-3 of PR #160 corrected an earlier
+            // note here that wrongly claimed a loop could not compile).
             let fc_doc = NativeFunction::from_copy_closure(|this, _a, ctx| {
                 let Some(o) = this.as_object() else {
                     return Ok(JsValue::null());
