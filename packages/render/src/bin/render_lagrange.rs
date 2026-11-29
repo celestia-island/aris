@@ -51,11 +51,12 @@ fn main() {
                 .iter()
                 .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
                 .count();
-            let pct = if total > 0 {
-                non_black * 100 / total
-            } else {
-                0
-            };
+            // checked_mul first: `non_black * 100` would overflow BEFORE a
+            // bare checked_div could help.
+            let pct = non_black
+                .checked_mul(100)
+                .and_then(|scaled| scaled.checked_div(total))
+                .unwrap_or(0);
             eprintln!(
                 "Rendered {}x{}: non-black {}/{} ({}%)",
                 frame.width, frame.height, non_black, total, pct

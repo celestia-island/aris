@@ -177,7 +177,12 @@ fn run_tests() {
         "total_pass": total_pass,
         "total_fail": total_fail,
         "total_skip": total_skip,
-        "pass_rate": if total_tests > 0 { total_pass * 100 / total_tests } else { 0 },
+        // The shim counters are script-writable globals, so the product
+        // really can overflow: check it before dividing.
+        "pass_rate": total_pass
+            .checked_mul(100)
+            .and_then(|scaled| scaled.checked_div(total_tests))
+            .unwrap_or(0),
         "results": results,
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -711,16 +716,15 @@ fn run_single_wpt(html: &str, combined_script: &str) -> (u32, u32, u32) {
         .unwrap_or(n_pass + n_fail);
 
     // Debug: print failure details to stderr if WPT_DEBUG is set.
-    if std::env::var("WPT_DEBUG").is_ok() {
-        if let Ok(details) = rt.ctx_mut().eval(boa_engine::Source::from_bytes(
+    if std::env::var("WPT_DEBUG").is_ok()
+        && let Ok(details) = rt.ctx_mut().eval(boa_engine::Source::from_bytes(
             "typeof __fail_details !== 'undefined' && __fail_details ? __fail_details.join('\\n') : ''",
-        )) {
-            if let Some(s) = details.as_string() {
-                let s = s.to_std_string_escaped();
-                if !s.is_empty() {
-                    eprintln!("[WPT_DEBUG] Failures:\n{}", s);
-                }
-            }
+        ))
+        && let Some(s) = details.as_string()
+    {
+        let s = s.to_std_string_escaped();
+        if !s.is_empty() {
+            eprintln!("[WPT_DEBUG] Failures:\n{}", s);
         }
     }
 
