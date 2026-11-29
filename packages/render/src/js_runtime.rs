@@ -11662,6 +11662,72 @@ fn install_pending_create_text_node(ctx: &mut Context, bridge: Gc<GcRefCell<Brid
     );
 }
 
+/// `appendChild(fragment)` / `insertBefore(fragment, ref)`: the fragment's
+/// CHILDREN move into the parent (before `before`, when given) and the
+/// fragment is left empty — the fragment object itself never enters the tree
+/// (L940, PR #141 for appendChild; PR #150 shares it with insertBefore).
+/// Returns false when `child` is not a fragment so the caller takes its
+/// normal path.
+fn move_fragment_children(
+    parent_obj: &JsObject,
+    parent_id: Option<u64>,
+    child_obj: &JsObject,
+    before: Option<JsObject>,
+    anchor_id: u64,
+    b: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) -> bool {
+    let is_fragment = child_obj
+        .get(boa_engine::js_string!("nodeType"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        == Some(11.0);
+    if !is_fragment {
+        return false;
+    }
+    if let Ok(cv) = child_obj.get(boa_engine::js_string!("_children"), ctx)
+        && let Some(ca) = cv.as_object()
+        && let Ok(src) = JsArray::from_object(ca)
+    {
+        let len = src.length(ctx).unwrap_or(0) as u32;
+        let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            if let Ok(v) = src.at(i, ctx) {
+                kids.push(v);
+            }
+        }
+        for kid in &kids {
+            // Same dispatch a direct appendChild would take.
+            if let (Some(pid), Some(pending)) = (parent_id, read_pending(kid)) {
+                b.borrow_mut().ops.push(Op::AppendChild {
+                    parent_id: pid,
+                    pending_id: pending,
+                });
+            } else if let (Some(pid), Some(cid)) = (parent_id, read_handle_id(kid)) {
+                b.borrow_mut().ops.push(Op::InsertBefore {
+                    parent_id: pid,
+                    child_id: cid,
+                    anchor_id,
+                    pending_id: None,
+                });
+            }
+            if let Some(ko) = kid.as_object() {
+                insert_into_children(parent_obj, &ko, before.clone(), ctx);
+            }
+        }
+        for i in 0..len {
+            let _ = src.delete_property_or_throw(i, ctx);
+        }
+        let _ = src.set(
+            boa_engine::js_string!("length"),
+            JsValue::from(0u32),
+            true,
+            ctx,
+        );
+    }
+    true
+}
+
 fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResult<()> {
     use boa_engine::object::ObjectInitializer;
 
@@ -16300,60 +16366,17 @@ fn make_element_handle(
     let append = NativeFunction::from_copy_closure_with_captures(
         |this, args, b, ctx| {
             let child = args.first().cloned().unwrap_or(JsValue::null());
-            // `appendChild(fragment)` hands over the fragment's CHILDREN and
-            // leaves it empty; inserting the fragment object itself would put a
-            // nodeType-11 object in the tree (L940, PR #141). None of the
-            // branches below can match a fragment — it is neither pending, nor a
-            // canvas, nor an id-bearing tree node — so it is handled here.
-            if let Some(child_obj) = child.as_object()
-                && child_obj
-                    .get(boa_engine::js_string!("nodeType"), ctx)
-                    .ok()
-                    .and_then(|v| v.as_number())
-                    == Some(11.0)
+            if let (Some(parent_obj), Some(child_obj)) = (this.as_object(), child.as_object())
+                && move_fragment_children(
+                    &parent_obj,
+                    read_handle_id(this),
+                    &child_obj,
+                    None,
+                    0,
+                    b,
+                    ctx,
+                )
             {
-                let parent_id = read_handle_id(this);
-                if let Some(parent_obj) = this.as_object()
-                    && let Ok(cv) = child_obj.get(boa_engine::js_string!("_children"), ctx)
-                    && let Some(ca) = cv.as_object()
-                    && let Ok(src) = JsArray::from_object(ca)
-                {
-                    let len = src.length(ctx).unwrap_or(0) as u32;
-                    let mut kids: Vec<JsValue> = Vec::with_capacity(len as usize);
-                    for i in 0..len {
-                        if let Ok(v) = src.at(i, ctx) {
-                            kids.push(v);
-                        }
-                    }
-                    for kid in &kids {
-                        // Same dispatch a direct appendChild would take.
-                        if let (Some(pid), Some(pending)) = (parent_id, read_pending(kid)) {
-                            b.borrow_mut().ops.push(Op::AppendChild {
-                                parent_id: pid,
-                                pending_id: pending,
-                            });
-                        } else if let (Some(pid), Some(cid)) = (parent_id, read_handle_id(kid)) {
-                            b.borrow_mut().ops.push(Op::InsertBefore {
-                                parent_id: pid,
-                                child_id: cid,
-                                anchor_id: 0,
-                                pending_id: None,
-                            });
-                        }
-                        if let Some(ko) = kid.as_object() {
-                            insert_into_children(&parent_obj, &ko, None, ctx);
-                        }
-                    }
-                    for i in 0..len {
-                        let _ = src.delete_property_or_throw(i, ctx);
-                    }
-                    let _ = src.set(
-                        boa_engine::js_string!("length"),
-                        JsValue::from(0u32),
-                        true,
-                        ctx,
-                    );
-                }
                 return Ok(JsValue::from(child_obj));
             }
             let parent_id = read_handle_id(this);
@@ -16499,6 +16522,19 @@ fn make_element_handle(
         |this, args, b, ctx| {
             let child = args.first().cloned().unwrap_or(JsValue::null());
             let ref_node = args.get(1).cloned().unwrap_or(JsValue::null());
+            if let (Some(parent_obj), Some(child_obj)) = (this.as_object(), child.as_object())
+                && move_fragment_children(
+                    &parent_obj,
+                    read_handle_id(this),
+                    &child_obj,
+                    ref_node.as_object(),
+                    read_handle_id(&ref_node).unwrap_or(0),
+                    b,
+                    ctx,
+                )
+            {
+                return Ok(child);
+            }
             if let (Some(parent_obj), Some(child_obj)) = (this.as_object(), child.as_object()) {
                 insert_into_children(&parent_obj, &child_obj, ref_node.as_object(), ctx);
                 // Push the tree-level insert: mirror-only left the parsed tree
@@ -28330,6 +28366,72 @@ mod pending_data_refresh_tests {
             out_of(&doc),
             "run2=\"HXYXYYZ\"",
             "text written before the append must be what the tree receives"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fragment_insert_before_tests {
+    //! L940 (PR #150): `insertBefore(fragment, ref)` inserted the fragment
+    //! OBJECT; it now hands the fragment's children over before `ref` (or at
+    //! the end for a null ref), through the same helper as appendChild.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn insert_before_a_fragment_moves_its_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><span id="a">A</span><span id="b">B</span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var f = document.createDocumentFragment();
+            f.appendChild(document.createElement('i'));
+            f.appendChild(document.createTextNode('T'));
+            f.appendChild(document.createElement('u'));
+            h.insertBefore(f, document.getElementById('b'));
+            var r = ['ins=' + h.childNodes.length + '/' + h.children.length + '/' + f.childNodes.length];
+            r.push('order=' + h.children[0].tagName + ',' + h.children[1].tagName + ',' + h.children[2].tagName + ',' + h.children[3].tagName);
+            var f2 = document.createDocumentFragment();
+            f2.appendChild(document.createElement('em'));
+            h.insertBefore(f2, null);
+            r.push('app=' + h.childNodes.length + '/' + h.children.length + '/' + f2.childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let run1 = out_of(&doc);
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                document.getElementById('out').textContent +
+                ' run2=' + h.childNodes.length + '/' + h.children.length);
+        "#,
+        );
+        assert_eq!(
+            run1, "ins=5/4/0 order=SPAN,I,U,SPAN app=6/5/0",
+            "insertBefore(fragment, ref) must move the children before ref and empty the fragment"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ins=5/4/0 order=SPAN,I,U,SPAN app=6/5/0 run2=6/5",
+            "after replay the tree holds the moved children, text included"
         );
     }
 }
