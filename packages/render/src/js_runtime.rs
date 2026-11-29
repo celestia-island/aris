@@ -1771,10 +1771,19 @@ fn collect_node_props(doc: &BaseDocument) -> HashMap<u64, NodePropSnapshot> {
                 }
             })
             .unwrap_or_default();
-        let text = node.text_content();
+        let text = match &node.data {
+            blitz_dom::node::NodeData::Comment { contents } => contents.clone(),
+            _ => node.text_content(),
+        };
         let id_attr = node.attr(local_name!("id")).unwrap_or("").to_string();
         let class = node.attr(local_name!("class")).unwrap_or("").to_string();
-        let node_type = if node.element_data().is_some() {
+        // Comment FIRST: in this blitz version a comment also reports a
+        // `text_data()`, so testing text before comment classified every
+        // comment as text and the serializer's `8` branch never ran
+        // (round-2 S2 of PR #134).
+        let node_type = if matches!(node.data, blitz_dom::node::NodeData::Comment { .. }) {
+            8
+        } else if node.element_data().is_some() {
             1
         } else if node.text_data().is_some() {
             3
@@ -10506,6 +10515,122 @@ fn serialize_node(val: &JsValue, ctx: &mut Context) -> String {
     serialize_node_depth(val, ctx, 0)
 }
 
+/// HTML-escape text content (the five named references' text half).
+fn escape_text_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// HTML-escape an attribute value.
+fn escape_attr_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// HTML void elements: they never take a closing tag. Emitting `<br></br>`
+/// makes a reparse produce TWO `<br>` elements, so serialization has to know
+/// the set (round-2 S1 of PR #134).
+fn is_void_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Serialize one node to HTML from the bridge SNAPSHOT.
+///
+/// The JS `_children` mirror holds only anonymous `_arisId` stubs, so the
+/// object-based `serialize_node_depth` found no `tagName`/`nodeType` on them
+/// and returned "" for every element — which is why `el.innerHTML` was
+/// ALWAYS empty (L940). Walking the snapshot by node id has the real data.
+fn serialize_node_from_snapshot(bb: &Bridge, nid: u64, depth: u32) -> String {
+    if depth > 100 {
+        return String::new();
+    }
+    let Some(snap) = bb.node_props.get(&nid) else {
+        return String::new();
+    };
+    match snap.node_type {
+        3 => escape_text_html(&snap.text_content),
+        8 => format!("<!--{}-->", snap.text_content),
+        1 => {
+            let tag = snap.tag_name.to_lowercase();
+            let mut out = String::with_capacity(32);
+            out.push('<');
+            out.push_str(&tag);
+            for (name, value) in &snap.attrs {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                out.push_str(&escape_attr_html(value));
+                out.push('"');
+            }
+            out.push('>');
+            // Void elements take no closing tag (round-2 S1 of PR #134:
+            // emitting `<br></br>` reparses as TWO <br> elements).
+            if is_void_html_element(&tag) {
+                return out;
+            }
+            for &cid in &snap.child_ids {
+                out.push_str(&serialize_node_from_snapshot(bb, cid, depth + 1));
+            }
+            out.push_str("</");
+            out.push_str(&tag);
+            out.push('>');
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Serialize a node's children to HTML from the snapshot (the `innerHTML`
+/// getter's real implementation).
+fn serialize_children_from_snapshot(
+    nid: u64,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    depth: u32,
+) -> String {
+    let bb = bridge.borrow();
+    let Some(snap) = bb.node_props.get(&nid) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for &cid in &snap.child_ids {
+        out.push_str(&serialize_node_from_snapshot(&bb, cid, depth + 1));
+    }
+    out
+}
+
 fn serialize_node_depth(val: &JsValue, ctx: &mut Context, depth: u32) -> String {
     if depth > 100 {
         return String::new();
@@ -17065,14 +17190,20 @@ fn make_element_handle(
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
-    let ih_get = NativeFunction::from_copy_closure(|this, _args, ctx| {
-        let html = if let Some(o) = this.as_object() {
-            serialize_children(&o, ctx)
-        } else {
-            String::new()
-        };
-        Ok(JsValue::from(boa_engine::js_string!(html)))
-    });
+    // The getter walks the bridge SNAPSHOT: the `_children` mirror only holds
+    // anonymous `_arisId` stubs, so the object-based serializer produced ""
+    // for every element (L940 — `el.innerHTML` was always empty).
+    let ih_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, bridge, _ctx| {
+            let html = this
+                .as_object()
+                .and_then(|o| read_handle_id(&JsValue::from(o)))
+                .map(|nid| serialize_children_from_snapshot(nid, bridge, 0))
+                .unwrap_or_default();
+            Ok(JsValue::from(boa_engine::js_string!(html)))
+        },
+        Gc::clone(&bridge),
+    );
     let ih_set = NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::undefined()));
     let ih_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_get).build();
     let ih_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_set).build();
@@ -17081,6 +17212,36 @@ fn make_element_handle(
         boa_engine::property::PropertyDescriptor::builder()
             .get(ih_get_fn)
             .set(ih_set_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+
+    // outerHTML as an accessor over the same snapshot serializer (the plain
+    // data property was permanently "" — L940). The snapshot serializer emits
+    // a node's own tag, so it is exactly outerHTML for an element.
+    let oh_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, bridge, _ctx| {
+            let html = this
+                .as_object()
+                .and_then(|o| read_handle_id(&JsValue::from(o)))
+                .map(|nid| {
+                    let bb = bridge.borrow();
+                    serialize_node_from_snapshot(&bb, nid, 0)
+                })
+                .unwrap_or_default();
+            Ok(JsValue::from(boa_engine::js_string!(html)))
+        },
+        Gc::clone(&bridge),
+    );
+    let oh_noop = NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::undefined()));
+    let oh_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), oh_get).build();
+    let oh_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), oh_noop).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("outerHTML"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(oh_get_fn)
+            .set(oh_set_fn)
             .enumerable(true)
             .configurable(true)
             .build(),
@@ -26623,6 +26784,154 @@ mod get_attribute_absent_tests {
              assigned=zz assignedHas=true cnGet=cc cnHas=true nope=null",
             "getAttribute('id') must be null when the attribute is absent, \
              \"\" for a genuine id=\"\", and the real value otherwise"
+        );
+    }
+}
+
+#[cfg(test)]
+mod inner_html_tests {
+    //! L940 (PR #134): `el.innerHTML` was permanently "" and `el.outerHTML`
+    //! was a plain data property that never changed. The getter walked the
+    //! JS `_children` mirror, which holds only anonymous `_arisId` stubs —
+    //! no tagName, no nodeType — so the object-based serializer found nothing
+    //! to emit. Both now walk the bridge SNAPSHOT by node id instead.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><b id="b">B</b>tail<span class="k">S</span></div>
+            <div id="empty"></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    #[test]
+    fn inner_html_serializes_the_children() {
+        let out = run(r#"
+            var r = [];
+            var d = document.getElementById('d');
+            r.push('html=' + d.innerHTML);
+            r.push('empty=' + JSON.stringify(document.getElementById('empty').innerHTML));
+            r.push('bodyHasText=' + (document.body.innerHTML.length > 0));
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "html=<b id=\"b\">B</b>tail<span class=\"k\">S</span> empty=\"\" bodyHasText=true",
+            "innerHTML must serialize the real children (elements, text and \
+             attributes) from the snapshot"
+        );
+    }
+
+    /// Round-2 S1: void elements must NOT get a closing tag. `<br></br>`
+    /// reparses as TWO `<br>` elements, so this is a correctness issue, not
+    /// cosmetics.
+    #[test]
+    fn void_elements_get_no_closing_tag() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d"><br><img src="x.png"><hr><input type="text"></div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            var r = [];
+            r.push('html=' + d.innerHTML);
+            r.push('closes=' + (d.innerHTML.split('</br>').length - 1));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=<br><img src=\"x.png\"><hr><input type=\"text\"> closes=0",
+            "void elements must serialize without a closing tag"
+        );
+    }
+
+    /// Round-2 S2: comments are preserved. They were classified as TEXT (a
+    /// comment also reports `text_data()` in this blitz version), so the
+    /// serializer's comment branch never ran and every comment was dropped.
+    #[test]
+    fn comments_are_preserved() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><!--cmt--><b>B</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText('html=' + d.innerHTML);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=<!--cmt--><b>B</b>",
+            "comments must be serialized as <!--...-->"
+        );
+    }
+
+    /// Escaping: text and attribute values use different character sets, and
+    /// neither may double-escape.
+    #[test]
+    fn text_and_attributes_are_escaped() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="d" data-x="a &amp; b &lt; &quot;q&quot;">a &amp; b &lt; c &gt; d</div>
+            <div id="out">i</div>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('d');
+            document.getElementById('out').setText('html=' + d.innerHTML);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "html=a &amp; b &lt; c &gt; d",
+            "text must be escaped and must not double-escape"
+        );
+    }
+
+    #[test]
+    fn outer_html_serializes_the_element_itself() {
+        let out = run(r#"
+            var b = document.getElementById('b');
+            var r = [];
+            r.push('b=' + b.outerHTML);
+            r.push('empty=' + document.getElementById('empty').outerHTML);
+            document.getElementById('out').setText(r.join(' '));
+        "#);
+        assert_eq!(
+            out, "b=<b id=\"b\">B</b> empty=<div id=\"empty\"></div>",
+            "outerHTML must emit the element's own tag, attributes and children"
         );
     }
 }
