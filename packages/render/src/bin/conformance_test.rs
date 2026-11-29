@@ -601,9 +601,9 @@ fn js_globals_tests() -> Vec<TestResult> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rt.bind_and_run(&mut doc, &scripts.join("\n;\n"));
                 }));
-                // The detail never varies, so a bare literal is what `format!`
-                // was already producing and the emitted JSON is unchanged.
-                // comment-gate-ok: never-varies constant, no behaviour to guard, no mutation to name.
+                // `format!("literal")` and `"literal".to_string()` emit the
+                // same bytes, so the reported JSON is unchanged.
+                // comment-gate-ok: the detail is never computed, so there is nothing to mutate here.
                 (result.is_ok(), "console.log ran without crash".to_string())
             }
         ),
