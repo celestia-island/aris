@@ -2155,15 +2155,23 @@ fn arg_to_string(args: &[JsValue], idx: usize, ctx: &mut Context) -> String {
 
 /// Populate a JS element handle with real properties from a node snapshot.
 /// A light stand-in for a child node in the `childNodes` / `children`
-/// mirrors: identity plus the READ-ONLY snapshot fields a page actually
-/// touches. Previously these carried `_arisId` alone, so `childNodes[i]`
-/// reported `nodeType` / `nodeName` / `tagName` / `id` as `undefined`
-/// (L940 d2) even though the data was right there in the snapshot.
+/// mirrors: identity plus a COPY of the snapshot fields a page reads.
+/// Previously these carried `_arisId` alone, so `childNodes[i]` reported
+/// `nodeType` / `nodeName` / `tagName` / `id` as `undefined` (L940 d2) even
+/// though the data was right there in the snapshot.
+///
+/// These are NOT read-only and NOT live: every property is `writable`, so a
+/// page writing `childNodes[0].id = 'x'` mutates THIS stub only (the tree,
+/// the snapshot and the page's own handle are untouched), and the copied
+/// values go stale after a mutation. A stub is a convenience view, never an
+/// authority — `getElementById` and friends are the live path.
 fn make_child_stub(
     cid: u64,
     bridge: &Gc<GcRefCell<Bridge>>,
     ctx: &mut Context,
 ) -> boa_engine::object::JsObject {
+    // `ctx` is only used to mint the object; the snapshot values are copied
+    // out first so the borrow never overlaps a `ctx` use.
     let st = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
     let pd = |v: JsValue| {
         boa_engine::property::PropertyDescriptor::builder()
@@ -2174,8 +2182,8 @@ fn make_child_stub(
             .build()
     };
     let _ = st.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(cid)));
-    // Clone the few fields out of the snapshot, then drop the borrow before
-    // touching `ctx`.
+    // Clone the few fields out of the snapshot so the borrow is released
+    // before any further `ctx` use.
     let snap = {
         let bb = bridge.borrow();
         bb.node_props.get(&cid).map(|n| {
@@ -27276,13 +27284,15 @@ mod child_stub_surface_tests {
             var cn = d.childNodes;
             var r = [];
             r.push('len=' + cn.length);
-            r.push('e0=' + cn[0].nodeType + '/' + cn[0].nodeName + '/' + cn[0].id);
-            r.push('e1=' + cn[1].nodeType + '/' + cn[1].nodeName);
+            r.push('e0=' + cn[0].nodeType + '/' + cn[0].nodeName + '/' + cn[0].id
+                + '/' + JSON.stringify(cn[0].textContent));
+            r.push('e1=' + cn[1].nodeType + '/' + cn[1].nodeName
+                + '/' + JSON.stringify(cn[1].textContent));
             r.push('elems=' + d.children[0].nodeType + '/' + d.children[0].tagName);
             document.getElementById('out').setText(r.join(' '));
         "#);
         assert_eq!(
-            out, "len=2 e0=1/B/b e1=3/#text elems=1/B",
+            out, "len=2 e0=1/B/b/\"B\" e1=3/#text/\"tail\" elems=1/B",
             "childNodes/children entries must expose nodeType, nodeName, \
              tagName and id from the snapshot"
         );
