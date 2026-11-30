@@ -30976,10 +30976,12 @@ mod pending_attr_case_and_identity_tests {
     //! a mixed-case `setAttribute('Class', 'cls')` + `removeAttribute('class')`
     //! pair must strip the tuple entry by its lowercased name and leave the
     //! sibling `id` alone. The mid-sequence divergence the F7 probes saw was
-    //! REAL on the JS-attribute surface (the NamedNodeMap read suppressed
-    //! state mid-sequence); the tuple and the tree were correct at every
-    //! step and the surfaces converge after materialisation. The readings
-    //! disagreed, but they were not probe artifacts.
+    //! REAL on the JS-attribute surface (the JS attributes NamedNodeMap is
+    //! maintained incrementally by setAttribute/removeAttribute and is live
+    //! throughout, while the tree node only exists after materialisation —
+    //! the two surfaces legitimately disagree during the pending window and
+    //! reconcile at append). The readings disagreed, but they were not probe
+    //! artifacts; the pending tuple was correct at every step.
     //!
     //! Why all three exist: an INVERTED `entry.2.retain(...)` (the mutation (b)
     //! of #177 that the round-3 suite could not see) turns every test in this
