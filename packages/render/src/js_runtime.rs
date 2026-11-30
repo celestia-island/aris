@@ -3055,6 +3055,14 @@ fn cached_element_handle_inner(
             // Cache BEFORE anyone can re-enter: this is what makes the parent
             // hops resolve to the SAME object, and what stops a cyclic tree
             // from minting the same node twice.
+            //
+            // ORDERING INVARIANT (round-2 S1 of PR #163): mint -> insert ->
+            // populate, in that order, and the insert must win the Gc write
+            // borrow. If this insert is moved AFTER populate_props, the next
+            // populate-time mint finds the cache empty and mints again, and
+            // ~279 suite tests fail with `GcCell already borrowed` — that
+            // failure is loud but says nothing about WHY, so this note is the
+            // why: the insert must stay first.
             bridge
                 .borrow_mut()
                 .element_handle_cache
@@ -3084,6 +3092,11 @@ fn cached_element_handle_inner(
         None
     };
     if let Some(snap) = snap {
+        // LOAD-BEARING GUARD: without this set, routing the general-parent
+        // branch through cached_element_handle re-enters populate_props and
+        // panics `GcCell already borrowed` (round-2 F3 of PR #163 — verified
+        // by mutation). It is defensive depth, not currently reachable from
+        // the shipped fixtures, and is kept for that reason.
         set_populating(bridge, nid, true);
         populate_props(&handle, &snap, Gc::clone(bridge), ctx);
         set_populating(bridge, nid, false);
