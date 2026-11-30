@@ -45,7 +45,7 @@ flowchart TB
     ARIS --> FB["framebuffer / winit\nSortie pixels"]
 ```
 
-## Pourquoi ne pas forker Servo directement ?
+## La relation avec Servo
 
 Servo embarque SpiderMonkey (C++), WebRender (C++/SWGL) et un graphe de dépendances volumineux. ARIS reprend les meilleurs éléments de servo — le frontal HTML/CSS en Rust pur (html5ever, stylo, cssparser, selectors) — et reconstruit les couches JavaScript, rastérisation et WASM avec des alternatives 100% Rust.
 

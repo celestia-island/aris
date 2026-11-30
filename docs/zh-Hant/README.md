@@ -45,7 +45,7 @@ flowchart TB
     ARIS --> FB["framebuffer / winit\n像素輸出"]
 ```
 
-## 為何不直接 fork Servo？
+## 與 Servo 的關係
 
 Servo 捆綁了 SpiderMonkey（C++）、WebRender（C++/SWGL）以及龐大的組件依賴圖。ARIS 取 servo 最精華的部分——純 Rust 實現的 HTML/CSS 前端（html5ever、stylo、cssparser、selectors）——並用純 Rust 方案重建 JavaScript、光柵化和 WASM 層。最終產物是一個更小、更簡潔、完全自包含的 Rust 程式碼庫。
 

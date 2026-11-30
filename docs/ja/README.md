@@ -45,7 +45,7 @@ flowchart TB
     ARIS --> FB["framebuffer / winit\nピクセル出力"]
 ```
 
-## Servo をフォークしない理由
+## Servo との関係
 
 Servo は SpiderMonkey（C++）、WebRender（C++/SWGL）、そして巨大なコンポーネント依存グラフを抱えています。ARIS は servo の最も優れた部分——純 Rust の HTML/CSS フロントエンド（html5ever、stylo、cssparser、selectors）——を採用し、JavaScript、ラスタライズ、WASM の各層を純 Rust の代替で再構築しています。
 
