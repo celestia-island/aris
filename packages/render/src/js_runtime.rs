@@ -1284,10 +1284,12 @@ impl JsRuntime {
 
         // Helper: create + populate handle for a node, and set its prototype.
         let mk = |nid: u64, snap: &NodePropSnapshot, ctx: &mut Context| {
-            let handle =
-                make_element_handle(ctx, Gc::clone(&bridge), nid, None).unwrap_or_else(|_| {
-                    boa_engine::object::JsObject::with_object_proto(ctx.intrinsics())
-                });
+            // Route through the cache so `document.body === getElementById('body')`
+            // holds — a fresh mint here made the document's own handles distinct
+            // objects from the by-id ones (L940, PR #163).
+            let handle = cached_element_handle(nid, &bridge, ctx).unwrap_or_else(|_| {
+                boa_engine::object::JsObject::with_object_proto(ctx.intrinsics())
+            });
             populate_props(&handle, snap, Gc::clone(&bridge), ctx);
             // Set prototype so instanceof works (e.g. body instanceof HTMLBodyElement).
             set_element_prototype(&handle, &snap.tag_name, ctx);
@@ -2677,7 +2679,21 @@ fn populate_props(
         if !already_seeded {
             let mirror = new_array(ctx);
             for &cid in &s.child_ids {
-                let child_obj = make_child_stub(cid, &bridge, ctx);
+                // ELEMENT children use the cached handle so
+                // `parent.children[i] === getElementById(...)` holds; text and
+                // comment children keep the lightweight stub (L940, PR #163).
+                // Reuse the CACHED handle when the child was already fetched
+                // (identity: `mirror[i] === getElementById(...)`), else keep the
+                // lightweight stub. Deliberately NO mint here: minting can
+                // re-enter populate_props while a caller still holds a bridge
+                // read-borrow, which panics on the cache insert (round-1 probe
+                // of PR #163). Elements first fetched LATER via getElementById
+                // get their identity from the cache, not from the stub.
+                let cached_ref = {
+                    let props = bridge.borrow();
+                    props.element_handle_cache.get(&cid).cloned()
+                };
+                let child_obj = cached_ref.unwrap_or_else(|| make_child_stub(cid, &bridge, ctx));
                 let _ = mirror.push(JsValue::from(child_obj), ctx);
             }
             let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
@@ -2742,7 +2758,7 @@ fn populate_props(
                 .and_then(|d| d.get(boa_engine::js_string!("body"), ctx).ok())
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .unwrap_or_else(|| {
-                    make_element_handle(ctx, Gc::clone(&bridge), s.parent_id, None)
+                    cached_element_handle(s.parent_id, &bridge, ctx)
                         .map(|h| repopulate_parent_props(JsValue::from(h), ctx))
                         .unwrap_or_else(|_| {
                             let pn =
@@ -2759,7 +2775,7 @@ fn populate_props(
                 .and_then(|d| d.get(boa_engine::js_string!("documentElement"), ctx).ok())
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .unwrap_or_else(|| {
-                    make_element_handle(ctx, Gc::clone(&bridge), s.parent_id, None)
+                    cached_element_handle(s.parent_id, &bridge, ctx)
                         .map(|h| repopulate_parent_props(JsValue::from(h), ctx))
                         .unwrap_or_else(|_| {
                             let pn =
@@ -29768,5 +29784,51 @@ mod document_replace_child_tests {
             "append=2/META appendStr=3/3/S replace=3/B replaceFirst=3/U ret=true/I nullNew=threw nullOld=threw zeroArgs=threw nonChild=threw/0 self=true keys=0",
             "replaceChild must splice in place at both edges, and the #161 baseline must hold"
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_identity {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+    #[test]
+    fn probe() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out"><span id="s">S</span></div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = [];
+            var a = document.getElementById('s');
+            var b = document.getElementById('s');
+            r.push('gebi2=' + (a === b));
+            var q = document.querySelector('#s');
+            r.push('vsQuery=' + (a === q));
+            var p = a.parentNode;
+            r.push('vsParent=' + (p === document.body));
+            var kids = document.body.children[0];
+            r.push('vsChildren=' + (kids === a));
+            a.__expando = 42;
+            r.push('expando=' + b.__expando);
+            var out = document.getElementById('out');
+            r.push('pnIsOut=' + (a.parentNode === out));
+            r.push('outFec=' + (out.firstElementChild === a));
+            r.push('outKids=' + (out.childNodes[0] === a));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        eprintln!("[id] {}", out_of(&doc));
     }
 }
