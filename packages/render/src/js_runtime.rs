@@ -18555,7 +18555,7 @@ fn make_element_handle(
     // property, so populate_props must not reinstall `id` as data.
     let id_get = NativeFunction::from_copy_closure_with_captures(
         |this, _args, b, _ctx| {
-            let this_v = JsValue::from(this.clone());
+            let this_v = this.clone();
             if let Some(pid) = read_pending(&this_v) {
                 let id_val = b
                     .borrow()
@@ -18586,7 +18586,7 @@ fn make_element_handle(
     let id_set = NativeFunction::from_copy_closure_with_captures(
         |this, args, b, _ctx| {
             let value = arg_string(args, 0);
-            let this_v = JsValue::from(this.clone());
+            let this_v = this.clone();
             if let Some(pid) = read_pending(&this_v) {
                 let mut bb = b.borrow_mut();
                 if let Some(entry) = bb.pending.get_mut(&pid) {
