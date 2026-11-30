@@ -45,7 +45,7 @@ flowchart TB
     ARIS --> FB["framebuffer / winit\nإخراج البكسلات"]
 ```
 
-## لماذا لا نشعب Servo مباشرة؟
+## العلاقة مع Servo
 
 يجمع Servo بين SpiderMonkey (C++) و WebRender (C++/SWGL) ورسم بياني ضخم من الاعتماديات. يأخذ ARIS أفضل قطع servo — واجهة HTML/CSS الأمامية بـ Rust الخالص (html5ever و stylo و cssparser و selectors) — ويعيد بناء طبقات JavaScript والتنقيط و WASM ببدائل Rust خالصة.
 

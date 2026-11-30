@@ -49,7 +49,7 @@ flowchart TB
     ARIS --> FB["framebuffer / winit\npixel output"]
 ```
 
-## Why not fork Servo?
+## The relationship to Servo
 
 Servo ties SpiderMonkey (C++), WebRender (C++/SWGL), and a sprawling component
 graph together. ARIS takes servo's strongest pieces — the pure-Rust HTML/CSS
