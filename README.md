@@ -14,8 +14,8 @@
 <div align="center">
 
 **English** ·
-[简体中文](./docs/zhs/README.md) ·
-[繁體中文](./docs/zht/README.md) ·
+[简体中文](./docs/zh-Hans/README.md) ·
+[繁體中文](./docs/zh-Hant/README.md) ·
 [日本語](./docs/ja/README.md) ·
 [한국어](./docs/ko/README.md) ·
 [Français](./docs/fr/README.md) ·
@@ -25,7 +25,7 @@
 
 </div>
 
-## What is ARIS?
+## What ARIS is
 
 ARIS is a **browser engine** derived from servo. It can be embedded as a library
 in any Rust application, or run as a standalone desktop browser. The rendering
