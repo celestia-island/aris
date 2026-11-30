@@ -13,7 +13,6 @@ contract of the split:
 Exit status is non-zero on the first failed check.
 """
 
-import importlib.util
 import sys
 import tomllib
 from pathlib import Path
@@ -104,11 +103,30 @@ def check_bin_targets() -> None:
             fail(f"[[bin]] {bin_target['name']} points at a missing file: {bin_target['path']}")
 
 
+def load_source(name: str, path: Path):
+    """Execute a module from source and register it, bypassing the bytecode cache.
+
+    The cache is keyed by (mtime in seconds, size). An edit-then-test cycle
+    inside the same second with an equal-length change keeps serving the OLD
+    bytecode — observed on this very test while mutating ``cwd=FIRMWARE_DIR``
+    to ``cwd=PROJECT_ROOT`` (both 12 characters): the restored source was
+    correct, the test still saw the mutant.
+    """
+    import types
+
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    sys.modules[name] = module
+    exec(compile(path.read_text(), str(path), "exec"), module.__dict__)
+    return module
+
+
 def check_build_script() -> None:
     script = ROOT / "scripts" / "build.py"
-    spec = importlib.util.spec_from_file_location("aris_build_script", script)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # build.py does `import build_env`; preload it cache-free as well.
+    sys.path.insert(0, str(ROOT / "scripts" / "utils"))
+    load_source("build_env", ROOT / "scripts" / "utils" / "build_env.py")
+    module = load_source("aris_build_script", script)
     seen: dict = {}
 
     class _Result:

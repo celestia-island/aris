@@ -12,11 +12,29 @@ time. These checks pin that the shim imports and that the project-local
 import os
 import sys
 
-sys.path.insert(
-    0,
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "utils"),
+SCRIPTS_UTILS = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "utils"
 )
-import build_env  # noqa: E402
+
+
+def load_source(name: str, path: str):
+    """Execute a module from source, bypassing the bytecode cache.
+
+    The cache is keyed by (mtime in seconds, size), so an equal-length edit
+    tested inside the same second would keep running the previous bytecode.
+    """
+    import types
+
+    module = types.ModuleType(name)
+    module.__file__ = path
+    sys.modules[name] = module
+    with open(path, encoding="utf-8") as fh:
+        exec(compile(fh.read(), path, "exec"), module.__dict__)
+    return module
+
+
+sys.path.insert(0, SCRIPTS_UTILS)
+build_env = load_source("build_env", os.path.join(SCRIPTS_UTILS, "build_env.py"))  # noqa: E402
 
 # Public names the aris build scripts call on the shim.
 EXPORTED = [
