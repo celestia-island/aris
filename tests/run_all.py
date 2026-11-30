@@ -65,7 +65,7 @@ def main():
     # The engine must not grow vendor-private interfaces or new stubs.
     results.append(("Capability gate",
         run_test("Capability gate",
-            ["python3", "scripts/check_capabilities.py", "--selftest"], 30)))
+            ["python3", "scripts/check_capabilities.py"], 30)))
 
     # ── Pre-requisite: Build installer image ────────────
     if not args.quick:
