@@ -122,6 +122,11 @@ pub(crate) struct Bridge {
     /// Live handle per pending id for text/comment nodes, so apply can read
     /// the CURRENT `_data` instead of the value frozen at creation (PR #148).
     pending_handles: HashMap<u32, boa_engine::object::JsObject>,
+    /// Handles minted by `createElement` / `createElementNS`. `pending_handles`
+    /// is text/comment only (its refresh reads `_data`), so an element created
+    /// in THIS run had no handle store at all — `getElementById` could not
+    /// return the object the script holds (L940 c9).
+    pending_element_handles: HashMap<u32, boa_engine::object::JsObject>,
     /// node_id -> THE element handle for this node, used by
     /// **`getElementById` ONLY**.
     ///
@@ -416,6 +421,7 @@ impl JsRuntime {
             // no tuple and drop, exactly like master's dropped writes.
             b.pending.clear();
             b.pending_handles.clear();
+            b.pending_element_handles.clear();
             // Actions belong to the ticket that recorded them; a later
             // re-registration must not be killed by a stale record
             // (R3 S1: cross-ticket remove→re-add left the listener dead).
@@ -12278,7 +12284,31 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                         .find_map(|(nid, s)| (s.id == id).then_some(*nid));
                     match found {
                         Some(nid) => Ok(cached_element_handle(nid, b, ctx)?.into()),
-                        None => Ok(JsValue::null()),
+                        None => {
+                            // THIRD fallback (L940 c9): a handle created in THIS
+                            // run has no node_props entry until apply_ops
+                            // materialises it, so `createElement` +
+                            // setAttribute('id') + appendChild + getElementById
+                            // returned null while the mirror already held the
+                            // child. The pending tuple carries the attribute and
+                            // `pending_element_handles` holds the script's own
+                            // object — returning THAT keeps
+                            // `el === document.getElementById('x')` true.
+                            let pending_hit = {
+                                let bb = b.borrow();
+                                bb.pending.iter().find_map(|(pid, (_, _, attrs))| {
+                                    attrs
+                                        .iter()
+                                        .any(|(k, v)| k == "id" && *v == id)
+                                        .then(|| bb.pending_element_handles.get(pid).cloned())
+                                        .flatten()
+                                })
+                            };
+                            match pending_hit {
+                                Some(h) => Ok(h.into()),
+                                None => Ok(JsValue::null()),
+                            }
+                        }
                     }
                 }
             }
@@ -12317,6 +12347,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 pid
             };
             let handle = make_element_handle(ctx, Gc::clone(b), 0, Some(pid))?;
+            b.borrow_mut()
+                .pending_element_handles
+                .insert(pid, handle.clone());
             // Populate with proper tag name so createElement('div').tagName === 'DIV'.
 
             let pd = |val: JsValue| {
@@ -13173,6 +13206,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 pid
             };
             let handle = make_element_handle(ctx, Gc::clone(b), 0, Some(pid))?;
+            b.borrow_mut()
+                .pending_element_handles
+                .insert(pid, handle.clone());
             let pd = |val: JsValue| {
                 boa_engine::property::PropertyDescriptor::builder()
                     .value(val)
@@ -30186,6 +30222,62 @@ mod mutual_containment_tests {
             out_of(&doc),
             "a=1 b=2 d=2 bKids=U,frag",
             "mutually containing fragments must terminate, and the already-expanded one stays a leaf"
+        );
+    }
+}
+
+#[cfg(test)]
+mod same_run_id_lookup_tests {
+    //! L940 c9: a handle created in THIS run has no `node_props` entry until
+    //! `apply_ops` materialises it, so `createElement` +
+    //! `setAttribute('id', …)` + `appendChild` + `getElementById` used to
+    //! return null while the mirror already held the child.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_same_run_created_id_resolves_to_the_scripts_own_object() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'made');
+            h.appendChild(m);
+            var found = document.getElementById('made');
+            // The NS mint site is a SEPARATE registration; pin it too or a
+            // refactor could drop it silently (R2/R3 mutation b of PR #167
+            // survived the createElement-only test).
+            var ns = document.createElementNS('http://www.w3.org/1999/xhtml', 'i');
+            ns.setAttribute('id', 'madeNs');
+            h.appendChild(ns);
+            document.getElementById('out').setText(
+                'resolved=' + (found ? 'found' : 'null') +
+                ' identity=' + (found === m) +
+                ' mirror=' + h.children.length +
+                ' ns=' + (document.getElementById('madeNs') === ns));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "resolved=found identity=true mirror=2 ns=true",
+            "a same-run id must resolve to the SAME object the script holds"
         );
     }
 }
