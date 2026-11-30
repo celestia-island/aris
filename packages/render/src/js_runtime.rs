@@ -30261,15 +30261,22 @@ mod same_run_id_lookup_tests {
             m.setAttribute('id', 'made');
             h.appendChild(m);
             var found = document.getElementById('made');
+            // The NS mint site is a SEPARATE registration; pin it too or a
+            // refactor could drop it silently (R2/R3 mutation b of PR #167
+            // survived the createElement-only test).
+            var ns = document.createElementNS('http://www.w3.org/1999/xhtml', 'i');
+            ns.setAttribute('id', 'madeNs');
+            h.appendChild(ns);
             document.getElementById('out').setText(
                 'resolved=' + (found ? 'found' : 'null') +
                 ' identity=' + (found === m) +
-                ' mirror=' + h.children.length);
+                ' mirror=' + h.children.length +
+                ' ns=' + (document.getElementById('madeNs') === ns));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "resolved=found identity=true mirror=1",
+            "resolved=found identity=true mirror=2 ns=true",
             "a same-run id must resolve to the SAME object the script holds"
         );
     }
