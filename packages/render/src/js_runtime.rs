@@ -2611,7 +2611,9 @@ fn populate_props(
     // accessor, and a data property would replace it — silently disabling the
     // setter (`el.textContent = x` would then only change the JS object).
     let _ = obj.insert_property(boa_engine::js_string!("data"), pd(s_str(&s.text_content)));
-    let _ = obj.insert_property(boa_engine::js_string!("id"), pd(s_str(&s.id)));
+    // Do NOT write `id` here either: `make_element_handle` installs it as an
+    // accessor whose setter routes through the setAttribute cobweb (L940 —
+    // a data property silently disabled that setter for `el.id = x`).
     let _ = obj.insert_property(
         boa_engine::js_string!("className"),
         pd(s_str(&s.class_name)),
@@ -12416,10 +12418,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 boa_engine::js_string!("outerHTML"),
                 pd(JsValue::from(boa_engine::js_string!(""))),
             );
-            let _ = handle.insert_property(
-                boa_engine::js_string!("id"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
+            // (`id` is NOT written here: make_element_handle installs it as an
+            // accessor; a data-property write here would replace that accessor
+            // and silently disable `el.id = x` again — L940.)
             let _ = handle.insert_property(
                 boa_engine::js_string!("className"),
                 pd(JsValue::from(boa_engine::js_string!(""))),
@@ -13249,10 +13250,9 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                 handle.insert_property(boa_engine::js_string!("nodeType"), pd(JsValue::from(1u32)));
             // nodeValue is set as an accessor (always null) by make_element_handle.
             // textContent is set as an accessor by make_element_handle.
-            let _ = handle.insert_property(
-                boa_engine::js_string!("id"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
+            // (`id` is NOT written here: make_element_handle installs it as an
+            // accessor; a data-property write here would replace that accessor
+            // and silently disable `el.id = x` again — L940.)
             let _ = handle.insert_property(
                 boa_engine::js_string!("className"),
                 pd(JsValue::from(boa_engine::js_string!(""))),
@@ -15553,17 +15553,12 @@ fn make_element_handle(
                         .configurable(true)
                         .build()
                 };
-                // Update id/className shortcuts.
+                // The `id` cobweb: `node_props.id` + the ids/query_by_id index
+                // move (the `ids` map is frozen at bind). The `id` JS property
+                // itself is an accessor (installed in make_element_handle), so
+                // no shortcut write here — a data-property write would replace
+                // that accessor and silently disable `el.id = x` (L940).
                 if name == "id" {
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("id"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
-                    // Keep the SNAPSHOT id in step too (round-2 of PR #108):
-                    // the getElementsBy* filters read `node_props`, and
-                    // `querySelector('#id')`'s live scan compares against it —
-                    // a setAttribute('id') that skipped this write was
-                    // invisible to both (the `ids` map is frozen at bind).
                     if let Some(nid) = read_handle_id(this) {
                         // MOVE the id mapping, not just the snapshot: the old
                         // id must STOP resolving (DOM: changing an id removes
@@ -15586,6 +15581,8 @@ fn make_element_handle(
                         bb.query_by_id.insert(value.clone(), nid);
                     }
                 } else if name == "class" {
+                    // The className shortcut write + the snapshot sync.
+
                     let _ = o.insert_property(
                         boa_engine::js_string!("className"),
                         pd(JsValue::from(boa_engine::js_string!(value.clone()))),
@@ -15979,12 +15976,9 @@ fn make_element_handle(
                         pd_clear(JsValue::null()),
                     );
                 } else if name == "id" {
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("id"),
-                        pd_clear(JsValue::from(boa_engine::js_string!(""))),
-                    );
-                    let _ =
-                        o.insert_property(boa_engine::js_string!("id"), pd_clear(JsValue::null()));
+                    // (The `id` shortcut property is NOT written here — `id`
+                    // is an accessor, and the cobweb below clears the index
+                    // entries + the snapshot id, which the getter reads.)
                     // DROP the id index entries (round-2 of PR #109's mirror):
                     // removeAttribute('id') left `ids` / `query_by_id` pointing
                     // at this node, so BOTH lookups kept returning the element
@@ -18552,6 +18546,94 @@ fn make_element_handle(
     // Live child views for EVERY handle, including a pending `createElement`
     // one that never reaches `populate_props` (L940, PR #139).
     install_live_child_views(&obj, ctx);
+
+    // `id` as an accessor (L940): the setter routes through the same cobweb
+    // as setAttribute('id') — index move, snapshot id, tree attr — so
+    // `el.id = 'x'; getElementById('x')` resolves to the SAME object in the
+    // SAME run. The getter reads the live store (node_props for full
+    // handles, the pending tuple for pending handles), never a data
+    // property, so populate_props must not reinstall `id` as data.
+    let id_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, b, _ctx| {
+            let this_v = JsValue::from(this.clone());
+            if let Some(pid) = read_pending(&this_v) {
+                let id_val = b
+                    .borrow()
+                    .pending
+                    .get(&pid)
+                    .and_then(|(_, _, attrs)| {
+                        attrs
+                            .iter()
+                            .find(|(k, _)| k == "id")
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let id_val = b
+                    .borrow()
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.id.clone())
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
+            }
+            Ok(JsValue::from(boa_engine::js_string!("")))
+        },
+        Gc::clone(&bridge),
+    );
+    let id_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, _ctx| {
+            let value = arg_string(args, 0);
+            let this_v = JsValue::from(this.clone());
+            if let Some(pid) = read_pending(&this_v) {
+                let mut bb = b.borrow_mut();
+                if let Some(entry) = bb.pending.get_mut(&pid) {
+                    match entry.2.iter().position(|(n, _)| *n == "id") {
+                        Some(i) => entry.2[i] = ("id".to_string(), value.clone()),
+                        None => entry.2.push(("id".to_string(), value.clone())),
+                    }
+                }
+                return Ok(JsValue::undefined());
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let mut bb = b.borrow_mut();
+                let old_id = bb
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.id.clone())
+                    .unwrap_or_default();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.id = value.clone();
+                }
+                if !old_id.is_empty() && bb.ids.get(&old_id) == Some(&nid) {
+                    bb.ids.remove(&old_id);
+                    bb.query_by_id.remove(&old_id);
+                }
+                bb.ids.insert(value.clone(), nid);
+                bb.query_by_id.insert(value.clone(), nid);
+                bb.ops.push(Op::SetAttr {
+                    node_id: nid,
+                    name: "id".to_string(),
+                    value: value.clone(),
+                });
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(&bridge),
+    );
+    let id_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_get).build();
+    let id_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_set).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("id"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(id_get_fn)
+            .set(id_set_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
@@ -30278,6 +30360,68 @@ mod same_run_id_lookup_tests {
             out_of(&doc),
             "resolved=found identity=true mirror=2 ns=true",
             "a same-run id must resolve to the SAME object the script holds"
+        );
+    }
+}
+
+#[cfg(test)]
+mod el_id_accessor_tests {
+    //! L940: `el.id = "x"` was a plain data property, so the write never
+    //! reached the setAttribute cobweb — the ids index stayed frozen and
+    //! `getElementById("x")` returned null in the same run AND every later
+    //! run. `id` is now an accessor: the setter routes through the cobweb,
+    //! the getter reads the live store.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn el_id_write_resolves_in_the_same_run_and_sticks() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.id = 'made';
+            h.appendChild(m);
+            var found = document.getElementById('made');
+            document.getElementById('out').setText(
+                'sameRun=' + (found ? 'found' : 'null') +
+                ' identity=' + (found === m) +
+                ' readsBack=' + (m.id === 'made'));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "sameRun=found identity=true readsBack=true",
+            "el.id = x must reach the ids index and keep identity"
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var m = document.getElementById('made');
+            document.getElementById('out').setText('run2=' + (m ? 'found' : 'null'));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "run2=found",
+            "the index update must survive apply_ops (not just the mirror)"
         );
     }
 }
