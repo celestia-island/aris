@@ -10615,32 +10615,15 @@ fn snapshot_is_descendant_of(
 fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) {
     let arr = get_or_create_children(parent, ctx);
     let len = arr.length(ctx).ok().unwrap_or(0) as u32;
-    // IDENTITY first, then `_arisId` (round-4 S1 of PR #100): the `_children`
-    // mirror is seeded from the tree in populate_props, and a seeded entry is
-    // NOT the caller's own handle object. Identity-only matching therefore
-    // silently no-opped every removeChild on a freshly-fetched handle — the
-    // mirror never shrank and one systematic reader (replaceChild's membership
-    // guard) kept seeing the stale set. The `_arisId` fallback matches the
-    // seeded entry instead.
-    let child_id = read_handle_id(&JsValue::from(child.clone()));
-    let mut found: Option<u32> = None;
-    for i in 0..len {
-        if let Ok(v) = arr.at(i, ctx)
-            && let Some(o) = v.as_object()
-        {
-            if JsObject::equals(&o, child) {
-                found = Some(i);
-                break;
-            }
-            if let Some(cid) = child_id
-                && read_handle_id(&v) == Some(cid)
-            {
-                found = Some(i);
-                break;
-            }
-        }
-    }
-    if let Some(idx) = found {
+    // THE slot walk, stated once (`children_slot_of` — the L940 slot
+    // family consolidation, steps 1–2 of PRs #184/#188/#189): identity
+    // first, then `_arisId`. History (round-4 S1 of PR #100): the seeded
+    // mirror entries are not the caller's own handle object, so an
+    // identity-only search silently no-opped every removeChild on a
+    // freshly-fetched handle. The `_arisId` fallback matches the seeded
+    // entry instead — and post-#181 the two clauses coincide on every
+    // reachable path (element children are full cached handles).
+    if let Some(idx) = children_slot_of(parent, &JsValue::from(child.clone()), ctx) {
         let splice_fn = arr
             .get(boa_engine::js_string!("splice"), ctx)
             .ok()
