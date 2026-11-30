@@ -3082,12 +3082,7 @@ fn install_id_accessor(
                 if let Some(snap) = bb.node_props.get_mut(&nid) {
                     snap.id = value.clone();
                 }
-                if !old_id.is_empty() && bb.ids.get(&old_id) == Some(&nid) {
-                    bb.ids.remove(&old_id);
-                    bb.query_by_id.remove(&old_id);
-                }
-                bb.ids.insert(value.clone(), nid);
-                bb.query_by_id.insert(value.clone(), nid);
+                move_id_index(&mut bb, nid, &old_id, &value);
                 bb.ops.push(Op::SetAttr {
                     node_id: nid,
                     name: "id".to_string(),
@@ -3109,6 +3104,22 @@ fn install_id_accessor(
             .configurable(true)
             .build(),
     );
+}
+
+/// THE id index rule, stated once (round-3 S2 of PR #168): the old id leaves
+/// the index iff it is non-empty AND still maps to this node; the new id
+/// enters the index iff it is non-empty — an empty `id=""` means "no id" per
+/// the DOM and must never resolve (the accessor setter used to index it,
+/// leaving a ghost that `getElementById("")` resolved).
+fn move_id_index(bb: &mut Bridge, nid: u64, old_id: &str, new_id: &str) {
+    if !old_id.is_empty() && bb.ids.get(old_id) == Some(&nid) {
+        bb.ids.remove(old_id);
+        bb.query_by_id.remove(old_id);
+    }
+    if !new_id.is_empty() {
+        bb.ids.insert(new_id.to_string(), nid);
+        bb.query_by_id.insert(new_id.to_string(), nid);
+    }
 }
 
 fn cached_element_handle(
@@ -15682,12 +15693,7 @@ fn make_element_handle(
                         if let Some(snap) = bb.node_props.get_mut(&nid) {
                             snap.id = value.clone();
                         }
-                        if !old_id.is_empty() && bb.ids.get(&old_id) == Some(&nid) {
-                            bb.ids.remove(&old_id);
-                            bb.query_by_id.remove(&old_id);
-                        }
-                        bb.ids.insert(value.clone(), nid);
-                        bb.query_by_id.insert(value.clone(), nid);
+                        move_id_index(&mut bb, nid, &old_id, &value);
                     }
                 } else if name == "class" {
                     // The className shortcut write + the snapshot sync.
@@ -30500,6 +30506,53 @@ mod el_id_full_handle_tests {
             out_of(&doc),
             "identity=true old=true readsBack=true shape=ACCESSOR",
             "a full-handle el.id write must move the index, retire the old id, and read back"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_id_index_tests {
+    //! R3 S2 of PR #168: the id accessor setter indexed an EMPTY `id=""`,
+    //! leaving a ghost that `getElementById("")` resolved. Per the DOM an
+    //! empty `id` means "no id" — the index rule now lives in ONE helper
+    //! (`move_id_index`) shared by the accessor setter and the setAttribute
+    //! cobweb, and it never indexes an empty id.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_empty_id_never_resolves() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><b>k</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            h.id = '';
+            var byEmpty = document.getElementById('');
+            var byOld = document.getElementById('h');
+            document.getElementById('out').setText(
+                'empty=' + (byEmpty === h) + ' oldStill=' + (byOld !== null));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "empty=false oldStill=false",
+            "an empty id means no id: neither the ghost nor the old id may resolve"
         );
     }
 }
