@@ -30970,6 +30970,157 @@ mod pending_remove_attr_general_tests {
 }
 
 #[cfg(test)]
+mod pending_attr_case_and_identity_tests {
+    //! #177 F7 round-5. The removeAttribute pending strip is CASE-NORMALISED
+    //! on both ends (the setter and the remover lowercase their argument), so
+    //! a mixed-case `setAttribute('Class', 'cls')` + `removeAttribute('class')`
+    //! pair must strip the tuple entry by its lowercased name and leave the
+    //! sibling `id` alone. Both readings recorded for F7 (class surviving the
+    //! removal, or the `id` being stripped) were ARTIFACTS of reading the
+    //! `attributes` NamedNodeMap mid-sequence: the tuple and the tree are
+    //! correct at every step.
+    //!
+    //! Why all three exist: an INVERTED `entry.2.retain(...)` (the mutation (b)
+    //! of #177 that the round-3 suite could not see) turns every test in this
+    //! module red — the first by leaving `class` on the materialised node, the
+    //! second by stripping the surviving `id` from the tuple so the lookup goes
+    //! null, the third by leaving an id the page deleted findable. Measured as
+    //! a 3-of-3 kill; the PR body carries the matrix.
+    //!
+    //! SCOPE, stated so a later reader does not mistake these for coverage they
+    //! do not provide: they pin the PENDING-TUPLE strip and the append-time
+    //! materialisation only. A separate, pre-existing defect — a node minted by
+    //! a same-run `appendChild` never entering `all_element_ids`, so
+    //! `querySelector` / `getElementsByTagName` cannot see it, plus the
+    //! `getElementById` ghost on an attribute removed after a materialising
+    //! write — is NOT covered and NOT fixed here (see L940).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// The materialised node must be EXACTLY the surviving attribute set: the
+    /// capitalised `class` write lands, the lowercase removal strips it, and
+    /// the interleaved `id` is untouched. Asserts on the node object itself,
+    /// not on "some node in the tree", so an attribute-swap between siblings
+    /// cannot satisfy it.
+    #[test]
+    fn a_mixed_case_class_removal_strips_class_and_keeps_the_sibling_id() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('Class', 'cls');
+            m.setAttribute('id', 'x');
+            m.removeAttribute('class');
+            h.appendChild(m);
+            document.getElementById('out').setText(
+                'id=' + document.getElementById('x')?.id);
+        "#,
+        );
+        let node = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("x"))
+            .map(|(_, n)| n.clone());
+        let node = match node {
+            Some(n) => n,
+            None => panic!("the element with the surviving id must materialise"),
+        };
+        assert_eq!(
+            node.attr(blitz_dom::local_name!("id")),
+            Some("x"),
+            "the sibling id must survive a class removal"
+        );
+        assert_eq!(
+            node.attr(blitz_dom::local_name!("class")),
+            None,
+            "a class removed before attach must not survive materialisation, even when written with a capital C"
+        );
+    }
+
+    /// The surviving mutation (b) of #177 killed on its OUTCOME: after the
+    /// mixed-case `class` write and the lowercase removal, `getElementById('x')`
+    /// must resolve — and it must resolve to the very element that
+    /// materialised, carrying the id. An inverted retain drops `id` from the
+    /// tuple instead of `class`, which takes this lookup to null.
+    #[test]
+    fn the_untouched_id_still_resolves_after_a_mixed_case_class_removal() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('Class', 'cls');
+            m.setAttribute('id', 'x');
+            m.removeAttribute('class');
+            h.appendChild(m);
+            var found = document.getElementById('x');
+            document.getElementById('out').setText(
+                'resolved=' + (found !== null) +
+                ' cls=' + (found ? found.className : 'n/a'));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "resolved=true cls=",
+            "the id must resolve after the class removal and the resolved element must carry no class"
+        );
+    }
+
+    /// The ghost half: a pending node whose id was removed BEFORE the append
+    /// must not resolve afterwards. This is the arm the `materialized_pending`
+    /// boundary protects — with the tuple consulted after materialisation, the
+    /// node stays findable by an id the page already deleted.
+    #[test]
+    fn a_pending_id_removed_before_attach_never_resolves_after_it() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('class', 'cls');
+            m.setAttribute('id', 'gone');
+            m.removeAttribute('id');
+            h.appendChild(m);
+            document.getElementById('out').setText(
+                'ghost=' + (document.getElementById('gone') !== null));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ghost=false",
+            "an id removed before attach must not resolve after the node is in the tree"
+        );
+    }
+}
+
+#[cfg(test)]
 mod stub_to_handle_migration_tests {
     //! L940 stub→handle migration: an element child must surface as the SAME
     //! object the lookups return — `children[0] === getElementById(...)` —
