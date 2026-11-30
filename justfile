@@ -41,8 +41,9 @@ default: build
 env-check:
     {{python_cmd}} scripts/check_env.py
 
-# Build/fetch the HMI browser engine (webkitgtk | servo | cef) per [display]
-# config. Renders the gateway dashboard on an attached screen.
+# Build/fetch the display binary per [display] config. Only the
+# `blitz-vello` framebuffer smoke test is implemented; no engine built here
+# renders HTML.
 build-browser BOARD="nanopi-r3s":
     {{python_cmd}} scripts/build_browser.py {{BOARD}}
 
@@ -117,7 +118,7 @@ qemu-ignition-asterinas:
 qemu-test:
     {{python_cmd}} scripts/qemu_test.py nanopi-r3s
 
-# QEMU desktop test with HMI display (webkitgtk/servo kiosk browser)
+# QEMU desktop test with HMI display (framebuffer smoke test)
 qemu-desktop BOARD="qemu-hmi":
     {{python_cmd}} scripts/qemu_desktop.py {{BOARD}}
 

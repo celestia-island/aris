@@ -3,7 +3,8 @@
 
 Boots a Linux kernel + an aris rootfs in QEMU with a virtio-gpu display.
 Which display binary the rootfs gets is decided by the board config's
-``[display] engine``; the default engine today ships ``kei_fbtest``, a
+``[display] engine``. The ``blitz-vello`` engine (what ``configs/qemu-hmi.toml``
+selects; the default board config selects ``none``) ships ``kei_fbtest``, a
 fixed-pattern framebuffer smoke test — nothing in this path renders HTML.
 
 Usage:

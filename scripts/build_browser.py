@@ -216,7 +216,7 @@ def build_kei_fbtest(arch: str, rootfs: Path) -> bool:
         return False
 
     cf.step(f"[kei_fbtest] 交叉编译 aris framebuffer 二进制 ({rust_target})")
-    cf.info("  kei_fbtest → /dev/fb0 (Frame + FbDevBackend, no renderer)")
+    cf.info("  kei_fbtest → /dev/fb0 (fixed pixel pattern, no renderer)")
 
     r = subprocess.run(
         ["cargo", "zigbuild", "--target", rust_target, "--release",

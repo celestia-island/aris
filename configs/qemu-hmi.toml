@@ -1,9 +1,10 @@
 # QEMU HMI board — virtual machine with display for desktop system testing.
 #
-# This board config is used for Phase 1 of the desktop system roadmap:
-# validating the HMI kiosk browser on a standard Linux kernel in QEMU
-# before porting to kei. The rendering engine is now Blitz + Vello CPU
-# (replacing the earlier WebKitGTK/Cogs approach).
+# This board config was created for Phase 1 of the desktop system roadmap:
+# exercising the HMI display path on a standard Linux kernel in QEMU before
+# porting to kei. Its `[display] engine` is ``blitz-vello`` (a historical
+# name): that engine only cross-compiles the ``kei_fbtest`` framebuffer smoke
+# test — no HTML kiosk is built from this config today.
 #
 # Usage:
 #   just build-board qemu-hmi --kernel-source linux

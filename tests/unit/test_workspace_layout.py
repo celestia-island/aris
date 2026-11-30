@@ -163,12 +163,14 @@ def check_bin_targets() -> None:
     if not bins:
         fail("aris-render declares no [[bin]] targets")
     for bin_target in bins:
+        # A `[[bin]]` without `path` means `src/bin/<name>.rs` (cargo's rule).
+        declared = bin_target.get("path") or f"src/bin/{bin_target['name']}.rs"
         # Resolve first: an absolute `path` would otherwise escape the crate.
-        path = (render_dir / bin_target["path"]).resolve()
+        path = (render_dir / declared).resolve()
         if not path.is_relative_to(render_dir.resolve()):
-            fail(f"[[bin]] {bin_target['name']} points outside the crate: {bin_target['path']}")
+            fail(f"[[bin]] {bin_target['name']} points outside the crate: {declared}")
         if not path.is_file():
-            fail(f"[[bin]] {bin_target['name']} points at a missing file: {bin_target['path']}")
+            fail(f"[[bin]] {bin_target['name']} points at a missing file: {declared}")
         for feature in bin_target.get("required-features", []):
             if feature not in features:
                 fail(f"[[bin]] {bin_target['name']} requires undeclared feature {feature!r}")

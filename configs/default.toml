@@ -62,10 +62,15 @@ usb_net_cidr = 24
 usb_net_dhcp_start = "10.0.99.100"
 usb_net_dhcp_end = "10.0.99.200"
 
-# Local HMI display (Chromebook-style: the gateway renders its own dashboard
-# on an attached screen, not just serving a web page to a host browser).
+# Local HMI display (original "Chromebook-style" design: the gateway renders
+# its own dashboard on an attached screen). STATUS: that design is not
+# implemented today — the only engine scripts/build_browser.py can build
+# ("blitz-vello", see below) ships a fixed-pattern framebuffer smoke test, and
+# the other engine entries are stubs.
 #
-# `engine` selects the browser engine used to render the HMI:
+# `engine` selects the display binary builder to run:
+#   "blitz-vello" — cross-compiles the `kei_fbtest` framebuffer smoke test
+#                (historical name; no HTML renderer).
 #   "webkitgtk" — WebKitGTK via Cogs/Epiphany (best prebuilt availability;
 #                apt has arm64 packages. ~150-250MB RAM. Good CSS/JS compat.)
 #   "servo"     — Servo engine (Rust, lightweight ~50-80MB RAM, but fewer
@@ -81,7 +86,8 @@ usb_net_dhcp_end = "10.0.99.200"
 engine = "none"
 # Resolution in pixels (ignored if engine = "none").
 resolution = [1024, 768]
-# The URL the kiosk browser loads on boot (the gateway's own dashboard).
+# URL the generated init script passes to the display binary (the
+# `kei_fbtest` smoke test ignores it).
 kiosk_url = "http://127.0.0.1:8080/"
 # Extra args passed to the browser engine (e.g. "--disable-gpu --single-process").
 extra_args = ""
