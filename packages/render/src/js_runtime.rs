@@ -12171,17 +12171,14 @@ fn move_fragment_children(
                 kids.push(v);
             }
         }
-        // Unroll nested fragments: one level of expansion was enough for a
-        // two-level chain, but a THREE-level one (a holds b, b holds c) lost
-        // the innermost children (round-3 P8 of PR #154, L940 PR #155).
-        //
         // Unroll nested fragments to ANY depth: the 16-pass bound silently
         // kept master's behaviour for deeper chains (round-2 S1 of PR #155).
-        // Each expanded fragment object is recorded; a fragment already
-        // expanded is treated as terminal, so a fragment that contains
-        // itself (reachable via the mirror-only surfaces) cannot spin the
-        // loop — it is expanded exactly once and its stale entry is kept as
-        // a leaf rather than re-expanded.
+        // The seen-set is keyed on fragment OBJECT IDENTITY. Under the
+        // in-tree writers (read-modify-write on `_children`) that is
+        // equivalent to keying on content, which is what the depth tests
+        // pin; the two keys diverge only under a stateful `_children`
+        // getter, and that divergence is deliberately untested here
+        // (round-3 S1 of PR #165).
         let mut expanded: Vec<boa_engine::JsObject> = Vec::new();
         loop {
             let mut again = false;
@@ -30071,6 +30068,42 @@ mod unbound_nesting_tests {
             out_of(&doc),
             "d=3/2 tags=B,I",
             "twenty levels of nesting must still bring the innermost children out"
+        );
+    }
+
+    /// The seen-set is keyed on fragment OBJECT IDENTITY. It only differs
+    /// from a value/id key when a `_children` READ answers differently per
+    /// read — a stateful getter on a user object is exactly that, and it is
+    /// legal. Pinning it (round-3 S1 of PR #165): with an identity key the
+    /// getter-fresh child still lands; with an id key it is lost.
+    #[test]
+    fn a_stateful_children_getter_still_resolves() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="a">A</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var a = document.createDocumentFragment();
+            a.appendChild(document.createElement('u'));
+            Object.defineProperty(a, '_children', {
+                get: function () { return [document.createElement('i')]; },
+                set: function (v) {},
+                configurable: true,
+            });
+            var d = document.getElementById('d');
+            d.appendChild(a);
+            var r = ['d=' + d.childNodes.length + '/' + d.children.length];
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "d=2/2 tags=B,I",
+            "the getter-fresh child must land next to the original child of the fragment"
         );
     }
 
