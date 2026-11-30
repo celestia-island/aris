@@ -13768,7 +13768,11 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
     // querySelector
     let query_sel = NativeFunction::from_copy_closure_with_captures(
         |_this, args, b, ctx| {
-            let sel = arg_string(args, 0);
+            // Same trim as query_selector_ids: leading/trailing whitespace is
+            // insignificant in a selector, and the document/scoped surfaces
+            // must agree (R2 of #172 — a hash-space selector resolved on one
+            // surface and not the other).
+            let sel = arg_string(args, 0).trim().to_string();
             // Scan the TREE-ORDER element list for the first match (L940,
             // PR #107 R3: the per-key indexes are frozen at bind, so a
             // same-run `setAttribute('class', ...)` — now reflected into
@@ -30689,7 +30693,7 @@ mod qs_empty_key_tests {
     #[test]
     fn an_empty_id_key_resolves_nothing_on_any_selector_surface() {
         let mut doc = HtmlDocument::from_html(
-            r#"<html><head></head><body><div id="h"><b>k</b></div><div id="out">i</div></body></html>"#,
+            r#"<html><head></head><body><div id="h"><b>k</b></div><div id=" ">SP</div><div id="out">i</div></body></html>"#,
             DocumentConfig::default(),
         );
         let mut rt = JsRuntime::new();
@@ -30700,13 +30704,23 @@ mod qs_empty_key_tests {
             var qs = document.querySelector('#');
             var qsa = document.querySelectorAll('#').length;
             var scoped = h.querySelector('#');
+            // Whitespace-only suffix must behave EXACTLY like '#': the
+            // document closure trims the selector, so both surfaces agree
+            // (round-2 S3 of PR #172 — before the trim, a hash-space
+            // selector resolved on the document surface and not the
+            // scoped one). NOTE: the JS raw string below cannot contain a
+            // double-quote + hash sequence — it would terminate it early.
+            var qsWs = document.querySelector('# ');
+            var qsaWs = document.querySelectorAll('# ').length;
+            var scWs = h.querySelector('# ');
             document.getElementById('out').setText(
-                'qs=' + (qs === null) + ' qsa=' + qsa + ' scoped=' + (scoped === null));
+                'qs=' + (qs === null) + ' qsa=' + qsa + ' scoped=' + (scoped === null) +
+                ' qsWs=' + (qsWs === null) + ' qsaWs=' + qsaWs + ' scWs=' + (scWs === null));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "qs=true qsa=0 scoped=true",
+            "qs=true qsa=0 scoped=true qsWs=true qsaWs=0 scWs=true",
             "an empty id key must resolve nothing on document.querySelector, querySelectorAll, or scoped queries"
         );
     }
