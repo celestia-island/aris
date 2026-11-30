@@ -10614,7 +10614,6 @@ fn snapshot_is_descendant_of(
 
 fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) {
     let arr = get_or_create_children(parent, ctx);
-    let len = arr.length(ctx).ok().unwrap_or(0) as u32;
     // THE slot walk, stated once (`children_slot_of` — the L940 slot
     // family consolidation, steps 1–2 of PRs #184/#188/#189): identity
     // first, then `_arisId`. History (round-4 S1 of PR #100): the seeded
