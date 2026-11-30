@@ -30780,10 +30780,15 @@ mod pending_remove_attr_tests {
             h.appendChild(m);
         "#,
         );
-        let kept = doc
-            .tree()
-            .iter()
-            .any(|(_, n)| n.attr(blitz_dom::local_name!("class")) == Some("cls"));
+        // EXACT-NAME pin (round-3 of PR #175): the class VALUE must sit on an
+        // attribute literally named `class`, on a node with NO id (the id was
+        // removed) — an attribute-swap shape (class value under another
+        // attribute name, or a stale id on the same node) must not satisfy
+        // this.
+        let kept = doc.tree().iter().any(|(_, n)| {
+            n.attr(blitz_dom::local_name!("class")) == Some("cls")
+                && n.attr(blitz_dom::local_name!("id")).is_none()
+        });
         assert!(
             kept,
             "the materialised element must carry the surviving sibling's class in the TREE (render input)"
@@ -30813,6 +30818,84 @@ mod pending_remove_attr_tests {
             out_of(&doc),
             "ghost=false",
             "an attribute removed before attach must not survive materialisation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selector_surface_hardening_tests {
+    //! Blind spots recorded by review rounds of #173/#175, closed here.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// R2 of #173 (mutation: `to_ascii_lowercase()` on the document-closure
+    /// selector): the id lookups must stay CASE-SENSITIVE — the live-scan
+    /// fallback otherwise resolves the wrong node when two nodes carry
+    /// case-variant ids.
+    #[test]
+    fn id_lookups_stay_case_sensitive() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="H">upper</div><div id="h">lower</div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var up = document.getElementById('H');
+            var lo = document.getElementById('h');
+            var qsUp = document.querySelector('#H');
+            var qsLo = document.querySelector('#h');
+            document.getElementById('out').setText(
+                'up=' + (up !== null && up.textContent === 'upper') +
+                ' lo=' + (lo !== null && lo.textContent === 'lower') +
+                ' qsUp=' + (qsUp === up) +
+                ' qsLo=' + (qsLo === lo));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "up=true lo=true qsUp=true qsLo=true",
+            "id lookups must be case-sensitive on both the index and the live-scan paths"
+        );
+    }
+
+    /// R2 of #173: the scoped empty-key probe must distinguish REJECTION
+    /// from a scope-boundary miss — the whitespace-id element sits INSIDE
+    /// the scope, so `h.querySelector('# ')` returning null means the key
+    /// was rejected (not that the element was out of scope).
+    #[test]
+    fn scoped_empty_key_rejects_an_in_scope_whitespace_id() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><i id=" ">in</i></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var scoped = h.querySelector('# ');
+            var inScope = h.querySelectorAll('i').length;
+            document.getElementById('out').setText(
+                'scoped=' + (scoped === null) + ' inScope=' + inScope);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "scoped=true inScope=1",
+            "the whitespace-id element is IN scope, so a null scoped query proves rejection"
         );
     }
 }
