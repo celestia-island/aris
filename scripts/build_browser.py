@@ -2,10 +2,12 @@
 """aris — build or fetch the display binary for a target board.
 
 Historical "Chromebook-style local HMI" path: the ``[display] engine`` key of
-a board config decides which display binary goes into the rootfs. The only
-implemented engine (``blitz-vello``, a historical name) cross-compiles the
-``kei_fbtest`` framebuffer smoke test; no engine built by this script renders
-HTML today.
+a board config (default ``none``) decides which display binary goes into the
+rootfs. ``blitz-vello`` (a historical name) cross-compiles the ``kei_fbtest``
+framebuffer smoke test, which draws a fixed test pattern instead of rendering
+HTML; ``webkitgtk`` and ``servo`` are
+legacy builders for real browser engines that nothing in this repository
+exercises; ``cef`` is a stub.
 
 Engines are selected by ``configs/<board>.toml``::
 
@@ -14,7 +16,7 @@ Engines are selected by ``configs/<board>.toml``::
 
 Acquisition strategy per engine:
 
-  * **blitz-vello** (default; the name is historical) — cross-compiles the
+  * **blitz-vello** (the name is historical) — cross-compiles the
     ``aris-render`` framebuffer binary ``kei_fbtest`` with cargo zigbuild.
     It draws a fixed pixel pattern straight to ``/dev/fb0`` (a display-path
     smoke test); the HTML/CSS renderer is not part of that binary.
@@ -26,8 +28,10 @@ Acquisition strategy per engine:
   * **cef** — No official prebuilt aarch64 Linux binary exists.
 
 The resulting binary + its runtime libraries are placed in
-``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` for the
-rootfs assembler to pick up.
+``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` — the staging
+directory ``scripts/build.py`` assembles its rootfs in. (``scripts/build_image.py``
+reads a rootfs from ``output/<board>/rootfs`` instead, so nothing in this
+repository moves the staged tree into an image.)
 
 Usage::
 
@@ -198,7 +202,7 @@ def build_kei_fbtest(arch: str, rootfs: Path) -> bool:
     Builds ``aris-render`` **without default features** and keeps only the
     ``kei_fbtest`` binary. That binary links the crate but uses none of the
     renderer: it writes a fixed browser-style pixel pattern to /dev/fb0 with
-    plain ``libc::write`` calls (a display-path smoke test, not an HTML
+    plain file writes (a display-path smoke test, not an HTML
     kiosk), and it ignores the ``--url`` argument the generated init script
     passes. No feature has to be requested for it (an earlier ``fbdev``
     feature name here was empty and has been removed).

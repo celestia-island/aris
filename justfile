@@ -41,9 +41,9 @@ default: build
 env-check:
     {{python_cmd}} scripts/check_env.py
 
-# Build/fetch the display binary per [display] config. Only the
-# `blitz-vello` framebuffer smoke test is implemented; no engine built here
-# renders HTML.
+# Build/fetch the display binary per [display] config. The `blitz-vello`
+# engine only builds the framebuffer smoke test; the `webkitgtk` / `servo`
+# builders are legacy and untested here.
 build-browser BOARD="nanopi-r3s":
     {{python_cmd}} scripts/build_browser.py {{BOARD}}
 

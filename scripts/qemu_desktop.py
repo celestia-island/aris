@@ -18,8 +18,8 @@ The script reads the board config from configs/<board>.toml to determine:
   - QEMU machine type and CPU
   - evernight features to compile
 
-The display binary runs inside the VM and writes to the framebuffer that
-virtio-gpu exposes; no X11/Wayland compositor is involved.
+The ``kei_fbtest`` smoke test runs inside the VM and writes to the framebuffer
+that virtio-gpu exposes; no X11/Wayland compositor is involved.
 """
 
 import argparse

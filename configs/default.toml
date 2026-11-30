@@ -63,10 +63,10 @@ usb_net_dhcp_start = "10.0.99.100"
 usb_net_dhcp_end = "10.0.99.200"
 
 # Local HMI display (original "Chromebook-style" design: the gateway renders
-# its own dashboard on an attached screen). STATUS: that design is not
-# implemented today — the only engine scripts/build_browser.py can build
-# ("blitz-vello", see below) ships a fixed-pattern framebuffer smoke test, and
-# the other engine entries are stubs.
+# its own dashboard on an attached screen). STATUS: no board image built from
+# this repository renders a dashboard today. The `blitz-vello` engine only builds a
+# fixed-pattern framebuffer smoke test; `webkitgtk` and `servo` have real but
+# legacy builders that nothing in this repository exercises; `cef` is a stub.
 #
 # `engine` selects the display binary builder to run:
 #   "blitz-vello" — cross-compiles the `kei_fbtest` framebuffer smoke test

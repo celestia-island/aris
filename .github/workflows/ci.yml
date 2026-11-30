@@ -61,7 +61,7 @@ jobs:
 
   # The firmware line (aris-core supervisor + kei ABI compat layer) is a second,
   # independent Cargo workspace under firmware/. The root-workspace jobs above
-  # no longer compile it, so it gets its own check / clippy / fmt / test lanes.
+  # no longer compile it, so it gets its own fmt / clippy / test lanes.
   firmware:
     runs-on: [self-hosted, linux, x64, local]
     timeout-minutes: 120
