@@ -16110,12 +16110,15 @@ fn make_element_handle(
                             .get(&nid)
                             .map(|snap| snap.id.clone())
                             .unwrap_or_default();
-                        if !dead_id.is_empty() && bb.ids.get(&dead_id) == Some(&nid) {
-                            bb.ids.remove(&dead_id);
-                            bb.query_by_id.remove(&dead_id);
-                            if let Some(snap) = bb.node_props.get_mut(&nid) {
-                                snap.id = String::new();
-                            }
+                        let had_id = !dead_id.is_empty();
+                        move_id_index(&mut bb, nid, &dead_id, "");
+                        // Un-nested from the "was mapped" guard (round-3 of
+                        // PR #169): a node whose index entries were already
+                        // stolen by a cross-node re-id still owns its
+                        // snapshot — leaving it non-empty kept the dead id
+                        // alive through the live fallback scans.
+                        if had_id && let Some(snap) = bb.node_props.get_mut(&nid) {
+                            snap.id = String::new();
                         }
                     }
                 } else if name == "style" {
@@ -30553,6 +30556,56 @@ mod empty_id_index_tests {
             out_of(&doc),
             "empty=false oldStill=false",
             "an empty id means no id: neither the ghost nor the old id may resolve"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remove_attribute_ownership_tests {
+    //! Two rounds of PR #169 review independently flagged this shape: after a
+    //! cross-node re-id, `removeAttribute` cleared the snapshot id only when
+    //! the index STILL mapped to this node — so the losing node kept a stale
+    //! `snap.id` and the live fallback scans kept resolving it after BOTH
+    //! elements removed the attribute. The clear is now un-nested and the
+    //! index rule is the shared `move_id_index`.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn removing_a_stolen_id_from_both_nodes_leaves_no_ghost() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="a"></div><div id="b"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var a = document.getElementById('a');
+            var b = document.getElementById('b');
+            a.id = 'x';
+            b.id = 'x';
+            a.removeAttribute('id');
+            b.removeAttribute('id');
+            var g = document.getElementById('x');
+            document.getElementById('out').setText('ghost=' + (g !== null));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ghost=false",
+            "after both nodes removed the attribute, no element may still resolve by it"
         );
     }
 }
