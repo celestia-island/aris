@@ -30133,3 +30133,53 @@ mod unbound_nesting_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod mutual_containment_tests {
+    //! L940 (PR #166): two fragments that contain each other are reachable
+    //! through the mirror-only surfaces (`insertBefore` never checks for a
+    //! cycle). The seen-set makes the unroll terminate: the second pass sees
+    //! `b` already expanded and keeps it as a leaf — without it the loop
+    //! never ends (round-2 S3 of PR #165 measured a >45s hang).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn mutually_containing_fragments_terminate() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var a = document.createDocumentFragment();
+            var b = document.createDocumentFragment();
+            b.appendChild(document.createElement('u'));
+            a.insertBefore(b, null);
+            b.insertBefore(a, null);
+            var r = ['a=' + a.childNodes.length + ' b=' + b.childNodes.length];
+            document.getElementById('d').appendChild(a);
+            r.push('d=' + document.getElementById('d').childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "a=1 b=2 d=2",
+            "mutually containing fragments must terminate, and the already-expanded one stays a leaf"
+        );
+    }
+}
