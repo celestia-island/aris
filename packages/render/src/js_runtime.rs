@@ -11424,7 +11424,10 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
         Some(root) => is_snapshot_descendant(bb, nid, root),
         None => true,
     };
-    if let Some(id) = sel.strip_prefix('#') {
+    // An EMPTY id key (`querySelector('#')`) means "no id" per the DOM — the
+    // empty-key lookup must not resolve anything (L940, PR #172: the
+    // getElementById twin of this fix).
+    if let Some(id) = sel.strip_prefix('#').filter(|id| !id.is_empty()) {
         // Prefer the id index, then fall back to a snapshot scan (a same-run
         // setAttribute('id', …) only updates the property, not the index).
         let indexed = bb.query_by_id.get(id).copied();
@@ -13781,7 +13784,7 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // A same-run `setAttribute('id', ...)` is therefore still
             // invisible to `querySelector('#newid')` (pre-existing gap,
             // L940).
-            let nid = if let Some(id) = sel.strip_prefix('#') {
+            let nid = if let Some(id) = sel.strip_prefix('#').filter(|id| !id.is_empty()) {
                 // Live fallback scan (this PR, round-2 review): node_props.id is
                 // cobweb-fresh, so a same-run setAttribute('id') is visible.
                 match bb.query_by_id.get(id).copied() {
@@ -30660,6 +30663,51 @@ mod empty_key_lookup_tests {
             out_of(&doc),
             "first=true stable=true",
             "getElementById('') must be null, deterministically"
+        );
+    }
+}
+
+#[cfg(test)]
+mod qs_empty_key_tests {
+    //! The `querySelector('#')` twin of the getElementById empty-key fix
+    //! (PR #171): all three selector surfaces must resolve NOTHING for an
+    //! empty id key.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_empty_id_key_resolves_nothing_on_any_selector_surface() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><head></head><body><div id="h"><b>k</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var qs = document.querySelector('#');
+            var qsa = document.querySelectorAll('#').length;
+            var scoped = h.querySelector('#');
+            document.getElementById('out').setText(
+                'qs=' + (qs === null) + ' qsa=' + qsa + ' scoped=' + (scoped === null));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "qs=true qsa=0 scoped=true",
+            "an empty id key must resolve nothing on document.querySelector, querySelectorAll, or scoped queries"
         );
     }
 }
