@@ -214,8 +214,10 @@ conformance:
     @echo "Report written to docs/guides/conformance-report.md"
 
 # Run real W3C web-platform-tests (DOM subset) and regenerate the report.
+# Re-measure the WPT baseline. One file per process with a time limit: a
+# single test that never returns must not lose the whole measurement.
 wpt-dom DIR="tests/wpt/wpt-master/dom":
-    RUST_LOG="" cargo run -p aris-render --features "desktop winit js" --bin wpt_runner -- {{DIR}} > /tmp/aris_wpt.json
-    python scripts/conformance/wpt_report.py /tmp/aris_wpt.json > docs/guides/wpt-report.md
+    {{python_cmd}} scripts/conformance/wpt_per_file.py --wpt-dir {{DIR}} --out scripts/conformance/wpt_results.json
+    {{python_cmd}} scripts/conformance/wpt_report.py scripts/conformance/wpt_results.json > docs/guides/wpt-report.md
     @echo "WPT report written to docs/guides/wpt-report.md"
     head -5 docs/guides/wpt-report.md
