@@ -96,7 +96,7 @@ C'est aujourd'hui un moteur de rendu à usage unique : il renvoie un tampon RGBA
 
 ## État en un paragraphe
 
-Le rendu HTML/CSS et le navigateur de démonstration fonctionnent. La passerelle de script est un sous-ensemble qui se réduit, avec des lacunes connues — par exemple `requestAnimationFrame` est un bouchon synchrone, il n'y a pas de `clearTimeout`, et affecter `innerHTML` ne fait rien. L'hébergement de composants rend une fois et ne délivre pas encore d'événements. Les chiffres des vérifications maison se trouvent dans le [rapport de conformité](../guides/conformance-report.md) ; le [rapport WPT](../guides/wpt-report.md) date de juillet 2026 et n'a pas été remesuré depuis.
+Le rendu HTML/CSS et le navigateur de démonstration fonctionnent. La passerelle de script est un sous-ensemble qui se réduit, avec des lacunes connues — par exemple `requestAnimationFrame` est un bouchon synchrone, il n'y a pas de `clearTimeout`, et affecter `innerHTML` ne fait rien. L'hébergement de composants rend une fois et ne délivre pas encore d'événements. Les chiffres des vérifications maison se trouvent dans le [rapport de conformité](../guides/conformance-report.md) ; le [rapport WPT](../guides/wpt-report.md) indique le commit et la date de sa dernière mesure.
 
 ## Documentation
 

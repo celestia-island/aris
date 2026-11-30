@@ -109,7 +109,7 @@ frame.save_ppm("out.ppm")?;
 HTML/CSS 渲染与演示浏览器可用。脚本桥接是一个不断缩小的子集，存在已知缺口——例如
 `requestAnimationFrame` 是同步桩，没有 `clearTimeout`，给 `innerHTML` 赋值什么也不会发生。
 组件宿主只渲染一次，尚未投递事件。自编检查的数字见
-[一致性报告](../guides/conformance-report.md)；[WPT 报告](../guides/wpt-report.md) 来自 2026 年 7 月，此后未再测量。
+[一致性报告](../guides/conformance-report.md)；[WPT 报告](../guides/wpt-report.md) 写明了最近一次测量所在的提交与日期。
 
 ## 文档
 

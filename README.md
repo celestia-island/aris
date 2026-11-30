@@ -116,7 +116,7 @@ gaps — for example `requestAnimationFrame` is a synchronous stub, there is no 
 assigning to `innerHTML` does nothing. Component hosting renders once and does not yet deliver
 events. Numbers for the self-authored checks are in the
 [conformance report](./docs/guides/conformance-report.md); the
-[WPT report](./docs/guides/wpt-report.md) dates from July 2026 and has not been re-measured since.
+[WPT report](./docs/guides/wpt-report.md) states the commit and date of its last measurement.
 
 ## Documentation
 

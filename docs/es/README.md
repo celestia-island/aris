@@ -96,7 +96,7 @@ Hoy es un renderizador de un solo uso: devuelve un búfer RGBA y no conserva nin
 
 ## Estado en un párrafo
 
-El renderizado HTML/CSS y el navegador de demostración funcionan. El puente de script es un subconjunto que se reduce, con lagunas conocidas — por ejemplo, `requestAnimationFrame` es un stub síncrono, no hay `clearTimeout`, y asignar a `innerHTML` no hace nada. El alojamiento de componentes renderiza una vez y todavía no entrega eventos. Las cifras de las comprobaciones propias están en el [informe de conformidad](../guides/conformance-report.md); el [informe WPT](../guides/wpt-report.md) data de julio de 2026 y no se ha vuelto a medir desde entonces.
+El renderizado HTML/CSS y el navegador de demostración funcionan. El puente de script es un subconjunto que se reduce, con lagunas conocidas — por ejemplo, `requestAnimationFrame` es un stub síncrono, no hay `clearTimeout`, y asignar a `innerHTML` no hace nada. El alojamiento de componentes renderiza una vez y todavía no entrega eventos. Las cifras de las comprobaciones propias están en el [informe de conformidad](../guides/conformance-report.md); el [informe WPT](../guides/wpt-report.md) indica el commit y la fecha de su última medición.
 
 ## Documentación
 

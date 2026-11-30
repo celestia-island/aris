@@ -109,7 +109,7 @@ frame.save_ppm("out.ppm")?;
 HTML/CSS 渲染與示範瀏覽器可用。腳本橋接是一個不斷縮小的子集，存在已知缺口——例如
 `requestAnimationFrame` 是同步樁，沒有 `clearTimeout`，給 `innerHTML` 賦值什麼也不會發生。
 元件宿主只渲染一次，尚未投遞事件。自編檢查的數字見
-[一致性報告](../guides/conformance-report.md)；[WPT 報告](../guides/wpt-report.md) 來自 2026 年 7 月，此後未再測量。
+[一致性報告](../guides/conformance-report.md)；[WPT 報告](../guides/wpt-report.md) 寫明了最近一次測量所在的提交與日期。
 
 ## 文件
 

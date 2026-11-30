@@ -118,7 +118,7 @@ HTML/CSS 렌더링과 데모 브라우저는 동작합니다. 스크립트 브�
 `clearTimeout`은 없으며, `innerHTML`에 대입하면 아무 일도 일어나지 않습니다. 컴포넌트
 호스팅은 한 번 렌더링하고 아직 이벤트를 전달하지 않습니다. 자체 작성한 검사의 수치는
 [적합성 보고서](../guides/conformance-report.md)에 있고,
-[WPT 보고서](../guides/wpt-report.md)는 2026년 7월의 것으로 그 이후 다시 측정되지 않았습니다.
+[WPT 보고서](../guides/wpt-report.md)는 최근 측정을 수행한 커밋과 날짜를 명시합니다.
 
 ## 문서
 
