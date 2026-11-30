@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Rust 1.85+ (via `rustup`)
+- Rust 1.91+ (via `rustup`)
 - `just` command runner (`cargo install just`)
 - For winit backend: system dependencies for `winit` (see below)
 
@@ -20,7 +20,7 @@ cd aris
 cargo build -p aris-render --release
 
 # Build with desktop window support
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 
 # Build the WASM host (for tairitsu components)
 cargo build -p aris-wasm --release
@@ -36,7 +36,7 @@ cargo run -p aris-render --bin render_test
 cargo run -p aris-render --bin render_lagrange -- path/to/page.html
 
 # Open a desktop browser window
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --bin render_window --features "winit js"
 
 # Render a WASM component (tairitsu UI)
 cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm
@@ -51,7 +51,7 @@ cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm
 sudo apt install libx11-dev libxkbcommon-dev libwayland-dev
 
 # Build with winit
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 ```
 
 ### macOS

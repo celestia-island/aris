@@ -2,7 +2,7 @@
 
 ## 前置条件
 
-- Rust 1.85+（通过 `rustup`）
+- Rust 1.91+（通过 `rustup`）
 - `just` 命令运行器（`cargo install just`）
 
 ## 1. 克隆
@@ -19,7 +19,7 @@ cd aris
 cargo build -p aris-render --release
 
 # 构建桌面窗口支持
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 
 # 构建 WASM host（用于 tairitsu 组件）
 cargo build -p aris-wasm --release
@@ -35,7 +35,7 @@ cargo run -p aris-render --bin render_test
 cargo run -p aris-render --bin render_lagrange -- path/to/page.html
 
 # 打开桌面浏览器窗口
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --bin render_window --features "winit js"
 
 # 渲染 WASM 组件（tairitsu UI）
 cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm
@@ -47,7 +47,7 @@ cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm
 
 ```bash
 sudo apt install libx11-dev libxkbcommon-dev libwayland-dev
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 ```
 
 ### macOS / Windows

@@ -2,7 +2,7 @@
 
 ## 사전 요구 사항
 
-- Rust 1.85+ (`rustup` 경유)
+- Rust 1.91+ (`rustup` 경유)
 - `just` (`cargo install just`)
 
 ## 1. 클론
@@ -16,7 +16,7 @@ cd aris
 
 ```bash
 cargo build -p aris-render --release
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 cargo build -p aris-wasm --release
 ```
 
@@ -25,7 +25,7 @@ cargo build -p aris-wasm --release
 ```bash
 cargo run -p aris-render --bin render_test
 cargo run -p aris-render --bin render_lagrange -- path/to/page.html
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --bin render_window --features "winit js"
 cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm
 ```
 

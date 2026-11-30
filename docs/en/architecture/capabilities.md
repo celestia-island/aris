@@ -1,0 +1,104 @@
+# Capability surface
+
+Which web capabilities the engine implements today, which ones it only fakes, and which ones it
+will never carry. Every row describes the current `master` and can be checked against the source.
+The page is maintained by hand and the script bridge changes daily: when a row and the code
+disagree, the code wins — please open an issue with the command that shows it.
+
+## Policy
+
+| State | Meaning | Examples |
+|---|---|---|
+| **works** | Implemented, and behaves as the standard says for the cases the engine handles. | HTML parsing, CSS cascade and layout, tree mutation, events |
+| **partial** | Implemented for a narrower range than the standard. | `querySelector` with compound selectors |
+| **stub** | Present in script so that a page does not throw, but it does not do what the standard says. These are scheduled for removal: the target is "absent unless a host provider is registered". | `fetch`, `WebSocket`, `localStorage` |
+| **absent** | Not defined at all; script gets a `ReferenceError`. | `XMLHttpRequest`, `Worker`, `URL` |
+| **provider** (planned) | The engine defines only a trait; an application registers an implementation, and only then does script see the API. | networking, storage, device access |
+| **never** | Will not be implemented in the engine in any state. An application writes native code instead. | Service Workers, WebRTC, WebGL / WebGPU, Web Bluetooth / WebUSB, vendor-private interfaces |
+
+## Rendering
+
+| Capability | State | Notes |
+|---|---|---|
+| HTML parsing | works | html5ever, through the Blitz crates. |
+| CSS cascade, layout, text, rasterization | works | stylo, taffy, parley, Vello CPU — all in Rust, all reached through Blitz. CPU rasterization only; there is no GPU path. |
+| Quirks mode | never | The engine always runs in no-quirks mode. |
+| SVG content | works | Exercised by `offline_svg_test`. |
+| Raster images in `<img>` | — | Not covered by any test in this repository; this page makes no claim either way. |
+| Canvas 2D from script | partial | `fillRect`, `strokeRect`, `clearRect` and `fillStyle`. Nothing else is reachable from script: no paths, transforms, or `strokeStyle`. |
+| WebGL / WebGPU | never | `getContext('webgl')` currently returns a stub whose methods do nothing. |
+| Hardware-accelerated 3D | never | Same as above. |
+
+## Script bridge (`js` feature)
+
+Scripts run in Boa against a hand-written DOM bridge: the JS objects mirror the real tree and
+changes are replayed onto it. That mirror is where the gaps below come from.
+
+| Area | API | State | Notes |
+|---|---|---|---|
+| Document queries | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
+| | `querySelector`, `querySelectorAll` | partial | Understands a single `#id`, `.class`, tag name or `*`. Compound selectors and combinators match nothing. |
+| Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
+| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Setting an attribute the element **already has** appends a second attribute instead of replacing the first, so the old value keeps winning (observed on `class` and `id`). |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write is visible to later reads in the same script run but never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost. |
+| | `el.id = …` on an element already in the document | broken | The new value is stored as a second `id` attribute; lookups keep returning the old one. |
+| Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
+| | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
+| Style | `el.style.cssText`, `setAttribute('style', …)` | works | Per-property writes such as `el.style.color` are not supported. |
+| Events | `Event`, `CustomEvent`, `EventTarget`, `addEventListener` (capture and bubble, several handlers per type), `dispatchEvent`, `stopPropagation`, `preventDefault` | works | The demo browser feeds pointer and keyboard events into the document. |
+| Timers | `setTimeout`, `setInterval` | partial | Callbacks run when the host pumps the runtime. There is **no `clearTimeout` or `clearInterval`**. |
+| | `requestAnimationFrame` | stub | Calls its callback synchronously with the timestamp `0`. A callback that requests another frame recurses without end. |
+| | `performance.now()` | stub | Always `0`. |
+| Console | `console.log` / `info` / `warn` / `error` | works | Forwarded to the log. |
+| Networking | `fetch`, `WebSocket` | stub | `fetch` returns a synchronously resolved object with `status: 0` and empty bodies and sends nothing; `new WebSocket(…)` evaluates to `undefined`. |
+| Storage | `localStorage`, `sessionStorage`, `indexedDB` | stub | Every storage method returns `null`; nothing is stored. |
+| Device and media | `navigator.mediaDevices.getUserMedia`, `navigator.serviceWorker` | stub | No-ops. |
+| Observers | `ResizeObserver`, `IntersectionObserver`, `MutationObserver` | stub | Callbacks never fire (`MutationObserver` only compares class-name strings). |
+| Misc | `crypto`, `BroadcastChannel`, `RTCPeerConnection` | stub | `crypto.getRandomValues` does not fill the buffer; the others do nothing. |
+| Not defined | `XMLHttpRequest`, `Worker`, `matchMedia`, `history`, `getComputedStyle`, `URL`, `URLSearchParams`, `Blob`, `File`, `FileReader`, `TextEncoder`, `TextDecoder`, `btoa`, `atob` | absent | |
+
+## Embedding and host API
+
+| Capability | State | Notes |
+|---|---|---|
+| One-shot rendering | works | `aris_render::render_html(html, &RenderConfig)` returns an RGBA `Frame`; `Frame::save_ppm` writes a PPM. The `render_html` example is the reference use. |
+| Framebuffer output | works | `FbDevBackend::present` writes a `Frame` to `/dev/fb0`. |
+| Long-lived document with host-injected input | planned | Today only the demo-browser shell owns a document across frames. |
+| Provider registry (capabilities an application registers) | planned | Until it exists, the stubs above stay and everything in **never** is simply absent. |
+
+## Component hosting (WIT)
+
+| Capability | State | Notes |
+|---|---|---|
+| Run a `wasm32-wasip2` component once and rasterize its HTML | works | `aris-wasm`, through `tairitsu-ssr`. |
+| Deliver events back to a component | planned | |
+
+## Demo browser shell
+
+`aris_browser` is a reference shell, not the product: address bar, tabs, back / forward / reload,
+HTTP(S) and `file://` loading, text input, find-in-page, zoom, context menu, status bar,
+session restore. Its networking, cookies and session storage belong to the shell. One known
+defect: when a stylesheet in `<head>` fails to load, the page stays blank, because the shell never
+reports the failure back to the document.
+
+## CSS compatibility
+
+- **Decided upstream.** ARIS adds no compatibility layer of its own — no prefix handling, no
+  quirks mode. What parses is what stylo's servo build, as shipped through the Blitz crates,
+  accepts.
+- **Legacy features that are not in that build**: quirks mode; the old `-webkit-box` flexbox
+  model; `-webkit-line-clamp`; `@-webkit-keyframes`; `-webkit-text-size-adjust`;
+  `-webkit-font-smoothing`; the old `image-rendering` values. A page that relies on them loses
+  that styling — by design.
+- **Vendor-prefixed aliases that still parse**: stylo's servo build carries a set of aliases
+  (`-webkit-*`, `-moz-*`, and a few unprefixed old names such as `word-wrap`). Each alias shares
+  its preference with the standard property, so the two cannot be switched off separately, and
+  ARIS does not pretend the aliases are absent. Do not rely on them: they are upstream's business
+  and may disappear with an upstream update.
+
+## Enforced by a check
+
+`scripts/check_capabilities.py` fails when the engine source installs a vendor-private JS
+identifier (`webkit…`, `moz…`, `msSave…`, `attachEvent`), carries a vendor CSS prefix string, or
+grows the number of stubbed standard APIs listed in its table. It runs in CI and in
+`tests/run_all.py`.
