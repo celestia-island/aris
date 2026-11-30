@@ -16208,6 +16208,13 @@ fn make_element_handle(
                             .get(&nid)
                             .map(|snap| snap.id.clone())
                             .unwrap_or_default();
+                        // The snapshot clear is GATED on had_id (round-2 of
+                        // PR #174 mutation (c) measured it inert on the
+                        // PRE-#188 shape; after #188's move_id_index
+                        // refactor it is load-bearing — dropping it reds
+                        // removed_id_stops_resolving_everywhere and
+                        // removing_a_stolen_id_from_both_nodes (goal-round-38
+                        // measurement), so the guard stays.
                         let had_id = !dead_id.is_empty();
                         move_id_index(&mut bb, nid, &dead_id, "");
                         // Un-nested from the "was mapped" guard (round-3 of
@@ -31332,9 +31339,13 @@ mod materialised_node_index_tests {
         );
         assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
         // The parsed tree is html > head + body > (#h, #out): `*` counts
-        // HTML, HEAD, BODY and the two DIVs. Measured, not assumed — the
-        // parser synthesizes the <head>. The appended text node is in
-        // neither collection.
+        // HTML, HEAD, BODY and the two DIVs (the parser synthesizes the
+        // <head>). What this pin actually guards: the out_of text channel
+        // re-filters node_type downstream, so a text nid leaking into
+        // all_element_ids is invisible HERE — the direct guard is the
+        // node_type gate inside register_materialised_node (round-3 of
+        // PR #190, mutation (c): this assertion stays green under it).
+        // Recorded as defence-in-depth documentation, not a live gate.
         assert_eq!(
             out_of(&doc),
             "elems=2 star=5",
