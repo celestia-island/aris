@@ -2736,23 +2736,35 @@ fn populate_props(
         if !already_seeded {
             let mirror = new_array(ctx);
             for &cid in &s.child_ids {
-                // ELEMENT children use the cached handle so
-                // `parent.children[i] === getElementById(...)` holds; text and
-                // comment children keep the lightweight stub (L940, PR #163).
+                // ELEMENT children get FULL handles (L940 stub→handle
+                // migration): `parent.children[i] === getElementById(...)`
+                // now holds for EVERY element child, not just already-cached
+                // ones. Text and comment children keep the lightweight stub.
                 //
-                // Deliberately NO mint in this loop. Minting the child here made
-                // the mirror disagree with the lookups (26 js-lane tests pin the
-                // stub shape — `_data`, `Object.keys` width — and a full handle
-                // is not a stub). Identity comes from the parent hop and the
-                // document installs; children adopt a handle only once it is
-                // already populated elsewhere.
-                let cached_ref = bridge
+                // The old "NO mint in this loop" rule predates PR #163's
+                // two-phase discipline: the mint re-enters
+                // cached_element_handle_inner, whose cache-before-populate
+                // insert + `populating` guard stop the cycle, so the mirror
+                // can no longer disagree with the lookups. The 26 stub-shape
+                // test contracts are updated accordingly.
+                let nt = bridge
                     .borrow()
-                    .element_handle_cache
-                    .borrow()
+                    .node_props
                     .get(&cid)
-                    .cloned();
-                let child_obj = cached_ref.unwrap_or_else(|| make_child_stub(cid, &bridge, ctx));
+                    .map(|n| n.node_type)
+                    .unwrap_or(0);
+                let child_obj = if nt == 1 {
+                    cached_element_handle(cid, &bridge, ctx)
+                        .unwrap_or_else(|_| make_child_stub(cid, &bridge, ctx))
+                } else {
+                    bridge
+                        .borrow()
+                        .element_handle_cache
+                        .borrow()
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| make_child_stub(cid, &bridge, ctx))
+                };
                 let _ = mirror.push(JsValue::from(child_obj), ctx);
             }
             let _ = obj.insert_property(boa_engine::js_string!("_children"), pd(mirror.into()));
@@ -30946,6 +30958,53 @@ mod pending_remove_attr_general_tests {
         assert!(
             id_in_tree,
             "the untouched sibling attribute must still materialise"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stub_to_handle_migration_tests {
+    //! L940 stub→handle migration: an element child must surface as the SAME
+    //! object the lookups return — `children[0] === getElementById(...)` —
+    //! even when the mirror was seeded before the child was ever looked up.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_element_child_mirrors_as_the_shared_handle() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><i id="k"></i><span id="s"></span></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var kids = h.children;
+            var byId = document.getElementById('k');
+            var byTag = kids[0];
+            document.getElementById('out').setText(
+                'ident=' + (byTag === byId) +
+                ' len=' + kids.length +
+                ' tag=' + kids[0].tagName);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ident=true len=2 tag=I",
+            "every element child must be the shared handle, not a per-parent stub"
         );
     }
 }
