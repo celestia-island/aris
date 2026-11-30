@@ -3120,6 +3120,46 @@ fn install_id_accessor(
     );
 }
 
+/// THE membership walk for replaceChild, stated once (L940
+/// mirror_replace_child debt, unblocked by the #181 stub→handle
+/// migration): identity first (live handles), then `_arisId` (seeded
+/// entries). READ-ONLY: a parent with no mirror yields None (the caller
+/// decides reject-vs-splice). Returns the SLOT for in-place splices.
+fn children_slot_of(
+    parent: &boa_engine::JsObject,
+    child: &JsValue,
+    ctx: &mut Context,
+) -> Option<u32> {
+    let arr = parent
+        .get(boa_engine::js_string!("_children"), ctx)
+        .ok()
+        .and_then(|v| v.as_object())?;
+    let len = arr
+        .get(boa_engine::js_string!("length"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .unwrap_or(0.0) as u32;
+    let child_id = read_handle_id(child);
+    (0..len).find_map(|i| {
+        arr.get(i, ctx)
+            .ok()
+            .and_then(|v| v.as_object())
+            .and_then(|entry| {
+                if let Some(co) = child.as_object()
+                    && boa_engine::object::JsObject::equals(&entry, &co)
+                {
+                    return Some(i);
+                }
+                if let Some(cid) = child_id
+                    && read_handle_id(&JsValue::from(entry.clone())) == Some(cid)
+                {
+                    return Some(i);
+                }
+                None
+            })
+    })
+}
+
 /// THE id index rule, stated once (round-3 S2 of PR #168): the old id leaves
 /// the index iff it is non-empty AND still maps to this node; the new id
 /// enters the index iff it is non-empty — an empty `id=""` means "no id" per
@@ -6633,26 +6673,11 @@ fn install_dom_globals(ctx: &mut Context) {
             // with a `before` anchor that is NOT in the mirror appends instead,
             // so a non-child `old` silently grew the list. The element level
             // throws NotFoundError for the same input; match it.
-            let arr = get_or_create_children(&o, ctx);
-            let len = arr.length(ctx).ok().unwrap_or(0) as u32;
-            let old_id = read_handle_id(&old_child);
-            let mut slot: Option<u32> = None;
-            for i in 0..len {
-                if let Ok(v) = arr.at(i, ctx)
-                    && let Some(entry) = v.as_object()
-                {
-                    if JsObject::equals(&entry, &old_obj) {
-                        slot = Some(i);
-                        break;
-                    }
-                    if let Some(oid) = old_id
-                        && read_handle_id(&v) == Some(oid)
-                    {
-                        slot = Some(i);
-                        break;
-                    }
-                }
-            }
+            // The walk lives in `children_slot_of` (L940 mirror_replace_child
+            // debt): this closure needs the SLOT to splice in place, and the
+            // element level needs only the boolean — both read one statement
+            // of the identity-then-`_arisId` rule.
+            let slot = children_slot_of(&o, &old_child, ctx);
             if slot.is_none() {
                 return Err(boa_engine::JsNativeError::typ()
                     .with_message(
@@ -17363,35 +17388,15 @@ fn make_element_handle(
                 // and dropped the write (round-2 S1 — the swap-twice
                 // idiom). `_children` is kept in step by every mirror
                 // mutation, and the handle id comparison uses `_arisId`,
-                // which is stable.
+                // which is stable. The walk itself is `children_slot_of`
+                // (shared with the document level); a parent with no mirror
+                // yields None — "cannot verify" is a REJECT, not a fallback
+                // to the bind-time snapshot (round-3 S1: that fallback made
+                // the mirror path dead code and hid its staleness).
                 let ref_id = read_handle_id(&old_child);
                 let this_id = read_handle_id(&JsValue::from(parent_obj.clone()));
                 if let (Some(rid), Some(tid)) = (ref_id, this_id) {
-                    let old_is_child = match parent_obj
-                        .get(boa_engine::js_string!("_children"), ctx)
-                        .ok()
-                        .and_then(|v| v.as_object())
-                    {
-                        Some(arr) => {
-                            let len = arr
-                                .get(boa_engine::js_string!("length"), ctx)
-                                .ok()
-                                .and_then(|v| v.as_number())
-                                .unwrap_or(0.0) as u32;
-                            (0..len).any(|i| {
-                                arr.get(i, ctx)
-                                    .ok()
-                                    .map(|v| read_handle_id(&v) == Some(rid))
-                                    .unwrap_or(false)
-                            })
-                        }
-                        // No mirror means populate_props never seeded it
-                        // — treat as "cannot verify" and reject, rather
-                        // than falling back to the BIND-TIME snapshot
-                        // (round-3 S1: the fallback made the mirror path
-                        // dead code and hid its staleness).
-                        None => false,
-                    };
+                    let old_is_child = children_slot_of(&parent_obj, &old_child, ctx).is_some();
                     if !old_is_child {
                         return Err(boa_engine::JsNativeError::typ()
                                 .with_message(
