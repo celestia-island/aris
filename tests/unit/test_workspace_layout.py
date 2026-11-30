@@ -35,13 +35,42 @@ def load(path: Path) -> dict:
         return tomllib.load(fh)
 
 
-def path_deps(member_dir: Path, manifest: dict) -> list[Path]:
-    """Resolved `path = ...` dependencies of one package."""
+def dependency_tables(manifest: dict) -> list[dict]:
+    """Every dependency table of one package: plain and `target.'cfg(…)'.` ones."""
+    tables = [manifest.get(table, {}) for table in DEP_TABLES]
+    for target in manifest.get("target", {}).values():
+        if isinstance(target, dict):
+            tables.extend(target.get(table, {}) for table in DEP_TABLES)
+    return [table for table in tables if isinstance(table, dict)]
+
+
+def workspace_deps(manifest: dict) -> dict:
+    """`[workspace.dependencies]` of a workspace manifest."""
+    return manifest.get("workspace", {}).get("dependencies", {})
+
+
+def path_deps(member_dir: Path, manifest: dict, workspace_dir: Path, inherited: dict) -> list[Path]:
+    """Resolved `path = ...` dependencies of one package.
+
+    Includes specs the package inherits from `[workspace.dependencies]`
+    through `x.workspace = true`: cargo resolves those as real edges, so a
+    guard that only reads literal `path = …` lines in member manifests lets a
+    cross-workspace dependency through (found by a surviving mutant in
+    review). Paths in member tables are relative to the member; inherited
+    ones are relative to the workspace root.
+    """
     found = []
-    for table in DEP_TABLES:
-        for spec in manifest.get(table, {}).values():
+    for table in dependency_tables(manifest):
+        for name, spec in table.items():
+            if not isinstance(spec, dict):
+                continue
+            if spec.get("workspace") is True:
+                base = workspace_dir
+                spec = inherited.get(spec.get("package", name), {})
+            else:
+                base = member_dir
             if isinstance(spec, dict) and "path" in spec:
-                found.append((member_dir / spec["path"]).resolve())
+                found.append((base / spec["path"]).resolve())
     return found
 
 
@@ -77,18 +106,36 @@ def check_workspaces() -> None:
 def check_isolation() -> None:
     engine = load(ENGINE_DIR / "Cargo.toml")
     firmware = load(FIRMWARE_DIR / "Cargo.toml")
-    for member in member_dirs(ENGINE_DIR, engine):
-        for dep in path_deps(member, load(member / "Cargo.toml")):
-            if dep.is_relative_to(FIRMWARE_DIR):
-                fail(f"engine crate {member.name} path-depends on the firmware crate at {dep}")
-            if not dep.is_relative_to(ENGINE_DIR):
-                fail(f"engine crate {member.name} path-depends outside the workspace: {dep}")
-    for member in member_dirs(FIRMWARE_DIR, firmware):
-        for dep in path_deps(member, load(member / "Cargo.toml")):
-            if dep.is_relative_to(ENGINE_DIR / "packages"):
-                fail(f"firmware crate {member.name} path-depends on the engine crate at {dep}")
-            if not dep.is_relative_to(FIRMWARE_DIR):
-                fail(f"firmware crate {member.name} path-depends outside its workspace: {dep}")
+    sides = (
+        (ENGINE_DIR, engine, FIRMWARE_DIR, "firmware", "engine"),
+        (FIRMWARE_DIR, firmware, ENGINE_DIR / "packages", "engine", "firmware"),
+    )
+    for workspace_dir, manifest, other_dir, other_label, own_label in sides:
+        inherited = workspace_deps(manifest)
+        # A path entry in `[workspace.dependencies]` is inheritable by every
+        # member, so it counts as an edge of the workspace as a whole.
+        for name, spec in inherited.items():
+            if isinstance(spec, dict) and "path" in spec:
+                dep = (workspace_dir / spec["path"]).resolve()
+                judge(dep, workspace_dir, other_dir, f"{own_label} workspace dependency {name!r}", other_label)
+        # `[patch.<registry>] path = …` overrides a registry crate with a
+        # local one: the other way to re-couple two workspaces without a
+        # dependency-table entry.
+        for registry, patches in manifest.get("patch", {}).items():
+            for patch in patches if isinstance(patches, list) else []:
+                if isinstance(patch, dict) and "path" in patch:
+                    dep = (workspace_dir / patch["path"]).resolve()
+                    judge(dep, workspace_dir, other_dir, f"{own_label} [patch.{registry}] entry", other_label)
+        for member in member_dirs(workspace_dir, manifest):
+            for dep in path_deps(member, load(member / "Cargo.toml"), workspace_dir, inherited):
+                judge(dep, workspace_dir, other_dir, f"{own_label} crate {member.name}", other_label)
+
+
+def judge(dep: Path, workspace_dir: Path, other_dir: Path, subject: str, other_label: str) -> None:
+    if dep.is_relative_to(other_dir):
+        fail(f"{subject} path-depends on the {other_label} side at {dep}")
+    if not dep.is_relative_to(workspace_dir):
+        fail(f"{subject} path-depends outside its own workspace: {dep}")
 
 
 def check_bin_targets() -> None:

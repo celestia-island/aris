@@ -110,7 +110,7 @@ def main():
     # The firmware line is a second Cargo workspace; cover it too.
     results.append(("Firmware Rust unit tests",
         run_test("Firmware Rust unit tests",
-            ["cargo", "test", "--workspace", "--manifest-path", "firmware/Cargo.toml"], 120)))
+            ["cargo", "test", "--locked", "--workspace", "--manifest-path", "firmware/Cargo.toml"], 120)))
 
     # ── Clippy ────────────────────────────────────────────
     results.append(("Clippy lint",
@@ -118,7 +118,7 @@ def main():
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], 60)))
     results.append(("Firmware clippy lint",
         run_test("Firmware clippy",
-            ["cargo", "clippy", "--workspace", "--manifest-path", "firmware/Cargo.toml", "--", "-D", "warnings"], 60)))
+            ["cargo", "clippy", "--locked", "--workspace", "--manifest-path", "firmware/Cargo.toml", "--", "-D", "warnings"], 60)))
 
     # ── Summary ────────────────────────────────────────────
     print()

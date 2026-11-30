@@ -107,7 +107,7 @@ let pixels: Vec<u8> = render_html("<h1>Hello</h1>", 800, 600)?;
 ### 2. Standalone (Desktop Browser)
 Run the `render_window` binary for a full desktop browser window:
 ```bash
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --features "winit js" --bin render_window
 ```
 
 

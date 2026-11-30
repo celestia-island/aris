@@ -10,7 +10,7 @@
 #   python3 scripts/qemu_desktop.py qemu-hmi
 #
 # Architecture:
-#   aris_browser (Blitz + Vello CPU, fbdev backend) → /dev/fb0
+#   kei_fbtest (framebuffer smoke test, no HTML renderer) → /dev/fb0
 #   virtio-gpu exposes /dev/fb0 → QEMU SDL/GTK window
 #
 # Cross-compile target for aarch64:
@@ -47,9 +47,9 @@ entelecheia_server = "ws://entelecheia.local:8443/api/ws"
 [usb_gadget]
 enabled = false
 
-# Local HMI display — Blitz + Vello CPU rendering to /dev/fb0.
-# The aris kiosk binary renders directly to the framebuffer provided
-# by virtio-gpu, no X11/Wayland compositor required.
+# Local HMI display. The `blitz-vello` engine name is historical: today it
+# cross-compiles `kei_fbtest`, a fixed-pattern framebuffer smoke test — not
+# an HTML kiosk. It writes to the framebuffer provided by virtio-gpu.
 [display]
 engine = "blitz-vello"
 resolution = [1280, 800]

@@ -34,7 +34,8 @@ jobs:
       - name: Build firmware
         # Entry points are the Python scripts (the former setup-cross.sh /
         # build.sh were replaced by them). build.py builds aris-core from the
-        # firmware workspace and assembles target/output/<board>/sdcard.img.
+        # firmware workspace; scripts/build_image.py (called by it) writes
+        # output/<board>/sdcard.img.
         run: |
           python3 scripts/setup_cross.py
           python3 scripts/build.py ${{ inputs.board }} --arch ${{ inputs.arch }}
@@ -43,5 +44,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aris-${{ inputs.board }}-${{ inputs.arch }}
-          path: target/output/${{ inputs.board }}/sdcard.img
+          path: output/${{ inputs.board }}/sdcard.img
           if-no-files-found: error

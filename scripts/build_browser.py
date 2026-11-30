@@ -12,11 +12,10 @@ Engines are selected by ``configs/<board>.toml``::
 
 Acquisition strategy per engine:
 
-  * **blitz-vello** (default) — The browser is built as part of
-    ``aris-render`` (Blitz DOM + Vello CPU rasterization). Cross-compile
-    via ``cargo zigbuild --target aarch64-unknown-linux-musl``. No
-    external binary or system library needed; renders directly to
-    ``/dev/fb0`` (virtio-gpu framebuffer).
+  * **blitz-vello** (default; the name is historical) — cross-compiles the
+    ``aris-render`` framebuffer binary ``kei_fbtest`` with cargo zigbuild.
+    It draws a fixed pixel pattern straight to ``/dev/fb0`` (a display-path
+    smoke test); the HTML/CSS renderer is not part of that binary.
   * **webkitgtk** — Install the prebuilt arm64 ``libwebkitgtk`` + ``cogs``
     (or ``epiphany``) packages from Debian/Ubuntu arm64 repos via QEMU user
     emulation. No source compilation. (Legacy; replaced by blitz-vello.)
@@ -191,7 +190,7 @@ def build_cef(arch: str, rootfs: Path) -> bool:
     return False
 
 
-def build_blitz_vello(arch: str, rootfs: Path) -> bool:
+def build_kei_fbtest(arch: str, rootfs: Path) -> bool:
     """Cross-compile the aris framebuffer binary `kei_fbtest` via cargo zigbuild.
 
     Builds ``aris-render`` **without default features** and keeps only the
@@ -211,10 +210,10 @@ def build_blitz_vello(arch: str, rootfs: Path) -> bool:
         "x86_64": "x86_64-unknown-linux-musl",
     }.get(arch)
     if not rust_target:
-        cf.fail(f"  Unsupported arch for blitz-vello: {arch}")
+        cf.fail(f"  Unsupported arch for kei_fbtest: {arch}")
         return False
 
-    cf.step(f"[blitz-vello] 交叉编译 aris framebuffer 二进制 ({rust_target})")
+    cf.step(f"[kei_fbtest] 交叉编译 aris framebuffer 二进制 ({rust_target})")
     cf.info("  kei_fbtest → /dev/fb0 (Frame + FbDevBackend, no renderer)")
 
     r = subprocess.run(
@@ -311,7 +310,7 @@ def main() -> int:
     (rootfs / "usr" / "bin").mkdir(parents=True, exist_ok=True)
 
     builders = {
-        "blitz-vello": build_blitz_vello,
+        "blitz-vello": build_kei_fbtest,
         "webkitgtk": build_webkitgtk,
         "servo": build_servo,
         "cef": build_cef,
