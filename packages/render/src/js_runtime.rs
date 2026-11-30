@@ -10590,24 +10590,11 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
 /// inserting an already-attached child moves it rather than duplicating it
 /// (PR #123, c8 — append used to leave a duplicate).
 fn mirror_slot_of(parent: &JsObject, child: &JsObject, ctx: &mut Context) -> Option<u32> {
-    let arr = get_or_create_children(parent, ctx);
-    let len = arr.length(ctx).ok().unwrap_or(0) as u32;
-    let child_id = read_handle_id(&JsValue::from(child.clone()));
-    for i in 0..len {
-        if let Ok(v) = arr.at(i, ctx)
-            && let Some(o) = v.as_object()
-        {
-            if JsObject::equals(&o, child) {
-                return Some(i);
-            }
-            if let Some(cid) = child_id
-                && read_handle_id(&v) == Some(cid)
-            {
-                return Some(i);
-            }
-        }
-    }
-    None
+    // Preserve the creation side effect: both callers expect the mirror to
+    // exist after this call (the splice paths consume it). The walk itself is
+    // `children_slot_of`'s — stated once, not copied here.
+    get_or_create_children(parent, ctx);
+    children_slot_of(parent, &JsValue::from(child.clone()), ctx)
 }
 
 /// Splice `count` entries out of the mirror at `idx` (no-op if the mirror is
