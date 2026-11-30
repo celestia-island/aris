@@ -37,6 +37,17 @@ DEFAULT_OUT = "scripts/conformance/wpt_results.json"
 FEATURES = ["desktop", "winit", "js"]
 
 
+def positive(text: str) -> int:
+    """Argparse type: a whole number of one or more."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} must be at least 1")
+    return value
+
+
 def git_short(cwd: Path) -> str:
     result = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=cwd, capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else "unknown"
@@ -48,10 +59,14 @@ def runner_path() -> str:
     The path is read from cargo's own message stream, so it is right whatever
     the build-directory layout is.
     """
-    build = subprocess.run(
-        ["cargo", "build", "--locked", "--message-format=json", "-p", "aris-render", "--features", " ".join(FEATURES), "--bin", "wpt_runner"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
+    try:
+        build = subprocess.run(
+            ["cargo", "build", "--locked", "--message-format=json", "-p", "aris-render",
+             "--features", " ".join(FEATURES), "--bin", "wpt_runner"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+    except FileNotFoundError:
+        raise SystemExit("wpt_per_file: cargo not found on PATH") from None
     if build.returncode != 0:
         raise SystemExit(f"wpt_per_file: cargo build failed:\n{build.stderr[-2000:]}")
     for line in build.stdout.splitlines():
@@ -73,7 +88,7 @@ def collect(wpt_dir: Path) -> list[Path]:
     )
 
 
-def run_one(runner: str, wpt_dir: Path, index: int, path: Path, box_root: Path, limit: int) -> dict:
+def run_one(runner: str, wpt_dir: Path, path: Path, box_root: Path, limit: int) -> dict:
     rel = path.relative_to(wpt_dir).as_posix()
     box = box_root / str(threading.get_ident())
     box.mkdir(parents=True, exist_ok=True)
@@ -106,12 +121,15 @@ def run_one(runner: str, wpt_dir: Path, index: int, path: Path, box_root: Path, 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--wpt-dir", default=DEFAULT_DIR, help="directory of WPT tests (default: %(default)s)")
-    parser.add_argument("--limit", type=int, default=60, help="seconds allowed per file (default: %(default)s)")
-    parser.add_argument("--workers", type=int, default=6, help="files run at once (default: %(default)s)")
+    parser.add_argument("--limit", type=positive, default=60, help="seconds allowed per file (default: %(default)s)")
+    parser.add_argument("--workers", type=positive, default=6, help="files run at once (default: %(default)s)")
     parser.add_argument("--out", default=DEFAULT_OUT, help="result file to write (default: %(default)s)")
     args = parser.parse_args()
 
     wpt_dir = (ROOT / args.wpt_dir).resolve()
+    out = ROOT / args.out
+    if not out.parent.is_dir():
+        raise SystemExit(f"wpt_per_file: {out.parent} is not a directory")
     files = collect(wpt_dir)
     if not files:
         raise SystemExit(f"wpt_per_file: no test files under {wpt_dir} — run scripts/fetch_wpt.py first")
@@ -120,7 +138,7 @@ def main() -> int:
     started = time.time()
     with tempfile.TemporaryDirectory(prefix="aris-wpt-per-file-") as box_root:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            results = list(pool.map(lambda item: run_one(runner, wpt_dir, item[0], item[1], Path(box_root), args.limit), enumerate(files)))
+            results = list(pool.map(lambda path: run_one(runner, wpt_dir, path, Path(box_root), args.limit), files))
 
     tests = sum(r["tests"] for r in results)
     passed = sum(r["pass"] for r in results)
@@ -138,7 +156,6 @@ def main() -> int:
         "pass_rate": round(100 * passed / tests) if tests else 0,
         "results": results,
     }
-    out = ROOT / args.out
     out.write_text(json.dumps(data, indent=1) + "\n")
     print(
         f"files={len(results)} tests={tests} pass={data['total_pass']} fail={data['total_fail']} "

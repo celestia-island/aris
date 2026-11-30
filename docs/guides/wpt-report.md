@@ -13,18 +13,18 @@
 
 ## Summary by Category
 
-| Category | Files | Tests | Pass | Fail | Pass Rate |
-|----------|-------|-------|------|------|-----------|
-| abort | 5 | 2 | 0 | 2 | 0% |
-| collections | 12 | 55 | 12 | 43 | 21% |
-| crashtests | 4 | 0 | 0 | 0 | 0% |
-| events | 180 | 483 | 234 | 251 | 48% |
-| lists | 5 | 189 | 176 | 13 | 93% |
-| nodes | 368 | 4185 | 1758 | 2427 | 42% |
-| observable | 1 | 0 | 0 | 0 | 0% |
-| ranges | 74 | 322 | 47 | 275 | 14% |
-| root | 10 | 123 | 114 | 9 | 92% |
-| traversal | 19 | 60 | 4 | 56 | 6% |
+| Category | Files | Tests | Pass | Fail | Timeout | Pass Rate |
+|----------|-------|-------|------|------|---------|-----------|
+| abort | 5 | 2 | 0 | 2 | 0 | 0% |
+| collections | 12 | 55 | 12 | 43 | 0 | 21% |
+| crashtests | 4 | 0 | 0 | 0 | 0 | 0% |
+| events | 180 | 483 | 234 | 251 | 0 | 48% |
+| lists | 5 | 189 | 176 | 13 | 0 | 93% |
+| nodes | 368 | 4185 | 1758 | 2427 | 0 | 42% |
+| observable | 1 | 0 | 0 | 0 | 0 | 0% |
+| ranges | 74 | 322 | 47 | 275 | 0 | 14% |
+| root | 10 | 123 | 114 | 9 | 1 | 92% |
+| traversal | 19 | 60 | 4 | 56 | 0 | 6% |
 
 ## Passing Tests
 

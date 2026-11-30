@@ -2,8 +2,12 @@
 """Generate WPT conformance report from wpt_runner JSON output.
 
 Usage:
-    RUST_LOG="" cargo run -p aris-render --features "desktop winit js" --bin wpt_runner -- tests/wpt/wpt-master/dom > results.json
-    python scripts/conformance/wpt_report.py results.json > docs/guides/wpt-report.md
+    python scripts/conformance/wpt_per_file.py        # writes scripts/conformance/wpt_results.json
+    python scripts/conformance/wpt_report.py scripts/conformance/wpt_results.json > docs/guides/wpt-report.md
+
+The result file is produced by `wpt_per_file.py`: one `wpt_runner` process per
+test file with a time limit, so that a test which never returns is recorded as
+`timeout` instead of losing the whole measurement. `just wpt-dom` runs both.
 """
 
 import json
@@ -64,12 +68,12 @@ def main():
     lines.append("")
 
     lines.append("## Summary by Category\n")
-    lines.append("| Category | Files | Tests | Pass | Fail | Pass Rate |")
-    lines.append("|----------|-------|-------|------|------|-----------|")
+    lines.append("| Category | Files | Tests | Pass | Fail | Timeout | Pass Rate |")
+    lines.append("|----------|-------|-------|------|------|---------|-----------|")
     for cat in sorted(by_dir.keys()):
         d = by_dir[cat]
         r = (d["pass"] * 100 // max(d["tests"], 1)) if d["tests"] > 0 else 0
-        lines.append(f"| {cat} | {d['files']} | {d['tests']} | {d['pass']} | {d['fail']} | {r}% |")
+        lines.append(f"| {cat} | {d['files']} | {d['tests']} | {d['pass']} | {d['fail']} | {d['timeout']} | {r}% |")
     lines.append("")
 
     lines.append("## Passing Tests\n")
