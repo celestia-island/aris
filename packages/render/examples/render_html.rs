@@ -2,36 +2,54 @@
 //!
 //! Usage:
 //!   cargo run -p aris-render --example render_html -- page.html out.ppm
+//!   cargo run -p aris-render --example render_html -- page.html
 //!   cargo run -p aris-render --example render_html        # built-in sample page
 //!
-//! This is the reference use of the engine's one-shot embedding API. It calls
-//! `render_html_with_font`, the plain path (embedded fonts; a renderer panic
-//! aborts the process). `render_html` is the same rendering with
-//! kei-compatibility fallbacks that swallow a renderer panic and return a
-//! placeholder frame instead.
+//! With one argument the page is rendered at 800×600 CSS pixels into
+//! `render_html.ppm` in the working directory; with none, a built-in sample
+//! page is. Any other argument count is a usage error (exit status 2).
+//!
+//! The example calls `render_html_with_font`, the plain embedding path: a
+//! renderer panic aborts the process. It deliberately stays away from
+//! `render_html`, the same rendering with kei-compatibility fallbacks — that
+//! path catches a renderer panic and returns a placeholder frame, and it
+//! honours the `KEI_NO_DOM` escape hatch, which turns the whole rendering off.
+//! A page that sets no background colour renders on black. Logging is not
+//! initialised, so the only output is the result line.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 const SAMPLE: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 body { margin: 0; background: #282c34; color: #61afef; font-family: sans-serif; }
 h1 { padding: 24px; }
 </style></head><body><h1>Hello from aris</h1></body></html>"#;
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let (html, output) = match (args.next(), args.next()) {
-        (None, _) => (SAMPLE.to_string(), "render_html.ppm".to_string()),
-        (Some(input), Some(output)) => match std::fs::read_to_string(&input) {
-            Ok(html) => (html, output),
-            Err(error) => {
-                eprintln!("render_html: cannot read {input}: {error}");
-                std::process::exit(1);
-            }
-        },
-        _ => {
+const USAGE: &str =
+    "usage: cargo run -p aris-render --example render_html -- [page.html] [out.ppm]";
+
+fn read(input: &OsString) -> String {
+    match std::fs::read_to_string(input) {
+        Ok(html) => html,
+        Err(error) => {
             eprintln!(
-                "usage: cargo run -p aris-render --example render_html -- [page.html] [out.ppm]"
+                "render_html: cannot read {}: {error}",
+                input.to_string_lossy()
             );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn main() {
+    // `args_os`: a path that is not valid UTF-8 is reported, not a panic.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (html, output): (String, PathBuf) = match args.as_slice() {
+        [] => (SAMPLE.to_string(), PathBuf::from("render_html.ppm")),
+        [input] => (read(input), PathBuf::from("render_html.ppm")),
+        [input, output] => (read(input), PathBuf::from(output)),
+        _ => {
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     };
@@ -55,9 +73,10 @@ fn main() {
         eprintln!("render_html: cannot create {}: {error}", dir.display());
         std::process::exit(1);
     }
+    let output = output.to_string_lossy().into_owned();
     if let Err(error) = frame.save_ppm(&output) {
         eprintln!("render_html: cannot write {output}: {error}");
         std::process::exit(1);
     }
-    println!("{}x{} -> {}", frame.width, frame.height, output);
+    println!("{}x{} -> {output}", frame.width, frame.height);
 }

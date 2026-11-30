@@ -194,9 +194,7 @@ dev:
 dev-html FILE:
     cargo run -p aris-render --features "desktop winit js" --bin aris_browser -- {{FILE}}
 
-# Render an HTML file to a PPM image (headless: no window, no framebuffer).
-# Without an argument a built-in sample page is rendered. The previous recipe
-# ran render_lagrange without its required `winit js` features.
+# Render an HTML file (or a built-in sample page) to render_html.ppm, headless.
 dev-render FILE="":
     cargo run -p aris-render --example render_html -- {{FILE}}
 
