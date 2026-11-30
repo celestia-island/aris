@@ -1030,10 +1030,17 @@ impl JsRuntime {
             });
             for (pid, nid) in recorded {
                 materialized.insert(pid, nid);
-                self.bridge
-                    .borrow_mut()
-                    .materialized_pending
-                    .insert(pid, nid);
+                // The node exists now, so give the JS-side lookups their
+                // entry for it before the next op (and before the timer turn
+                // / next bind read them). Doing it at the RECORD site covers
+                // every writing arm — appendChild / insertBefore / before /
+                // after / replaceWith — in one place. The snapshot is taken
+                // here, outside the bridge borrow, because a mutator session
+                // still held it would leave the node's children unreadable.
+                let snapshot = node_prop_snapshot(doc, nid);
+                let mut bb = self.bridge.borrow_mut();
+                register_materialised_node(&mut bb, nid, snapshot);
+                bb.materialized_pending.insert(pid, nid);
             }
         }
     }
@@ -1891,81 +1898,93 @@ fn collect_ids(doc: &BaseDocument) -> HashMap<String, u64> {
 /// Snapshot all node properties into a map for JS-side access.
 fn collect_node_props(doc: &BaseDocument) -> HashMap<u64, NodePropSnapshot> {
     let mut r = HashMap::new();
-    for (id, node) in doc.tree().iter() {
-        let tag = node
-            .element_data()
-            .map(|e| {
-                // Debug format: Atom('div' type=inline) or Atom('div' type=static)
-                // Extract the tag name between Atom(' and '
-                let dbg = format!("{:?}", e.name.local);
-                if let Some(rest) = dbg.strip_prefix("Atom('") {
-                    if let Some(end) = rest.find('\'') {
-                        rest[..end].to_uppercase()
-                    } else {
-                        String::new()
-                    }
+    for (id, _) in doc.tree().iter() {
+        if let Some(snap) = node_prop_snapshot(doc, id.as_u64()) {
+            r.insert(id.as_u64(), snap);
+        }
+    }
+    r
+}
+
+/// Snapshot ONE node under exactly the rules [`collect_node_props`] applies,
+/// or `None` when the id no longer resolves in the tree.
+///
+/// The bind snapshots the whole map. A node that a `createElement` pending
+/// materialises during `apply_ops` needs the same entry for itself alone, so
+/// the per-node body lives here and both callers share it — one snapshot
+/// shape, two callers.
+fn node_prop_snapshot(doc: &BaseDocument, node_id: u64) -> Option<NodePropSnapshot> {
+    let id = blitz_traits::NodeId::from_u64(node_id);
+    let node = doc.get_node(id)?;
+    let tag = node
+        .element_data()
+        .map(|e| {
+            // Debug format: Atom('div' type=inline) or Atom('div' type=static)
+            // Extract the tag name between Atom(' and '
+            let dbg = format!("{:?}", e.name.local);
+            if let Some(rest) = dbg.strip_prefix("Atom('") {
+                if let Some(end) = rest.find('\'') {
+                    rest[..end].to_uppercase()
                 } else {
                     String::new()
                 }
-            })
-            .unwrap_or_default();
-        let text = match &node.data {
-            blitz_dom::node::NodeData::Comment { contents } => contents.clone(),
-            _ => node.text_content(),
-        };
-        let id_attr = node.attr(local_name!("id")).unwrap_or("").to_string();
-        let class = node.attr(local_name!("class")).unwrap_or("").to_string();
-        // Comment FIRST: in this blitz version a comment also reports a
-        // `text_data()`, so testing text before comment classified every
-        // comment as text and the serializer's `8` branch never ran
-        // (round-2 S2 of PR #134).
-        let node_type = if matches!(node.data, blitz_dom::node::NodeData::Comment { .. }) {
-            8
-        } else if node.element_data().is_some() {
-            1
-        } else if node.text_data().is_some() {
-            3
-        } else {
-            0
-        };
-        let attrs: Vec<(String, String)> = node
-            .element_data()
-            .map(|e| {
-                e.attrs
-                    .iter()
-                    .map(|a| (a.name.local.to_string(), a.value.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let child_ids: Vec<u64> = node.children.iter().map(|&c| c.as_u64()).collect();
-        let element_child_ids: Vec<u64> = node
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| {
-                doc.get_node(c)
-                    .map(|cn| cn.element_data().is_some())
-                    .unwrap_or(false)
-            })
-            .map(|c| c.as_u64())
-            .collect();
-        let parent_id = node.parent.map(|p| p.as_u64()).unwrap_or(0);
-        r.insert(
-            id.as_u64(),
-            NodePropSnapshot {
-                tag_name: tag,
-                text_content: text,
-                id: id_attr,
-                class_name: class,
-                node_type,
-                attrs,
-                child_ids,
-                element_child_ids,
-                parent_id,
-            },
-        );
-    }
-    r
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let text = match &node.data {
+        blitz_dom::node::NodeData::Comment { contents } => contents.clone(),
+        _ => node.text_content(),
+    };
+    let id_attr = node.attr(local_name!("id")).unwrap_or("").to_string();
+    let class = node.attr(local_name!("class")).unwrap_or("").to_string();
+    // Comment FIRST: in this blitz version a comment also reports a
+    // `text_data()`, so testing text before comment classified every
+    // comment as text and the serializer's `8` branch never ran
+    // (round-2 S2 of PR #134).
+    let node_type = if matches!(node.data, blitz_dom::node::NodeData::Comment { .. }) {
+        8
+    } else if node.element_data().is_some() {
+        1
+    } else if node.text_data().is_some() {
+        3
+    } else {
+        0
+    };
+    let attrs: Vec<(String, String)> = node
+        .element_data()
+        .map(|e| {
+            e.attrs
+                .iter()
+                .map(|a| (a.name.local.to_string(), a.value.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let child_ids: Vec<u64> = node.children.iter().map(|&c| c.as_u64()).collect();
+    let element_child_ids: Vec<u64> = node
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            doc.get_node(c)
+                .map(|cn| cn.element_data().is_some())
+                .unwrap_or(false)
+        })
+        .map(|c| c.as_u64())
+        .collect();
+    let parent_id = node.parent.map(|p| p.as_u64()).unwrap_or(0);
+    Some(NodePropSnapshot {
+        tag_name: tag,
+        text_content: text,
+        id: id_attr,
+        class_name: class,
+        node_type,
+        attrs,
+        child_ids,
+        element_child_ids,
+        parent_id,
+    })
 }
 
 fn collect_query_index(
@@ -3174,6 +3193,61 @@ fn move_id_index(bb: &mut Bridge, nid: u64, old_id: &str, new_id: &str) {
         bb.ids.insert(new_id.to_string(), nid);
         bb.query_by_id.insert(new_id.to_string(), nid);
     }
+}
+
+/// Register a node that `apply_ops` just materialised, so the tag and class
+/// lookups read it in the turn that follows.
+///
+/// The bind freezes `node_props` / `all_element_ids` from the parsed tree, and
+/// every op a page script records is applied AFTER the script returns — so a
+/// node created in that script had no entry until the next bind. Inside that
+/// window the surfaces disagreed: the id lookups answered, while
+/// `querySelector`, `getElementsByTagName` and `getElementsByClassName`
+/// reported nothing, because all four of those shapes FILTER
+/// `all_element_ids` and read `node_props` per id.
+///
+/// Three writes, each with its own reason:
+///
+///  * the `node_props` entry — every lookup reads it, for the tag, the class
+///    and the id alike.
+///  * membership of `all_element_ids` (elements only) — the one document-order
+///    list all four collection shapes filter.
+///  * the `ids` / `query_by_id` pair, through [`move_id_index`].
+///
+/// `query_by_tag` / `query_by_class` are deliberately NOT touched: they are
+/// still populated at bind, but no lookup iterates them any more, so an entry
+/// here would maintain a dead index.
+///
+/// The id pair is REQUIRED even though every id lookup has a `node_props`
+/// fallback — that fallback is exactly why it looked redundant at first. The
+/// write is load-bearing for the OPPOSITE direction: retiring an id is
+/// index-gated, since `move_id_index`'s remove arm only fires when
+/// `ids.get(id) == Some(&nid)`. Leave the entry out and a removed id keeps
+/// answering through the snapshot scan. (Measurement note: on the materialised
+/// -pending shape the retirement arm does not run at all yet — a
+/// `createElement` handle carries `_arisId` 0, so `read_handle_id` returns
+/// `None` and `removeAttribute('id')` never reaches `move_id_index`. That gate
+/// is handle-completion work, out of scope here; this write keeps the index
+/// consistent for the paths that do reach it, and fixes the lookups that
+/// already worked.)
+///
+/// Order: the node lands at the END of `all_element_ids`. Exact for an append,
+/// conventional for an insert — the tree, not this list, decides where the
+/// node finally sits.
+fn register_materialised_node(bb: &mut Bridge, nid: u64, snap: Option<NodePropSnapshot>) {
+    let Some(snap) = snap else {
+        return; // freed between materialisation and this call
+    };
+    let old_id = bb
+        .node_props
+        .get(&nid)
+        .map(|s| s.id.clone())
+        .unwrap_or_default();
+    if snap.node_type == 1 && !bb.all_element_ids.contains(&nid) {
+        bb.all_element_ids.push(nid);
+    }
+    move_id_index(bb, nid, &old_id, &snap.id);
+    bb.node_props.insert(nid, snap);
 }
 
 fn cached_element_handle(
@@ -31124,6 +31198,207 @@ mod stub_to_handle_migration_tests {
             out_of(&doc),
             "ident=true len=2 childNodes=4",
             "every element child must be the shared handle, and the mirror must keep text siblings (childNodes counts them)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod materialised_node_index_tests {
+    //! A node minted by a `createElement` pending is materialised by
+    //! `apply_ops`, which runs AFTER the script that created it returns. The
+    //! bind froze `all_element_ids` / `node_props` beforehand, so the tag and
+    //! class surfaces could not see the node in a LATER turn of the same
+    //! binding — while `getElementById` could, through its third-tier pending
+    //! scan. These pin the window that used to disagree.
+    //!
+    //! WINDOW, named honestly: `apply_ops` runs inside `bind_and_run`, and
+    //! `poll_timers` fires the `setTimeout` callback in the SAME script turn
+    //! the page scheduled it — nothing is applied between the two. So this is
+    //! the second half of ONE run, not a second binding: `setTimeout(fn, 0)`
+    //! + `poll_timers` observes exactly the post-`apply_ops`, pre-rebind state
+    //! (a real browser would put a task boundary there). The next-bind turn is
+    //! pinned separately below, and it was already green.
+    //!
+    //! Scope: the lookups read a snapshot entry plus membership of
+    //! `all_element_ids` (`querySelector` / `getElementsByTagName` /
+    //! `getElementsByClassName` all filter that one list by `node_props`).
+    //! `query_by_tag` / `query_by_class` are not read by any lookup any more,
+    //! so `register_materialised_node` deliberately leaves them alone.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    /// The main window: run 1 appends `<i id="x" class="mark">`; a
+    /// `setTimeout` callback in the same turn must then see it through the
+    /// tag, class and id surfaces at once.
+    #[test]
+    fn a_timer_turn_sees_the_node_materialised_by_the_same_run() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            m.setAttribute('class', 'mark');
+            h.appendChild(m);
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'tag=' + document.getElementsByTagName('i').length +
+                    ' qs=' + (document.querySelector('i') !== null) +
+                    ' qsId=' + (document.querySelector('#x') !== null) +
+                    ' cls=' + document.getElementsByClassName('mark').length +
+                    ' byId=' + (document.getElementById('x') !== null) +
+                    ' attr=' + document.getElementsByTagName('i')[0].textContent);
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(
+            out_of(&doc),
+            "tag=1 qs=true qsId=true cls=1 byId=true attr=",
+            "the timer turn must read the materialised node through every lookup surface"
+        );
+    }
+
+    /// The snapshot entry is real, not just membership: the handle the
+    /// collection hands back must carry the node's own tag/class, and the
+    /// node must be the LAST element in collection order (it was appended).
+    #[test]
+    fn the_timer_turn_collection_hands_back_a_populated_handle() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('span');
+            m.setAttribute('class', 'mark');
+            h.appendChild(m);
+            setTimeout(function () {
+                var found = document.querySelectorAll('span');
+                var last = found[found.length - 1];
+                document.getElementById('out').setText(
+                    'n=' + found.length +
+                    ' tag=' + last.tagName +
+                    ' cls=' + last.className +
+                    ' type=' + last.nodeType);
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(
+            out_of(&doc),
+            "n=1 tag=SPAN cls=mark type=1",
+            "the snapshot entry must feed tagName / className / nodeType to the handle"
+        );
+    }
+
+    /// A materialised TEXT node must not enter the element list: the
+    /// collection surfaces count elements only.
+    #[test]
+    fn a_materialised_text_node_stays_out_of_the_element_list() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            h.appendChild(document.createTextNode('t'));
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'elems=' + document.getElementsByTagName('div').length +
+                    ' star=' + document.querySelectorAll('*').length);
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        // The parsed tree is html > head + body > (#h, #out): `*` counts
+        // HTML, HEAD, BODY and the two DIVs. Measured, not assumed — the
+        // parser synthesizes the <head>. The appended text node is in
+        // neither collection.
+        assert_eq!(
+            out_of(&doc),
+            "elems=2 star=5",
+            "a materialised text node must not be indexed as an element"
+        );
+    }
+
+    /// An EMPTY id must never resolve (the `move_id_index` rule), even though
+    /// the node is now indexed for its tag.
+    #[test]
+    fn a_materialised_node_with_an_empty_id_still_answers_its_tag() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('b');
+            m.setAttribute('id', '');
+            h.appendChild(m);
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'tag=' + document.getElementsByTagName('b').length +
+                    ' empty=' + (document.getElementById('') === null));
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(
+            out_of(&doc),
+            "tag=1 empty=true",
+            "an empty id must stay unresolvable while the tag surface sees the node"
+        );
+    }
+
+    /// The NEXT BIND turn: a fresh bind rebuilds every index from the tree, so
+    /// this was already green — pinned so a regression in the run-time
+    /// registration cannot hide behind it.
+    #[test]
+    fn the_next_bind_sees_the_node_through_every_surface() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText(
+                'tag=' + document.getElementsByTagName('i').length +
+                ' qs=' + (document.querySelector('i') !== null) +
+                ' byId=' + (document.getElementById('x') !== null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "tag=1 qs=true byId=true",
+            "the next bind must rebuild the index from the tree"
         );
     }
 }
