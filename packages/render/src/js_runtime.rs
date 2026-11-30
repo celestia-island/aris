@@ -16135,6 +16135,17 @@ fn make_element_handle(
                         if had_id && let Some(snap) = bb.node_props.get_mut(&nid) {
                             snap.id = String::new();
                         }
+                    } else if let Some(pid) = read_pending(this) {
+                        // PENDING handle: removeAttribute must also strip the
+                        // attribute from the pending tuple — otherwise the
+                        // element materialises WITH the removed attribute and
+                        // `getElementById` resolves the ghost (round-2 F7 of
+                        // PR #170: setAttribute('id') + removeAttribute('id')
+                        // before append left exactly that).
+                        let mut bb = b.borrow_mut();
+                        if let Some(entry) = bb.pending.get_mut(&pid) {
+                            entry.2.retain(|(n, _)| *n != name);
+                        }
                     }
                 } else if name == "style" {
                     // Clear the style OBJECT's cache — writing `style: null` on
@@ -30722,6 +30733,53 @@ mod qs_empty_key_tests {
             out_of(&doc),
             "qs=true qsa=0 scoped=true qsWs=true qsaWs=0 scWs=true",
             "an empty id key must resolve nothing on document.querySelector, querySelectorAll, or scoped queries"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_remove_attr_tests {
+    //! R2 F7 of PR #170: a pending handle's removeAttribute was a silent
+    //! no-op — setAttribute('id') + removeAttribute('id') before append left
+    //! the id in the pending tuple, so the element materialised WITH the
+    //! removed attribute and getElementById resolved the ghost.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn remove_attribute_on_a_pending_handle_strips_the_pending_tuple() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            m.removeAttribute('id');
+            h.appendChild(m);
+            var g = document.getElementById('x');
+            document.getElementById('out').setText('ghost=' + (g !== null));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "ghost=false",
+            "an attribute removed before attach must not survive materialisation"
         );
     }
 }
