@@ -6288,6 +6288,15 @@ fn install_dom_globals(ctx: &mut Context) {
             )),
         );
 
+        // The document is a Node, so it needs the ParentNode methods too —
+        // it had only `append`/`prepend`, and appendChild / insertBefore /
+        // removeChild / remove / replaceChild all threw (L940, PR #161).
+        // INSTALLED FIRST on purpose: add_dom_methods also installs its own
+        // mirror-only `append`/`prepend`, and the bridge-aware ones below
+        // must win. Verified baseline to preserve:
+        // `document.append(createElement("meta"))` -> n=2, lastChild=META.
+        add_dom_methods(&doc_obj, ctx);
+
         // document.append(...nodes) — ParentNode method.
         let doc_append = NativeFunction::from_copy_closure(|this, args, ctx| {
             if let Some(o) = this.as_object() {
@@ -29541,6 +29550,75 @@ mod document_first_last_child_tests {
             out_of(&doc),
             "fc=HTML lc=HTML n=1 same=true keys=0 n2=2 diff=true lc2=META fcT=3 fec=HTML",
             "firstChild/lastChild must be live views over the document mirror, differ once there are two children, return text children, and stay non-enumerable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod document_parent_node_tests {
+    //! L940 (PR #161): the document had only `append`/`prepend`; appendChild,
+    //! insertBefore, removeChild and remove all threw. `replaceChild` still
+    //! does — `add_dom_methods` does not provide it (recorded separately).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_document_has_the_parent_node_methods() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = [];
+            function t(n, f) { try { r.push(n + '=' + f()); } catch (e) { r.push(n + '=threw'); } }
+            // `append` must keep its bridge-aware behaviour (the baseline):
+            // it moved a node and the mirror followed.
+            t('append', function () {
+                document.append(document.createElement('meta'));
+                return document.childNodes.length + '/' + document.lastChild.tagName;
+            });
+            // A STRING argument is what makes the install ORDER load-bearing:
+            // the bridge-aware append turns it into a text node, while
+            // add_dom_methods' mirror-only one silently drops it (round-2 S2
+            // of PR #161 — the ordering was claimed but unpinned).
+            t('appendStr', function () {
+                document.append('S');
+                return document.childNodes.length + '/' + document.lastChild.nodeType + '/' + document.lastChild.textContent;
+            });
+            t('appendChild', function () {
+                document.appendChild(document.createElement('link'));
+                return document.childNodes.length + '/' + document.lastChild.tagName;
+            });
+            t('insertBefore', function () {
+                document.insertBefore(document.createElement('a'), null);
+                return document.childNodes.length + '/' + document.lastChild.tagName;
+            });
+            t('removeChild', function () {
+                document.removeChild(document.lastChild);
+                return document.childNodes.length;
+            });
+            r.push('keys=' + Object.keys(document).length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "append=2/META appendStr=3/3/S appendChild=4/LINK insertBefore=5/A removeChild=4 keys=0",
+            "the document must expose the ParentNode methods, and `append` must keep the bridge-aware path (an element AND a string, which is what pins the install order)"
         );
     }
 }
