@@ -23,6 +23,10 @@ jobs:
       # transitive bump that breaks the png closure must fail here, not at
       # kei's next firmware build.
       - run: cargo check --locked -p aris-render --no-default-features --features png --bin kei_tty
+      # Capability gate: the engine must not grow vendor-private interfaces,
+      # `never` features or new stubs (see scripts/check_capabilities.py).
+      - run: python3 scripts/check_capabilities.py --selftest
+      - run: python3 scripts/check_capabilities.py
 
   clippy:
     runs-on: [self-hosted, linux, x64, local]
