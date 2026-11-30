@@ -3206,18 +3206,30 @@ fn move_id_index(bb: &mut Bridge, nid: u64, old_id: &str, new_id: &str) {
 /// reported nothing, because all four of those shapes FILTER
 /// `all_element_ids` and read `node_props` per id.
 ///
-/// Scope is exactly those two structures, because they are what the surviving
-/// lookups read:
+/// Three writes, each with its own reason:
 ///
-///  * `query_by_tag` / `query_by_class` are NOT touched. They are still
-///    populated at bind, but no lookup iterates them any more, so an entry
-///    here would maintain a dead index.
-///  * `ids` / `query_by_id` are NOT touched either, and that is a measurement,
-///    not an omission: removing that write keeps both id surfaces answering.
-///    `getElementById` falls back to a snapshot scan and `querySelector('#id')`
-///    scans `all_element_ids` for `node_props.id`, so writing the entry would
-///    add no reachable behaviour while changing what `move_id_index`'s remove
-///    arm sees for this node.
+///  * the `node_props` entry — every lookup reads it, for the tag, the class
+///    and the id alike.
+///  * membership of `all_element_ids` (elements only) — the one document-order
+///    list all four collection shapes filter.
+///  * the `ids` / `query_by_id` pair, through [`move_id_index`].
+///
+/// `query_by_tag` / `query_by_class` are deliberately NOT touched: they are
+/// still populated at bind, but no lookup iterates them any more, so an entry
+/// here would maintain a dead index.
+///
+/// The id pair is REQUIRED even though every id lookup has a `node_props`
+/// fallback — that fallback is exactly why it looked redundant at first. The
+/// write is load-bearing for the OPPOSITE direction: retiring an id is
+/// index-gated, since `move_id_index`'s remove arm only fires when
+/// `ids.get(id) == Some(&nid)`. Leave the entry out and a removed id keeps
+/// answering through the snapshot scan. (Measurement note: on the materialised
+/// -pending shape the retirement arm does not run at all yet — a
+/// `createElement` handle carries `_arisId` 0, so `read_handle_id` returns
+/// `None` and `removeAttribute('id')` never reaches `move_id_index`. That gate
+/// is handle-completion work, out of scope here; this write keeps the index
+/// consistent for the paths that do reach it, and fixes the lookups that
+/// already worked.)
 ///
 /// Order: the node lands at the END of `all_element_ids`. Exact for an append,
 /// conventional for an insert — the tree, not this list, decides where the
@@ -3226,9 +3238,15 @@ fn register_materialised_node(bb: &mut Bridge, nid: u64, snap: Option<NodePropSn
     let Some(snap) = snap else {
         return; // freed between materialisation and this call
     };
+    let old_id = bb
+        .node_props
+        .get(&nid)
+        .map(|s| s.id.clone())
+        .unwrap_or_default();
     if snap.node_type == 1 && !bb.all_element_ids.contains(&nid) {
         bb.all_element_ids.push(nid);
     }
+    move_id_index(bb, nid, &old_id, &snap.id);
     bb.node_props.insert(nid, snap);
 }
 
