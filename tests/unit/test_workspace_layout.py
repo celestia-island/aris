@@ -4,11 +4,13 @@
 Pure Python (tomllib only, no cargo invocation). Guards the structural
 contract of the split:
 
-  1. firmware/ is an independent Cargo workspace listing `core` and `abi`;
-  2. the repository-root workspace lists only the engine crates;
-  3. neither workspace path-depends on the other (the split is physical);
-  4. every `[[bin]]` of aris-render points at an existing source file;
-  5. scripts/build.py builds `core` from the firmware workspace.
+  1. firmware/ is an independent Cargo workspace listing `core` and `abi`,
+     and the repository-root workspace lists only engine crates;
+  2. neither workspace path-depends on the other — directly or through
+     inherited, target-specific or `[patch]` entries (the split is physical);
+  3. every `[[bin]]` of aris-render points at a source file inside the crate
+     and only requires declared features;
+  4. scripts/build.py builds `core` from the firmware workspace.
 
 Exit status is non-zero on the first failed check.
 """
@@ -122,10 +124,20 @@ def check_isolation() -> None:
         # local one: the other way to re-couple two workspaces without a
         # dependency-table entry.
         for registry, patches in manifest.get("patch", {}).items():
-            for patch in patches if isinstance(patches, list) else []:
-                if isinstance(patch, dict) and "path" in patch:
+            # Both cargo spellings: `[[patch.crates-io]]` (array of tables) and
+            # the inline `[patch.crates-io] name = { path = … }` (found by a
+            # surviving mutant). Git-sourced patches are not examined: they
+            # cannot name a local workspace directory cargo would accept.
+            if isinstance(patches, list):
+                entries = patches
+            elif isinstance(patches, dict):
+                entries = [dict(spec, name=name) for name, spec in patches.items() if isinstance(spec, dict)]
+            else:
+                entries = []
+            for patch in entries:
+                if "path" in patch:
                     dep = (workspace_dir / patch["path"]).resolve()
-                    judge(dep, workspace_dir, other_dir, f"{own_label} [patch.{registry}] entry", other_label)
+                    judge(dep, workspace_dir, other_dir, f"{own_label} [patch.{registry}] {patch.get('name', '')}".rstrip(), other_label)
         for member in member_dirs(workspace_dir, manifest):
             for dep in path_deps(member, load(member / "Cargo.toml"), workspace_dir, inherited):
                 judge(dep, workspace_dir, other_dir, f"{own_label} crate {member.name}", other_label)
@@ -141,13 +153,25 @@ def judge(dep: Path, workspace_dir: Path, other_dir: Path, subject: str, other_l
 def check_bin_targets() -> None:
     render_dir = ENGINE_DIR / "packages" / "render"
     manifest = load(render_dir / "Cargo.toml")
+    features = set(manifest.get("features", {}))
+    # Optional dependencies double as implicit `dep:<name>` features.
+    features |= {
+        name for name, spec in manifest.get("dependencies", {}).items()
+        if isinstance(spec, dict) and spec.get("optional")
+    }
     bins = manifest.get("bin", [])
     if not bins:
         fail("aris-render declares no [[bin]] targets")
     for bin_target in bins:
-        path = render_dir / bin_target["path"]
+        # Resolve first: an absolute `path` would otherwise escape the crate.
+        path = (render_dir / bin_target["path"]).resolve()
+        if not path.is_relative_to(render_dir.resolve()):
+            fail(f"[[bin]] {bin_target['name']} points outside the crate: {bin_target['path']}")
         if not path.is_file():
             fail(f"[[bin]] {bin_target['name']} points at a missing file: {bin_target['path']}")
+        for feature in bin_target.get("required-features", []):
+            if feature not in features:
+                fail(f"[[bin]] {bin_target['name']} requires undeclared feature {feature!r}")
 
 
 def load_source(name: str, path: Path):

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """QEMU desktop launcher for aris HMI testing.
 
-Boots a Linux kernel + aris rootfs in QEMU with virtio-gpu display,
-launching the HMI kiosk browser (Blitz + Vello CPU, fbdev backend)
-pointed at the evernight dashboard.
+Boots a Linux kernel + an aris rootfs in QEMU with a virtio-gpu display.
+Which display binary the rootfs gets is decided by the board config's
+``[display] engine``; the default engine today ships ``kei_fbtest``, a
+fixed-pattern framebuffer smoke test — nothing in this path renders HTML.
 
 Usage:
     python3 scripts/qemu_desktop.py [board] [--kernel-source linux|kei]
@@ -16,10 +17,8 @@ The script reads the board config from configs/<board>.toml to determine:
   - QEMU machine type and CPU
   - evernight features to compile
 
-The rendering engine is Blitz + Vello CPU rendering directly to /dev/fb0
-via virtio-gpu. No X11/Wayland compositor required. The aris kiosk binary
-(kei_fbtest or similar) runs inside the VM and writes RGBA frames to the
-framebuffer.
+The display binary runs inside the VM and writes to the framebuffer that
+virtio-gpu exposes; no X11/Wayland compositor is involved.
 """
 
 import argparse

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""aris — build or fetch the HMI browser engine for a target board.
+"""aris — build or fetch the display binary for a target board.
 
-Implements the "Chromebook-style local HMI" rendering path. The gateway
-device renders its own dashboard on an attached screen using a browser
-engine, rather than only serving a web page to a host browser.
+Historical "Chromebook-style local HMI" path: the ``[display] engine`` key of
+a board config decides which display binary goes into the rootfs. The only
+implemented engine (``blitz-vello``, a historical name) cross-compiles the
+``kei_fbtest`` framebuffer smoke test; no engine built by this script renders
+HTML today.
 
 Engines are selected by ``configs/<board>.toml``::
 
@@ -23,9 +25,9 @@ Acquisition strategy per engine:
     ``aarch64-unknown-linux-gnu`` target). (Legacy.)
   * **cef** — No official prebuilt aarch64 Linux binary exists.
 
-The resulting browser binary + its runtime libraries are placed in
-``output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` for the rootfs
-assembler to pick up.
+The resulting binary + its runtime libraries are placed in
+``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` for the
+rootfs assembler to pick up.
 
 Usage::
 
@@ -194,12 +196,12 @@ def build_kei_fbtest(arch: str, rootfs: Path) -> bool:
     """Cross-compile the aris framebuffer binary `kei_fbtest` via cargo zigbuild.
 
     Builds ``aris-render`` **without default features** and keeps only the
-    ``kei_fbtest`` binary. That build contains ``Frame`` + ``FbDevBackend`` and
-    none of the HTML/CSS renderer: ``kei_fbtest`` draws a fixed browser-style
-    pixel pattern straight to /dev/fb0 (it is a display-path smoke test, not
-    an HTML kiosk). ``FbDevBackend`` is gated on unix, not on a feature, so
-    no feature has to be requested (an earlier ``fbdev`` feature name here
-    was empty and has been removed).
+    ``kei_fbtest`` binary. That binary links the crate but uses none of the
+    renderer: it writes a fixed browser-style pixel pattern to /dev/fb0 with
+    plain ``libc::write`` calls (a display-path smoke test, not an HTML
+    kiosk), and it ignores the ``--url`` argument the generated init script
+    passes. No feature has to be requested for it (an earlier ``fbdev``
+    feature name here was empty and has been removed).
 
     Prerequisites:
       - cargo-zigbuild installed (cargo install cargo-zigbuild)

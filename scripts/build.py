@@ -170,11 +170,11 @@ def assemble_rootfs(
 
     # aris-core — check CARGO_TARGET_DIR (or /tmp/cargo-target) and the
     # firmware workspace's own target directory.
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ""))
-    if not target_dir or not target_dir.is_absolute():
-        target_dir = FIRMWARE_DIR / "target"
-    core_candidates = [
-        target_dir / rust_target / "release" / "aris-core",
+    env_target = os.environ.get("CARGO_TARGET_DIR", "")
+    core_candidates = []
+    if env_target and Path(env_target).is_absolute():
+        core_candidates.append(Path(env_target) / rust_target / "release" / "aris-core")
+    core_candidates += [
         FIRMWARE_DIR / "target" / rust_target / "release" / "aris-core",
         Path("/tmp/cargo-target") / rust_target / "release" / "aris-core",
     ]

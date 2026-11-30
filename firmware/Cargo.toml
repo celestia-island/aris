@@ -5,8 +5,10 @@
 # This is a SECOND, independent Cargo workspace on purpose. A separate
 # workspace cannot path-depend on the engine crates under packages/, so the
 # engine's dependency and feature graph stays narrow no matter what the
-# firmware needs. There is no Cargo edge in either direction; the firmware
-# build scripts only consume engine *binaries* (see scripts/build_browser.py).
+# firmware needs. There is no Cargo edge in either direction. A board image
+# may additionally ship an engine *binary* (scripts/build_browser.py builds
+# `kei_fbtest` from the engine workspace); that is a build-time convenience,
+# not a dependency of these crates.
 #
 # Build and test from this directory, or pass the manifest explicitly:
 #   cargo check --manifest-path firmware/Cargo.toml --locked
