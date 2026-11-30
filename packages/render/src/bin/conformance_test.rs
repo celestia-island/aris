@@ -367,8 +367,9 @@ fn js_dom_tests() -> Vec<TestResult> {
                 );
                 // NOTE: walk the CHILDREN CHAIN from div#d — `tree().iter()`
                 // covers the whole node arena (including nodes detached by the
-                // replace), so a flat iteration would still see the removed
-                // span and the new node would sort last by id (L940, PR #164).
+                // replace). A flat iteration does not walk the parent chain,
+                // so it still sees the removed span and sorts the new node
+                // last by id (L940, PR #164).
                 // What this asserts is the RENDER-INPUT contract: the children
                 // chain is what the renderer paints and the layout engine
                 // reads — the tree update from the replaceChild ops replay
