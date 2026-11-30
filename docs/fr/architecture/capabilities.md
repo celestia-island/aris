@@ -35,9 +35,9 @@ Les scripts s'exécutent dans Boa face à une passerelle DOM écrite à la main 
 | Requêtes sur le document | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Comprend un seul `#id`, `.class`, nom de balise ou `*`. Les sélecteurs composés et les combinateurs ne correspondent à rien. |
 | Mutation de l'arbre | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Les changements atteignent l'arbre rendu. |
-| Attributs | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Définir un attribut que l'élément **possède déjà** ajoute un second attribut au lieu de remplacer le premier, si bien que l'ancienne valeur continue de l'emporter (observé sur `class` et `id`). |
+| Attributs | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Définir un attribut que l'élément **possède déjà** ajoute un second attribut à côté du premier au lieu de le remplacer (observé sur `class` et `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | L'écriture est visible par les lectures ultérieures de la même exécution de script mais ne change jamais ce qui est rendu. Sur un élément fraîchement créé, un `className` défini avant `appendChild` est perdu. |
-| | `el.id = …` sur un élément déjà dans le document | broken | La nouvelle valeur est stockée comme second attribut `id` ; les recherches continuent de renvoyer l'ancienne. |
+| | `el.id = …` sur un élément déjà dans le document | partial | Les recherches suivent la nouvelle valeur, mais l'arbre rendu conserve l'ancien attribut `id` et en gagne un second. |
 | Texte | `textContent` (lecture et écriture), méthodes `CharacterData` sur `Text` et `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Le côté lecture sérialise l'arbre ; **affecter `innerHTML` ne fait rien.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Les écritures par propriété comme `el.style.color` ne sont pas prises en charge. |
@@ -81,4 +81,4 @@ Les scripts s'exécutent dans Boa face à une passerelle DOM écrite à la main 
 
 ## Vérifié par un contrôle
 
-`scripts/check_capabilities.py` échoue quand le code source du moteur installe un identifiant JS privé de fournisseur (`webkit…`, `moz…`, `msSave…`, `attachEvent`), contient une chaîne de préfixe CSS de fournisseur, ou accroît le nombre d'API standard bouchonnées listées dans sa table. Il tourne en CI et dans `tests/run_all.py`.
+`scripts/check_capabilities.py` échoue quand les sources du moteur contiennent un identifiant JS préfixé par un fournisseur (tout préfixe `webkit` / `moz` / `ms` suivi d'une majuscule, les formes historiques capitalisées, la famille `oCancel`, `attachEvent`) ou un jeton de préfixe CSS de fournisseur (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`), exposent une feature, une dépendance optionnelle ou un module dont le nom figure sur la liste `NEVER` du script (les exemples `never` ci-dessus plus Payment Request), ou installent plus de stubs d'une API standard que sa table `STUB_DEBT` n'en enregistre — cette table ne peut que diminuer. La commande exécute d'abord son propre selftest et est lancée par la CI et par `tests/run_all.py`.

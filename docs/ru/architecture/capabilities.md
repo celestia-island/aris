@@ -35,9 +35,9 @@
 | Запросы к документу | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Понимает одиночный `#id`, `.class`, имя тега или `*`. Составные селекторы и комбинаторы не совпадают ни с чем. |
 | Мутация дерева | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Изменения доходят до отрисованного дерева. |
-| Атрибуты | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Установка атрибута, который у элемента **уже есть**, добавляет второй атрибут вместо замены первого, поэтому старое значение продолжает побеждать (наблюдалось на `class` и `id`). |
+| Атрибуты | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Установка атрибута, который у элемента **уже есть**, добавляет второй атрибут рядом с первым вместо его замены (наблюдается на `class` и `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | Запись видна последующим чтениям в том же прогоне скрипта, но никогда не меняет то, что отрисовано. На только что созданном элементе `className`, заданный до `appendChild`, теряется. |
-| | `el.id = …` на элементе, уже находящемся в документе | broken | Новое значение сохраняется как второй атрибут `id`; поиск продолжает возвращать старое. |
+| | `el.id = …` на элементе, уже находящемся в документе | partial | Поиск следует новому значению, но в отображаемом дереве остаётся старый атрибут `id` и добавляется второй. |
 | Текст | `textContent` (чтение и запись), методы `CharacterData` у `Text` и `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Чтение сериализует дерево; **присваивание в `innerHTML` ничего не делает.** |
 | Стиль | `el.style.cssText`, `setAttribute('style', …)` | works | Запись по отдельным свойствам, например `el.style.color`, не поддерживается. |
@@ -81,4 +81,4 @@
 
 ## Проверяется проверкой
 
-`scripts/check_capabilities.py` падает, когда исходный код движка ставит закрытый идентификатор JS поставщика (`webkit…`, `moz…`, `msSave…`, `attachEvent`), несёт строку CSS-префикса поставщика или увеличивает число стандартных API-заглушек, перечисленных в его таблице. Он запускается в CI и в `tests/run_all.py`.
+`scripts/check_capabilities.py` завершается ошибкой, когда в исходниках движка есть JS-идентификатор с префиксом поставщика (любой префикс `webkit` / `moz` / `ms` перед заглавной буквой, устаревшие формы с заглавной, семейство `oCancel`, `attachEvent`) или токен CSS-префикса поставщика (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`), появляется feature, необязательная зависимость или модуль с именем из списка `NEVER` скрипта (примеры `never` выше плюс Payment Request), или заглушек стандартного API становится больше, чем записано в таблице `STUB_DEBT` — эта таблица может только уменьшаться. Команда сначала выполняет самопроверку и запускается в CI и в `tests/run_all.py`.

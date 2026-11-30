@@ -39,9 +39,9 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 | Document queries | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Understands a single `#id`, `.class`, tag name or `*`. Compound selectors and combinators match nothing. |
 | Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
-| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Setting an attribute the element **already has** appends a second attribute instead of replacing the first, so the old value keeps winning (observed on `class` and `id`). |
+| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Setting an attribute the element **already has** appends a second attribute next to the first instead of replacing it (observed on `class` and `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write is visible to later reads in the same script run but never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost. |
-| | `el.id = …` on an element already in the document | broken | The new value is stored as a second `id` attribute; lookups keep returning the old one. |
+| | `el.id = …` on an element already in the document | partial | Lookups follow the new value, but the rendered tree keeps the old `id` attribute and gains a second one. |
 | Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Per-property writes such as `el.style.color` are not supported. |
@@ -98,7 +98,4 @@ reports the failure back to the document.
 
 ## Enforced by a check
 
-`scripts/check_capabilities.py` fails when the engine source installs a vendor-private JS
-identifier (`webkit…`, `moz…`, `msSave…`, `attachEvent`), carries a vendor CSS prefix string, or
-grows the number of stubbed standard APIs listed in its table. It runs in CI and in
-`tests/run_all.py`.
+`scripts/check_capabilities.py` fails when the engine sources contain a vendor-prefixed JS identifier (any `webkit` / `moz` / `ms` prefix followed by a capital letter, capitalised legacy forms, the `oCancel` family, `attachEvent`) or a vendor CSS prefix token (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`), expose a feature, optional dependency or module whose name is on the script's `NEVER` list (the `never` examples above plus Payment Request), or install more stubs of a standard API than its `STUB_DEBT` table records — that table may only shrink. The command runs its own selftest first and is run by CI and by `tests/run_all.py`.

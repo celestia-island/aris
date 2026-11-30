@@ -35,9 +35,9 @@
 | استعلامات المستند | `getElementById`، `getElementsByTagName`، `getElementsByClassName` | works | |
 | | `querySelector`، `querySelectorAll` | partial | يفهم محدّدًا مفردًا من نوع `#id` أو `.class` أو اسم وسم أو `*`. أما المحدّدات المركّبة والروابط فلا تُطابق شيئًا. |
 | تعديل الشجرة | `createElement`، `createTextNode`، `createComment`، `createDocumentFragment`، `appendChild`، `insertBefore`، `append`، `prepend`، `removeChild`، `replaceChild`، `before`، `after`، `replaceWith` | works | التغييرات تصل إلى الشجرة المعروضة. |
-| السمات | `setAttribute`، `getAttribute`، `removeAttribute`، `hasAttribute` | partial | تعيين سمة **موجودة** أصلًا في العنصر يضيف سمة ثانية بدل استبدال الأولى، فيبقى القديم هو الفائز (لوحظ ذلك في `class` و`id`). |
+| السمات | `setAttribute`، `getAttribute`، `removeAttribute`، `hasAttribute` | partial | تعيين سمة **يمتلكها العنصر أصلًا** يضيف سمة ثانية بجوار الأولى بدلًا من استبدالها (لوحظ على `class` و`id`). |
 | | `el.className = …`، `classList.add` / `remove` / `toggle` | broken | الكتابة مرئية للقراءات اللاحقة في الأمد نفسه من تنفيذ السكربت لكنها لا تغيّر ما يُعرض أبدًا. وعلى عنصر أُنشئ للتوّ، تُفقد قيمة `className` المعيَّنة قبل `appendChild`. |
-| | `el.id = …` على عنصر موجود أصلًا في المستند | broken | تُخزَّن القيمة الجديدة كسمة `id` ثانية؛ وقتب البحث تُظل تعيد القديمة. |
+| | `el.id = …` على عنصر موجود أصلًا في المستند | partial | تتبع عمليات البحث القيمة الجديدة، لكن شجرة العرض تحتفظ بسمة `id` القديمة وتكتسب سمة ثانية. |
 | النص | `textContent` (قراءةً وكتابةً)، وطرق `CharacterData` على `Text` و`Comment` | works | |
 | | `innerHTML`، `outerHTML` | partial | جهة القراءة تُسلسِل الشجرة؛ **والإسناد إلى `innerHTML` لا يفعل شيئًا.** |
 | الأنماط | `el.style.cssText`، `setAttribute('style', …)` | works | الكتابات لكل خاصية على حدة مثل `el.style.color` غير مدعومة. |
@@ -81,4 +81,4 @@
 
 ## يُفرَض بفحص
 
-يفشل `scripts/check_capabilities.py` عندما تثبّت شيفرة المحرّك معرّف JS خاصًّا بمورّد (`webkit…`، `moz…`، `msSave…`، `attachEvent`)، أو تحمل سلسلة بادئة CSS لمورّد، أو تزيد عدد واجهات المعيار المغلفة شكليًا المدرجة في جدوله. ويعمل في CI وفي `tests/run_all.py`.
+يفشل `scripts/check_capabilities.py` عندما تحتوي شيفرة المحرّك على معرّف JS ذي بادئة مورّد (أي بادئة `webkit` / `moz` / `ms` يتبعها حرف كبير، أو الصيغ القديمة التي تبدأ بحرف كبير، أو عائلة `oCancel`، أو `attachEvent`) أو على رمز بادئة CSS لمورّد (`-webkit-`، `-moz-`، `-ms-`، `-o-`، `-khtml-`، `-apple-`)، أو عندما تظهر feature أو تبعية اختيارية أو وحدة اسمها في قائمة `NEVER` بالسكربت (أمثلة `never` أعلاه مع Payment Request)، أو عندما تُثبَّت من بدائل واجهة API القياسية أكثر مما يسجله جدول `STUB_DEBT` — فهذا الجدول لا يمكن إلا أن يتقلص. يُشغَّل الأمر بفحص ذاتي أولًا، وتشغّله CI و`tests/run_all.py`.

@@ -38,9 +38,9 @@
 | 文件查詢 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`。複合選擇器與組合器匹配不到任何東西。 |
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
-| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對元素**已有**的屬性再次設定時，會附加第二個屬性而不是取代第一個，於是舊值繼續勝出（在 `class` 和 `id` 上觀察到）。 |
+| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對元素**已有**的屬性再次設定時，會在第一個旁邊附加第二個屬性而不是取代它（在 `class` 和 `id` 上觀察到）。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 該寫入在同一次腳本執行的後續讀取中可見，但從不改變渲染結果。在剛建立的元素上，`appendChild` 之前設定的 `className` 會遺失。 |
-| | 對已在文件中的元素執行 `el.id = …` | broken | 新值被存為第二個 `id` 屬性；查詢仍回傳舊的那個。 |
+| | 對已在文件中的元素執行 `el.id = …` | partial | 查詢會跟隨新值，但渲染樹上舊的 `id` 屬性仍在，並多出第二個。 |
 | 文字 | `textContent`（讀與寫）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 讀取側會把樹序列化；**給 `innerHTML` 賦值什麼也不作。** |
 | 樣式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支援 `el.style.color` 這類逐項屬性寫入。 |
@@ -92,6 +92,4 @@
 
 ## 由檢查強制執行
 
-當引擎原始碼安裝了廠商私有的 JS 識別碼（`webkit…`、`moz…`、`msSave…`、`attachEvent`）、攜帶了
-廠商 CSS 前綴字串，或使其表中列出的樁化標準 API 數量增加時，`scripts/check_capabilities.py`
-會失敗。它在 CI 與 `tests/run_all.py` 中執行。
+當引擎原始碼中出現帶廠商前綴的 JS 識別碼（任何後接大寫字母的 `webkit` / `moz` / `ms` 前綴、首字母大寫的舊式寫法、`oCancel` 一族、`attachEvent`）或廠商 CSS 前綴記號（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`），暴露出名稱在腳本 `NEVER` 清單上的 feature、可選依賴或模組（即上文 `never` 的例子再加上 Payment Request），或某個標準 API 的樁安裝点多於其 `STUB_DEBT` 表所記——該表只許縮小——時，`scripts/check_capabilities.py` 就會失敗。該命令先跑自身的自檢，並由 CI 和 `tests/run_all.py` 執行。

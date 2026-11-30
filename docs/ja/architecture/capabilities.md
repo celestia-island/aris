@@ -39,9 +39,9 @@
 | ドキュメントクエリ | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、または `*` を理解する。複合セレクタと結合子は何にもマッチしない。 |
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | **すでに持っている**属性を設定すると、最初のものを置き換えるのではなく 2 つ目の属性を追加するため、古い値が依然として勝つ（`class` と `id` で観測されている）。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | **すでに持っている**属性を設定すると、最初のものを置き換えるのではなく、その隣に 2 つ目の属性を追加する（`class` と `id` で観測されている）。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | その書き込みは同じスクリプト実行内の後続の読み取りには見えるが、レンダリングされる内容は決して変わらない。作成直後の要素では、`appendChild` より前に設定した `className` は失われる。 |
-| | すでにドキュメントにある要素に対する `el.id = …` | broken | 新しい値は 2 つ目の `id` 属性として格納され、検索は古い方を返し続ける。 |
+| | すでにドキュメントにある要素に対する `el.id = …` | partial | 検索は新しい値に従いますが、描画されるツリーには古い `id` 属性が残り、2 つ目が加わります。 |
 | テキスト | `textContent`（読み取りと書き込み）、`Text` と `Comment` 上の `CharacterData` メソッド | works | |
 | | `innerHTML`、`outerHTML` | partial | 読み取り側はツリーをシリアライズする。**`innerHTML` への代入は何もしない。** |
 | スタイル | `el.style.cssText`、`setAttribute('style', …)` | works | `el.style.color` のようなプロパティ単位の書き込みはサポートされていない。 |
@@ -98,7 +98,4 @@ HTTP(S) と `file://` の読み込み、テキスト入力、ページ内検索�
 
 ## チェックによる強制
 
-エンジンのソースがベンダー独自の JS 識別子（`webkit…`、`moz…`、`msSave…`、`attachEvent`）を
-導入した場合、ベンダーの CSS プレフィックス文字列を携えた場合、またはその表に列挙されたスタブ化
-済み標準 API の数が増えた場合に、`scripts/check_capabilities.py` は失敗する。これは CI と
-`tests/run_all.py` で実行される。
+エンジンのソースに、ベンダー接頭辞付きの JS 識別子（大文字が続く `webkit` / `moz` / `ms` 接頭辞、先頭大文字の旧式、`oCancel` 系、`attachEvent`）やベンダー CSS 接頭辞トークン（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`）が含まれるとき、スクリプトの `NEVER` リスト（上の `never` の例に Payment Request を加えたもの）に名前がある feature、オプション依存、モジュールが現れるとき、あるいはある標準 API のスタブの設置箇所が `STUB_DEBT` テーブルの記録より多くなったとき（このテーブルは減ることしかできません）、`scripts/check_capabilities.py` は失敗します。このコマンドはまず自己テストを実行し、CI と `tests/run_all.py` から実行されます。

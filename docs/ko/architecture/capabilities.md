@@ -39,9 +39,9 @@
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
-| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 요소가 **이미 가진** 속성을 설정하면 첫 번째 것을 대체하는 대신 두 번째 속성을 덧붙이며, 그래서 옛 값이 계속 이깁니다(`class`와 `id`에서 관찰됨). |
+| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 요소가 **이미 가진** 속성을 설정하면 첫 번째 것을 대체하는 대신 그 옆에 두 번째 속성을 덧붙입니다(`class`와 `id`에서 관찰됨). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 그 쓰기는 같은 스크립트 실행 내의 이후 읽기에는 보이지만 렌더링되는 내용을 결코 바꾸지 않습니다. 방금 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라집니다. |
-| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 새 값이 두 번째 `id` 속성으로 저장되며, 조회는 계속 옛값을 반환합니다. |
+| | 이미 문서에 있는 요소에 대한 `el.id = …` | partial | 조회는 새 값을 따르지만, 렌더링되는 트리에는 이전 `id` 속성이 남고 두 번째 속성이 추가됩니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
 | 스타일 | `el.style.cssText`, `setAttribute('style', …)` | works | `el.style.color` 같은 속성 단위 쓰기는 지원되지 않습니다. |
@@ -98,6 +98,4 @@ HTTP(S)와 `file://` 로딩, 텍스트 입력, 페이지 내 찾기, 확대/축�
 
 ## 검사로 강제됨
 
-엔진 소스가 벤더 전용 JS 식별자(`webkit…`, `moz…`, `msSave…`, `attachEvent`)를 설치하거나,
-벤더 CSS 프리픽스 문자열을 담거나, 표에 나열된 스텁 처리된 표준 API의 수를 늘리면
-`scripts/check_capabilities.py`가 실패합니다. 이것은 CI와 `tests/run_all.py`에서 실행됩니다.
+엔진 소스에 벤더 접두사가 붙은 JS 식별자(대문자가 뒤따르는 `webkit` / `moz` / `ms` 접두사, 첫 글자가 대문자인 옛 형태, `oCancel` 계열, `attachEvent`)나 벤더 CSS 접두사 토큰(`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`)이 있거나, 스크립트의 `NEVER` 목록(위 `never` 예시에 Payment Request를 더한 것)에 이름이 있는 feature, 선택적 의존성, 모듈이 드러나거나, 어떤 표준 API의 스텁 설치 지점이 `STUB_DEBT` 표의 기록보다 많아지면 `scripts/check_capabilities.py`가 실패합니다. 이 표는 줄어들기만 할 수 있습니다. 이 명령은 먼저 자체 셀프테스트를 실행하며 CI와 `tests/run_all.py`에서 실행됩니다.

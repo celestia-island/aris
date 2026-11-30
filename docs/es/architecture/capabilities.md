@@ -35,9 +35,9 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 | Consultas al documento | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Entiende un único `#id`, `.class`, nombre de etiqueta o `*`. Los selectores compuestos y los combinadores no coinciden con nada. |
 | Mutación del árbol | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Los cambios llegan al árbol renderizado. |
-| Atributos | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Establecer un atributo que el elemento **ya tiene** añade un segundo atributo en lugar de reemplazar el primero, así que el valor antiguo sigue imponiéndose (observado en `class` e `id`). |
+| Atributos | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Establecer un atributo que el elemento **ya tiene** añade un segundo atributo junto al primero en lugar de reemplazarlo (observado en `class` e `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | La escritura es visible para lecturas posteriores de la misma ejecución de script pero nunca cambia lo que se renderiza. En un elemento recién creado, un `className` establecido antes de `appendChild` se pierde. |
-| | `el.id = …` en un elemento que ya está en el documento | broken | El nuevo valor se guarda como un segundo atributo `id`; las búsquedas siguen devolviendo el antiguo. |
+| | `el.id = …` en un elemento que ya está en el documento | partial | Las búsquedas siguen el nuevo valor, pero el árbol renderizado conserva el antiguo atributo `id` y gana un segundo. |
 | Texto | `textContent` (lectura y escritura), métodos de `CharacterData` en `Text` y `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | El lado de lectura serializa el árbol; **asignar a `innerHTML` no hace nada.** |
 | Estilo | `el.style.cssText`, `setAttribute('style', …)` | works | Las escrituras por propiedad como `el.style.color` no están soportadas. |
@@ -81,4 +81,4 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 
 ## Verificado por una comprobación
 
-`scripts/check_capabilities.py` falla cuando el código fuente del motor instala un identificador JS privado de fabricante (`webkit…`, `moz…`, `msSave…`, `attachEvent`), contiene una cadena de prefijo CSS de fabricante, o aumenta el número de API estándar stubbed listadas en su tabla. Se ejecuta en CI y en `tests/run_all.py`.
+`scripts/check_capabilities.py` falla cuando las fuentes del motor contienen un identificador JS con prefijo de fabricante (cualquier prefijo `webkit` / `moz` / `ms` seguido de una mayúscula, las formas antiguas capitalizadas, la familia `oCancel`, `attachEvent`) o un token de prefijo CSS de fabricante (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`), exponen una feature, una dependencia opcional o un módulo cuyo nombre está en la lista `NEVER` del script (los ejemplos `never` de arriba más Payment Request), o instalan más stubs de una API estándar de los que registra su tabla `STUB_DEBT`; esa tabla solo puede disminuir. El comando ejecuta primero su propia autocomprobación y lo lanzan CI y `tests/run_all.py`.
