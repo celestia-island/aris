@@ -10656,47 +10656,18 @@ fn insert_into_children(
         // `Op::InsertBefore` DOES reorder the blitz tree; what goes stale is
         // the JS readback (`getElementsByTagName` AND `querySelectorAll`
         // iterate the bind-time `all_element_ids` snapshot) — L940 c9.
-        let ref_id = read_handle_id(&JsValue::from(ref_node.clone()));
-        let mut ref_idx = len;
-        for i in 0..len {
-            if let Ok(v) = arr.at(i, ctx)
-                && let Some(o) = v.as_object()
-            {
-                if JsObject::equals(&o, &ref_node) {
-                    ref_idx = i;
-                    break;
-                }
-                if let Some(rid) = ref_id
-                    && read_handle_id(&v) == Some(rid)
-                {
-                    ref_idx = i;
-                    break;
-                }
-            }
-        }
+        // THE slot walk, stated once (`children_slot_of` — the L940 slot
+        // family consolidation): identity first, then `_arisId`. A miss on
+        // the anchor means APPEND (the len sentinel); a miss on the child
+        // means it is not yet in the mirror (nothing to move).
+        let mut ref_idx =
+            children_slot_of(parent, &JsValue::from(ref_node.clone()), ctx).unwrap_or(len);
         // DOM move semantics (round-2, PR #122): a child already in the
         // mirror is MOVED — remove it from its current slot first (shifting
         // the anchor if the old slot was at or before it), then insert at
         // the anchor. The bare splice used to DUPLICATE the child: on
         // [b, i, u], `insertBefore(i, b)` left [i, b, i, u] (n=4).
-        let child_id = read_handle_id(&JsValue::from(child.clone()));
-        let mut old_idx: Option<u32> = None;
-        for i in 0..len {
-            if let Ok(v) = arr.at(i, ctx)
-                && let Some(o) = v.as_object()
-            {
-                if JsObject::equals(&o, child) {
-                    old_idx = Some(i);
-                    break;
-                }
-                if let Some(cid) = child_id
-                    && read_handle_id(&v) == Some(cid)
-                {
-                    old_idx = Some(i);
-                    break;
-                }
-            }
-        }
+        let old_idx = children_slot_of(parent, &JsValue::from(child.clone()), ctx);
         let splice_fn = arr
             .get(boa_engine::js_string!("splice"), ctx)
             .ok()
