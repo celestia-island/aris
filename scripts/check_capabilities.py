@@ -5,9 +5,10 @@ Fails when the engine grows capabilities it must not carry. Four checks run
 over the engine sources (``packages/*/src/**/*.rs``) and manifests:
 
   vendor-js   a vendor-private JS identifier installed by the engine
-              (``webkit…``, ``moz…``, ``msSave…``, ``attachEvent``);
+              (``webkit…`` / ``moz…`` / ``ms…`` followed by a capital, the
+              few ``o``-prefixed legacy APIs, ``attachEvent``);
   vendor-css  a vendor CSS prefix inside a string literal (``-webkit-``,
-              ``-moz-``, ``-ms-``, ``-o-``);
+              ``-moz-``, ``-ms-``, ``-o-``, ``-khtml-``, ``-apple-``);
   never       a feature or ``pub mod`` named after something the engine will
               not implement (WebGL, WebRTC, WebGPU, Service Workers,
               WebUSB, Web Bluetooth, Payment Request);
@@ -35,13 +36,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "packages"
 
-# Vendor-private names the engine must never install. Standard names such as
-# ``requestAnimationFrame`` or ``fetch`` do not match any of these.
-VENDOR_JS = re.compile(r"\b(?:webkit[A-Z]\w*|moz[A-Z]\w*|ms(?:Save|Start|Abort|Set|Get)\w+|attachEvent)\b")
+# Vendor-private names the engine must never install: an identifier that
+# starts with ``webkit`` / ``moz`` / ``ms`` followed by a capital letter, the
+# few ``o``-prefixed legacy APIs, or ``attachEvent``. Standard names such as
+# ``requestAnimationFrame`` or ``fetch`` do not match.
+VENDOR_JS = re.compile(
+    r"\b(?:(?:webkit|moz|ms)[A-Z]\w*|o(?:Cancel|Request|Matches|Set|Get)[A-Z]\w*|attachEvent)\b"
+)
 # A vendor CSS prefix inside a string literal: the prefix is its own token, so
 # the character before the dash must not be a word character (``theme-o-bar``
 # is not a prefix).
-VENDOR_CSS = re.compile(r"(?<![A-Za-z0-9])-(?:webkit|moz|ms|o)-[a-z]")
+VENDOR_CSS = re.compile(r"(?<![A-Za-z0-9])-(?:webkit|moz|ms|o|khtml|apple)-[a-z]")
 
 # Features and modules the engine will not carry, compared after removing
 # ``-`` and ``_`` and lower-casing.
@@ -78,7 +83,7 @@ STUB_DEBT = {
 
 # The selftest must run exactly this many assertions; a silently skipped check
 # would otherwise leave the count unchanged and pass.
-EXPECTED_SELFTEST_ASSERTIONS = 20
+EXPECTED_SELFTEST_ASSERTIONS = 26
 
 
 def normalise(name: str) -> str:
@@ -112,7 +117,10 @@ def feature_names(manifest_text: str) -> list[str]:
 
 
 def module_names(lib_text: str) -> list[str]:
-    return re.findall(r"^\s*pub\s+(?:mod|use)\s+([A-Za-z_][A-Za-z0-9_]*)", lib_text, re.M)
+    """Names declared with `mod` (public or private) or re-exported with `pub use`."""
+    mods = re.findall(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)", lib_text, re.M)
+    uses = re.findall(r"^\s*pub(?:\([^)]*\))?\s+use\s+([A-Za-z_][A-Za-z0-9_]*)", lib_text, re.M)
+    return mods + uses
 
 
 def check_never(names: list[str], where: str) -> list[str]:
@@ -141,10 +149,14 @@ def selftest() -> int:
     expect(check_vendor_js('js_string!("mozRTCPeerConnection")', "t") != [], "vendor-js flags mozRTCPeerConnection")
     expect(check_vendor_js('js_string!("msSaveBlob")', "t") != [], "vendor-js flags msSaveBlob")
     expect(check_vendor_js('js_string!("requestAnimationFrame"); js_string!("fetch"); js_string!("ms")', "t") == [], "vendor-js ignores standard names")
+    expect(check_vendor_js('js_string!("webkitAudioContext"); js_string!("mozIndexedDB")', "t") != [], "vendor-js flags other webkit / moz names")
+    expect(check_vendor_js('js_string!("msIndexedDB"); js_string!("oCancel")', "t") != [], "vendor-js flags msIndexedDB and oCancel")
+    expect(check_vendor_js('let otag = 1; let ms = 2; let mozila = 3; let message = 4;', "t") == [], "vendor-js ignores near misses")
     # vendor-css
     expect(check_vendor_css('"-webkit-transform"', "t") != [], "vendor-css flags -webkit-")
     expect(check_vendor_css('"-moz-appearance"', "t") != [], "vendor-css flags -moz-")
     expect(check_vendor_css('"transform"; "theme-o-bar"; "sub-ms-token"', "t") == [], "vendor-css ignores ordinary hyphens")
+    expect(check_vendor_css('"-khtml-opacity"; "-apple-system"', "t") != [], "vendor-css flags khtml and apple")
     # never
     expect(check_never(["webgl", "winit"], "t") == ['never       t: feature or module \'webgl\''], "never flags webgl feature")
     expect(check_never(["service-worker", "png"], "t") != [], "never flags service-worker")
@@ -153,6 +165,8 @@ def selftest() -> int:
     expect(check_never(names, "t") != [], "never flags a feature and its dep")
     expect(check_never(["winit", "desktop", "png", "render"], "t") == [], "never ignores engine features")
     expect(check_never(module_names("pub mod canvas;\npub mod webrtc;\nmod inner;\n"), "t") != [], "never flags a pub mod")
+    expect(check_never(module_names("mod webgpu;\n"), "t") != [], "never flags a private mod")
+    expect(check_never(module_names("pub use fbdev::FbDevBackend;\nmod render;\n"), "t") == [], "never ignores ordinary modules")
     # debt
     sample = 'a %s; b %s;' % ('js_string!("fetch")', 'js_string!("fetch")')
     expect(debt_count(sample, "fetch") == 2, "debt_count counts install sites")
