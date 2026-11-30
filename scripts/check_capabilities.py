@@ -10,12 +10,15 @@ over the engine sources (``packages/*/src/**/*.rs``) and manifests:
               ``oCancel`` / ``oRequest…`` / ``oMatches…`` / ``oSet…`` /
               ``oGet…`` family, or ``attachEvent``;
   vendor-css  a vendor CSS prefix followed by a letter (``-webkit-``,
-              ``-moz-``, ``-ms-``, ``-o-``, ``-khtml-``, ``-apple-``) where
+              ``-moz-``, ``-ms-``, ``-o-``, ``-khtml-``, ``-apple-``, in any
+              case) where
               the character before the dash is not alphanumeric;
   never       a feature equal, after removing ``-`` / ``_`` and lower-casing,
               to a name in ``NEVER`` — declared in ``[features]``, named
-              after ``dep:``, or implied by an optional dependency — or a
-              ``mod`` / ``pub use`` name in an engine crate's ``lib.rs``;
+              after ``dep:``, forwarded from a dependency (``dep/feature``),
+              or implied by an optional dependency (its key and, when
+              renamed, its ``package``) — or a ``mod`` name or any segment
+              of a ``pub use`` path in an engine crate's ``lib.rs``;
   debt        more install sites of a stubbed standard API than the
               ``STUB_DEBT`` table records. The table may only shrink: a
               count above the record is a new stub; a count below it means
@@ -57,7 +60,7 @@ VENDOR_JS = re.compile(
 )
 # A vendor CSS prefix: the prefix is its own token, so the character before
 # the dash must not be a word character (``theme-o-bar`` is not a prefix).
-VENDOR_CSS = re.compile(r"(?<![A-Za-z0-9])-(?:webkit|moz|ms|o|khtml|apple)-[a-z]")
+VENDOR_CSS = re.compile(r"(?<![A-Za-z0-9])-(?i:webkit|moz|ms|o|khtml|apple)-[a-z]")
 
 # Features and modules the engine will not carry, compared after removing
 # ``-`` and ``_`` and lower-casing. Abbreviations are not guessed: an engine
@@ -94,10 +97,13 @@ STUB_DEBT = {
 
 # The selftest must run exactly this many assertions; a silently skipped check
 # would otherwise leave the count unchanged and pass.
-EXPECTED_SELFTEST_ASSERTIONS = 37
+EXPECTED_SELFTEST_ASSERTIONS = 42
 
 _MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)", re.M)
-_PUB_USE = re.compile(r"^\s*pub(?:\([^)]*\))?\s+use\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)", re.M)
+_PUB_USE = re.compile(
+    r"^\s*pub(?:\([^)]*\))?\s+use\s+((?:r#)?[A-Za-z_][A-Za-z0-9_]*(?:::(?:r#)?[A-Za-z_][A-Za-z0-9_]*)*)", re.M
+)
+_PATH_SELF = {"self", "crate", "super"}
 
 
 def normalise(name: str) -> str:
@@ -147,16 +153,29 @@ def manifest_feature_names(manifest_text: str) -> list[str]:
     names = list(features)
     for value in features.values():
         for item in value if isinstance(value, list) else []:
-            if isinstance(item, str) and item.startswith("dep:"):
-                names.append(item[4:])
+            if isinstance(item, str):
+                # `dep:x` enables a dependency; `dep/feature` forwards one of its features.
+                name = item[4:] if item.startswith("dep:") else item
+                names.append(name.rsplit("/", 1)[-1])
     for table in dependency_tables(manifest):
-        names += [name for name, spec in table.items() if isinstance(spec, dict) and spec.get("optional")]
+        for name, spec in table.items():
+            if isinstance(spec, dict) and spec.get("optional"):
+                # The implicit feature is named after the key; a renamed
+                # dependency still brings in the package it names.
+                names.append(name)
+                if isinstance(spec.get("package"), str):
+                    names.append(spec["package"])
     return names
 
 
 def module_names(lib_text: str) -> list[str]:
-    """Names declared with `mod` (public or private) or re-exported with `pub use`."""
-    return _MOD.findall(lib_text) + _PUB_USE.findall(lib_text)
+    """Names declared with `mod` (public or private), and every segment of a
+    `pub use` path except `self` / `crate` / `super`."""
+    names = _MOD.findall(lib_text)
+    for path in _PUB_USE.findall(lib_text):
+        names += [segment[2:] if segment.startswith("r#") else segment
+                  for segment in path.split("::") if segment not in _PATH_SELF]
+    return names
 
 
 def check_never(names: list[str], where: str) -> list[str]:
@@ -209,6 +228,7 @@ def selftest() -> int:
     expect(check_vendor_css('"transform"; "theme-o-bar"; "sub-ms-token"', "t") == [], "vendor-css ignores ordinary hyphens")
     expect(check_vendor_css('"-khtml-opacity"; "-apple-system"', "t") != [], "vendor-css flags khtml and apple")
     expect(len(check_vendor_css('"-ms-flex" and "-o-box"', "t")) == 2, "vendor-css reports every match on a line")
+    expect(check_vendor_css('"-WEBKIT-transform"; "-WebKit-box"', "t") != [], "vendor-css ignores the case of the prefix")
     # never
     expect(check_never(["webgl", "winit"], "t") == ['never       t: feature or module \'webgl\''], "never flags webgl feature")
     expect(check_never(["service-worker", "png"], "t") != [], "never flags service-worker")
@@ -227,10 +247,17 @@ def selftest() -> int:
     except ValueError:
         raised = True
     expect(raised, "an unparsable manifest raises")
+    renamed = manifest_feature_names('[dependencies.mut_webrtc]\npackage = "webrtc"\noptional = true\n')
+    expect("mut_webrtc" in renamed and "webrtc" in renamed, "a renamed optional dependency names its package")
+    expect(check_never(renamed, "t") != [], "never flags a renamed optional dependency")
+    forwarded = manifest_feature_names('[features]\ndefault = ["anyrender/webgl", "dep:softbuffer"]\n')
+    expect(check_never(forwarded, "t") != [], "never flags a dependency feature forwarded by name")
     expect(check_never(module_names("pub mod canvas;\npub mod webrtc;\nmod inner;\n"), "t") != [], "never flags a pub mod")
     expect(check_never(module_names("mod webgpu;\n"), "t") != [], "never flags a private mod")
     expect(check_never(module_names("pub(crate) mod r#webrtc;\npub use r#webgpu::x;\n"), "t") != [], "never flags raw identifiers")
     expect(check_never(module_names("pub use fbdev::FbDevBackend;\nmod render;\nuse webgl::thing;\n"), "t") == [], "never ignores ordinary modules and plain use")
+    reexported = module_names("pub use self::webrtc::NativeStream;\npub use crate::r#webgpu::x;\n")
+    expect("webrtc" in reexported and "webgpu" in reexported and not _PATH_SELF & set(reexported), "pub use paths are read past self and crate")
     # debt
     sample = 'a %s; b %s;' % ('js_string!("fetch")', 'js_string!("fetch")')
     expect(debt_count(sample, "fetch") == 2, "debt_count counts install sites")

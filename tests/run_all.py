@@ -63,6 +63,9 @@ def main():
 
     # ── Capability gate ────────────────────────────────────
     # The engine must not grow vendor-private interfaces or new stubs.
+    results.append(("Capability gate selftest",
+        run_test("Capability gate selftest",
+            ["python3", "scripts/check_capabilities.py", "--selftest"], 30)))
     results.append(("Capability gate",
         run_test("Capability gate",
             ["python3", "scripts/check_capabilities.py"], 30)))
