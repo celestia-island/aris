@@ -6296,6 +6296,70 @@ fn install_dom_globals(ctx: &mut Context) {
         // must win. Verified baseline to preserve:
         // `document.append(createElement("meta"))` -> n=2, lastChild=META.
         add_dom_methods(&doc_obj, ctx);
+        // `replaceChild` is not part of add_dom_methods, so the document
+        // lacked it while every other ParentNode method worked (L940, PR
+        // #162). The document surface is mirror-only by design (its `append`
+        // and `appendChild` never touch the tree either), so this needs no
+        // bridge: splice the new node where the old one sits, then drop it.
+        let doc_replace_child = NativeFunction::from_copy_closure(|this, args, ctx| {
+            let new_child = args.first().cloned().unwrap_or(JsValue::null());
+            let old_child = args.get(1).cloned().unwrap_or(JsValue::null());
+            let (Some(o), Some(new_obj), Some(old_obj)) = (
+                this.as_object(),
+                new_child.as_object(),
+                old_child.as_object(),
+            ) else {
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message("Argument is not an object")
+                    .into());
+            };
+            // Membership guard (round-2 S2 of PR #162): `insert_into_children`
+            // with a `before` anchor that is NOT in the mirror appends instead,
+            // so a non-child `old` silently grew the list. The element level
+            // throws NotFoundError for the same input; match it.
+            let arr = get_or_create_children(&o, ctx);
+            let len = arr.length(ctx).ok().unwrap_or(0) as u32;
+            let old_id = read_handle_id(&old_child);
+            let mut slot: Option<u32> = None;
+            for i in 0..len {
+                if let Ok(v) = arr.at(i, ctx)
+                    && let Some(entry) = v.as_object()
+                {
+                    if JsObject::equals(&entry, &old_obj) {
+                        slot = Some(i);
+                        break;
+                    }
+                    if let Some(oid) = old_id
+                        && read_handle_id(&v) == Some(oid)
+                    {
+                        slot = Some(i);
+                        break;
+                    }
+                }
+            }
+            if slot.is_none() {
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message(
+                        "NotFoundError: The node to be replaced is not a child of this node",
+                    )
+                    .into());
+            }
+            // Replacing a node with itself is a spec no-op; doing the splice
+            // would drop the node (round-2 S2 of PR #162).
+            if JsObject::equals(&new_obj, &old_obj) {
+                return Ok(old_child);
+            }
+            insert_into_children(&o, &new_obj, Some(old_obj.clone()), ctx);
+            remove_from_children(&o, &old_obj, ctx);
+            Ok(old_child)
+        });
+        let _ = doc_obj.insert_property(
+            boa_engine::js_string!("replaceChild"),
+            pd(JsValue::from(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), doc_replace_child)
+                    .build(),
+            )),
+        );
 
         // document.append(...nodes) — ParentNode method.
         let doc_append = NativeFunction::from_copy_closure(|this, args, ctx| {
@@ -29619,6 +29683,90 @@ mod document_parent_node_tests {
             out_of(&doc),
             "append=2/META appendStr=3/3/S appendChild=4/LINK insertBefore=5/A removeChild=4 keys=0",
             "the document must expose the ParentNode methods, and `append` must keep the bridge-aware path (an element AND a string, which is what pins the install order)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod document_replace_child_tests {
+    //! L940 (PR #162): `replaceChild` was the last ParentNode method the
+    //! document lacked — `add_dom_methods` does not provide it. The document
+    //! surface is mirror-only by design, so this needs no bridge.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_document_can_replace_a_child() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var r = [];
+            function t(n, f) { try { r.push(n + '=' + f()); } catch (e) { r.push(n + '=threw'); } }
+            // The #161 baseline must not regress:
+            t('append', function () {
+                document.append(document.createElement('meta'));
+                return document.childNodes.length + '/' + document.lastChild.tagName;
+            });
+            t('appendStr', function () {
+                document.append('S');
+                return document.childNodes.length + '/' + document.lastChild.nodeType + '/' + document.lastChild.textContent;
+            });
+            t('replace', function () {
+                document.replaceChild(document.createElement('b'), document.lastChild);
+                return document.childNodes.length + '/' + document.lastChild.tagName;
+            });
+            t('replaceFirst', function () {
+                document.replaceChild(document.createElement('u'), document.firstChild);
+                return document.children.length + '/' + document.children[0].tagName;
+            });
+            // The RETURN VALUE must be the old child (round-2 S1 of PR #162:
+            // nothing bound it, so returning the new child passed).
+            t('ret', function () {
+                var before = document.lastChild;
+                var ret = document.replaceChild(document.createElement('i'), before);
+                return (ret === before) + '/' + document.lastChild.tagName;
+            });
+            // The argument contract: null/undefined, missing args, and a
+            // non-child old must all throw (round-2 S2 of PR #162).
+            t('nullNew', function () { try { document.replaceChild(null, document.lastChild); return 'no-throw'; } catch (e) { return 'threw'; } });
+            t('nullOld', function () { try { document.replaceChild(document.createElement('q'), null); return 'no-throw'; } catch (e) { return 'threw'; } });
+            t('zeroArgs', function () { try { document.replaceChild(); return 'no-throw'; } catch (e) { return 'threw'; } });
+            t('nonChild', function () {
+                var far = document.createElement('far');
+                var n0 = document.childNodes.length;
+                try { document.replaceChild(document.createElement('s'), far); return 'no-throw/' + (document.childNodes.length - n0); }
+                catch (e) { return 'threw/' + (document.childNodes.length - n0); }
+            });
+            // Replacing a node with itself is a no-op, not a delete.
+            t('self', function () {
+                var n0 = document.childNodes.length;
+                document.replaceChild(document.lastChild, document.lastChild);
+                return (document.childNodes.length === n0);
+            });
+            r.push('keys=' + Object.keys(document).length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "append=2/META appendStr=3/3/S replace=3/B replaceFirst=3/U ret=true/I nullNew=threw nullOld=threw zeroArgs=threw nonChild=threw/0 self=true keys=0",
+            "replaceChild must splice in place at both edges, and the #161 baseline must hold"
         );
     }
 }
