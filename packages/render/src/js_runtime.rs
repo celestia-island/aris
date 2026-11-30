@@ -30173,12 +30173,18 @@ mod mutual_containment_tests {
             var r = ['a=' + a.childNodes.length + ' b=' + b.childNodes.length];
             document.getElementById('d').appendChild(a);
             r.push('d=' + document.getElementById('d').childNodes.length);
+            // ORDER, not just counts: the surviving fragment sits at index 1
+            // and the element at index 0. A length-only assertion cannot see
+            // that swap (round-3 mutation d of PR #166 survived it).
+            r.push('bKids=' + Array.prototype.map.call(b.childNodes, function (n) {
+                return n.nodeType === 11 ? 'frag' : n.nodeName;
+            }).join(','));
             document.getElementById('out').setText(r.join(' '));
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "a=1 b=2 d=2",
+            "a=1 b=2 d=2 bKids=U,frag",
             "mutually containing fragments must terminate, and the already-expanded one stays a leaf"
         );
     }
