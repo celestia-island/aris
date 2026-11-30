@@ -12389,6 +12389,14 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
     let get_by_id = NativeFunction::from_copy_closure_with_captures(
         |_this, args, b, ctx| {
             let id = arg_string(args, 0);
+            // An EMPTY `id` means "no id" per the DOM: the live fallback scan
+            // (node_props, a HashMap) would resolve whichever id-less node the
+            // iteration order happens to yield first — a nondeterministic
+            // ghost (the 7/40 flake in `an_empty_id_never_resolves`, round-2
+            // F5 of PR #170). Early-out BEFORE any lookup.
+            if id.is_empty() {
+                return Ok(JsValue::null());
+            }
             let nid = b.borrow().ids.get(&id).copied();
             match nid {
                 Some(nid) => Ok(cached_element_handle(nid, b, ctx)?.into()),
@@ -30606,6 +30614,52 @@ mod remove_attribute_ownership_tests {
             out_of(&doc),
             "ghost=false",
             "after both nodes removed the attribute, no element may still resolve by it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod empty_key_lookup_tests {
+    //! R2 F6 of PR #170: `getElementById("")` resolved a foreign id-less node
+    //! (BODY/HTML/B — nondeterministic HashMap order) because the live
+    //! fallback scan matched any node whose snapshot id is "". An empty key
+    //! now early-outs to null before any lookup.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_empty_key_lookup_is_always_null() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><b>k</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            h.id = '';
+            var a = document.getElementById('');
+            var b = document.getElementById('');
+            document.getElementById('out').setText(
+                'first=' + (a === null) + ' stable=' + (a === b));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "first=true stable=true",
+            "getElementById('') must be null, deterministically"
         );
     }
 }
