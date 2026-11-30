@@ -16086,6 +16086,18 @@ fn make_element_handle(
                         );
                     }
                 }
+                // PENDING handle: strip the attribute from the pending tuple
+                // for ANY name — the tuple is what materialisation consumes,
+                // and a name left in it materialises WITH the removed
+                // attribute (removing "class" used to leave the class in the
+                // tree while the JS mirror said it was gone — goal-round-28,
+                // the general form of round-2 F7 of PR #170).
+                if let Some(pid) = read_pending(this) {
+                    let mut bb = b.borrow_mut();
+                    if let Some(entry) = bb.pending.get_mut(&pid) {
+                        entry.2.retain(|(n, _)| *n != name);
+                    }
+                }
                 // Clear direct property and special properties.
                 let pd_clear = |v: JsValue| {
                     boa_engine::property::PropertyDescriptor::builder()
@@ -16134,17 +16146,6 @@ fn make_element_handle(
                         // alive through the live fallback scans.
                         if had_id && let Some(snap) = bb.node_props.get_mut(&nid) {
                             snap.id = String::new();
-                        }
-                    } else if let Some(pid) = read_pending(this) {
-                        // PENDING handle: removeAttribute must also strip the
-                        // attribute from the pending tuple — otherwise the
-                        // element materialises WITH the removed attribute and
-                        // `getElementById` resolves the ghost (round-2 F7 of
-                        // PR #170: setAttribute('id') + removeAttribute('id')
-                        // before append left exactly that).
-                        let mut bb = b.borrow_mut();
-                        if let Some(entry) = bb.pending.get_mut(&pid) {
-                            entry.2.retain(|(n, _)| *n != name);
                         }
                     }
                 } else if name == "style" {
@@ -30896,6 +30897,55 @@ mod selector_surface_hardening_tests {
             out_of(&doc),
             "scoped=true inScope=1",
             "the whitespace-id element is IN scope, so a null scoped query proves rejection"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pending_remove_attr_general_tests {
+    //! The general form of round-2 F7 of PR #170 (goal-round-28): the
+    //! removeAttribute pending strip used to exist ONLY inside the
+    //! `name == "id"` branch — removing ANY OTHER attribute left it in the
+    //! pending tuple, so the element materialised WITH the removed attribute
+    //! (JS mirror said it was gone; the TREE/render input disagreed).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    #[test]
+    fn removing_a_non_id_attribute_on_a_pending_handle_keeps_the_tree_consistent() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            m.setAttribute('class', 'cls');
+            m.removeAttribute('class');
+            h.appendChild(m);
+        "#,
+        );
+        let class_in_tree = doc
+            .tree()
+            .iter()
+            .any(|(_, n)| n.attr(blitz_dom::local_name!("class")) == Some("cls"));
+        let id_in_tree = doc
+            .tree()
+            .iter()
+            .any(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("x"));
+        assert!(
+            !class_in_tree,
+            "a removed non-id attribute must not survive in the render input"
+        );
+        assert!(
+            id_in_tree,
+            "the untouched sibling attribute must still materialise"
         );
     }
 }
