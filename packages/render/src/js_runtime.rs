@@ -16208,13 +16208,15 @@ fn make_element_handle(
                             .get(&nid)
                             .map(|snap| snap.id.clone())
                             .unwrap_or_default();
-                        // The snapshot clear is GATED on had_id (round-2 of
-                        // PR #174 mutation (c) measured it inert on the
-                        // PRE-#188 shape; after #188's move_id_index
-                        // refactor it is load-bearing — dropping it reds
-                        // removed_id_stops_resolving_everywhere and
-                        // removing_a_stolen_id_from_both_nodes (goal-round-38
-                        // measurement), so the guard stays.
+                        // The snapshot clear is KEPT deliberately (R2 of
+                        // PR #191: dropping the guard leaves the whole lane
+                        // green — on the current removeAttribute path the
+                        // guard is inert in both arms: a non-empty dead_id
+                        // satisfies had_id, so both forms clear identically,
+                        // and an empty dead_id makes the clear a no-op).
+                        // It documents the intent: retire the index only
+                        // when this node actually owned the id (the rule
+                        // stated in move_id_index, from PR #169).
                         let had_id = !dead_id.is_empty();
                         move_id_index(&mut bb, nid, &dead_id, "");
                         // Un-nested from the "was mapped" guard (round-3 of
