@@ -10646,8 +10646,9 @@ fn remove_from_children(parent: &JsObject, child: &JsObject, ctx: &mut Context) 
 /// inserting an already-attached child moves it rather than duplicating it
 /// (PR #123, c8 — append used to leave a duplicate).
 fn mirror_slot_of(parent: &JsObject, child: &JsObject, ctx: &mut Context) -> Option<u32> {
-    // Preserve the creation side effect: both callers expect the mirror to
-    // exist after this call (the splice paths consume it). The walk itself is
+    // Preserve the creation side effect: the sole caller
+    // (insert_into_children) expects the mirror to exist after this call
+    // (the splice paths consume it). The walk itself is
     // `children_slot_of`'s — stated once, not copied here.
     get_or_create_children(parent, ctx);
     children_slot_of(parent, &JsValue::from(child.clone()), ctx)
