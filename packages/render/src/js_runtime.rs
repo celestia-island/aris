@@ -30757,6 +30757,39 @@ mod pending_remove_attr_tests {
             .unwrap_or_default()
     }
 
+    /// TREE-side pin (goal-round-26): the JS mirror cannot see the stale
+    /// tuple for non-id attributes (getAttribute reads the rebuilt mirror),
+    /// but the MATERIALISED element carries the pending attrs — a clear()
+    /// shaped regression strips the surviving sibling's class from the
+    /// render input. Read the blitz tree directly.
+    #[test]
+    fn the_materialised_element_keeps_the_surviving_sibling_in_the_tree() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            m.setAttribute('class', 'cls');
+            m.removeAttribute('id');
+            h.appendChild(m);
+        "#,
+        );
+        let kept = doc
+            .tree()
+            .iter()
+            .any(|(_, n)| n.attr(blitz_dom::local_name!("class")) == Some("cls"));
+        assert!(
+            kept,
+            "the materialised element must carry the surviving sibling's class in the TREE (render input)"
+        );
+    }
+
     #[test]
     fn remove_attribute_on_a_pending_handle_strips_the_pending_tuple() {
         let mut doc = HtmlDocument::from_html(
