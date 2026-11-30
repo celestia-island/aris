@@ -1,0 +1,97 @@
+# 能力表面
+
+引擎如今实现了哪些 Web 能力、哪些只是伪造的、哪些则永远不会承载。每一行都描述当前的
+`master`，并且可以对着源码核对。本页由人工维护，而脚本桥接每天都在变化：当某一行与代码
+不一致时，以代码为准——请开一个 issue，附上能显示该问题的命令。
+
+## 策略
+
+| 状态 | 含义 | 示例 |
+|---|---|---|
+| **works** | 已实现，并且在引擎所处理的场景中符合标准的规定。 | HTML 解析、CSS 级联与布局、树变更、事件 |
+| **partial** | 已实现，但覆盖范围比标准更窄。 | 带复合选择器的 `querySelector` |
+| **stub** | 在脚本中存在，使页面不至于抛错，但它并不做标准规定的事。这些都被排上了移除日程：目标是“除非注册了宿主 provider，否则缺失”。 | `fetch`、`WebSocket`、`localStorage` |
+| **absent** | 完全未定义；脚本得到的是 `ReferenceError`。 | `XMLHttpRequest`、`Worker`、`URL` |
+| **provider**（计划中） | 引擎只定义一个 trait；由应用注册实现，只有在那之后脚本才能看到该 API。 | 网络、存储、设备访问 |
+| **never** | 在任何状态下都不会在引擎中实现。应用改为编写原生代码。 | Service Workers、WebRTC、WebGL / WebGPU、Web Bluetooth / WebUSB、厂商私有接口 |
+
+## 渲染
+
+| 能力 | 状态 | 备注 |
+|---|---|---|
+| HTML 解析 | works | html5ever，经由 Blitz 的 crate。 |
+| CSS 级联、布局、文本、光栅化 | works | stylo、taffy、parley、Vello CPU —— 全部为 Rust，全部经由 Blitz 接入。仅限 CPU 光栅化；没有 GPU 路径。 |
+| 怪异模式 | never | 引擎始终运行在无怪异模式（no-quirks mode）下。 |
+| SVG 内容 | works | 由 `offline_svg_test` 演练。 |
+| `<img>` 中的光栅图像 | — | 本仓库的任何测试都未覆盖；本页不作任何断言。 |
+| 来自脚本的 Canvas 2D | partial | `fillRect`、`strokeRect`、`clearRect` 和 `fillStyle`。从脚本无法触达其他任何东西：没有路径、变换或 `strokeStyle`。 |
+| WebGL / WebGPU | never | `getContext('webgl')` 目前返回一个方法什么也不做的桩。 |
+| 硬件加速 3D | never | 同上。 |
+
+## 脚本桥接（`js` 特性）
+
+脚本在 Boa 中运行，对面是手写的 DOM 桥接：JS 对象镜像真实的树，改动随后被回放到树上。
+下面这些缺口的根源就在这面镜子里。
+
+| 领域 | API | 状态 | 备注 |
+|---|---|---|---|
+| 文档查询 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
+| | `querySelector`、`querySelectorAll` | partial | 能识别单个 `#id`、`.class`、标签名或 `*`。复合选择器与组合器匹配不到任何东西。 |
+| 树变更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改动会到达渲染后的树。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对元素**已有**的属性再次设置时，会追加第二个属性而不是替换第一个，于是旧值继续胜出（在 `class` 和 `id` 上观察到）。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 该写入在同一次脚本运行的后续读取中可见，但从不改变渲染结果。在刚创建的元素上，`appendChild` 之前设置的 `className` 会丢失。 |
+| | 对已在文档中的元素执行 `el.id = …` | broken | 新值被存为第二个 `id` 属性；查找仍返回旧的那个。 |
+| 文本 | `textContent`（读与写）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
+| | `innerHTML`、`outerHTML` | partial | 读取侧会把树序列化；**给 `innerHTML` 赋值什么也不做。** |
+| 样式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支持 `el.style.color` 这类按属性逐项写入。 |
+| 事件 | `Event`、`CustomEvent`、`EventTarget`、`addEventListener`（捕获与冒泡，每种类型可多个处理器）、`dispatchEvent`、`stopPropagation`、`preventDefault` | works | 演示浏览器把指针和键盘事件送入文档。 |
+| 定时器 | `setTimeout`、`setInterval` | partial | 回调在宿主泵动运行时时执行。**没有 `clearTimeout` 或 `clearInterval`**。 |
+| | `requestAnimationFrame` | stub | 以时间戳 `0` 同步调用其回调。请求下一帧的回调会无休止地递归。 |
+| | `performance.now()` | stub | 恒为 `0`。 |
+| 控制台 | `console.log` / `info` / `warn` / `error` | works | 转发到日志。 |
+| 网络 | `fetch`、`WebSocket` | stub | `fetch` 返回一个同步解析的对象，其 `status: 0`、正文为空，且什么也没发送；`new WebSocket(…)` 求值为 `undefined`。 |
+| 存储 | `localStorage`、`sessionStorage`、`indexedDB` | stub | 每个存储方法都返回 `null`；什么也不会被存储。 |
+| 设备与媒体 | `navigator.mediaDevices.getUserMedia`、`navigator.serviceWorker` | stub | 空操作。 |
+| 观察器 | `ResizeObserver`、`IntersectionObserver`、`MutationObserver` | stub | 回调从不触发（`MutationObserver` 只比较类名字符串）。 |
+| 杂项 | `crypto`、`BroadcastChannel`、`RTCPeerConnection` | stub | `crypto.getRandomValues` 不填充缓冲区；其余什么也不做。 |
+| 未定义 | `XMLHttpRequest`、`Worker`、`matchMedia`、`history`、`getComputedStyle`、`URL`、`URLSearchParams`、`Blob`、`File`、`FileReader`、`TextEncoder`、`TextDecoder`、`btoa`、`atob` | absent | |
+
+## 嵌入与宿主 API
+
+| 能力 | 状态 | 备注 |
+|---|---|---|
+| 一次性渲染 | works | `aris_render::render_html(html, &RenderConfig)` 返回一个 RGBA `Frame`；`Frame::save_ppm` 写出 PPM。`render_html` 示例是参考用法。 |
+| 帧缓冲输出 | works | `FbDevBackend::present` 把一个 `Frame` 写入 `/dev/fb0`。 |
+| 带宿主注入输入的长生命周期文档 | planned | 目前只有演示浏览器外壳跨帧持有一个文档。 |
+| provider 注册表（由应用注册的能力） | planned | 在它出现之前，上面的桩会保留，而 **never** 中的一切就是纯粹缺失。 |
+
+## 组件宿主（WIT）
+
+| 能力 | 状态 | 备注 |
+|---|---|---|
+| 运行一次 `wasm32-wasip2` 组件并光栅化其 HTML | works | `aris-wasm`，经由 `tairitsu-ssr`。 |
+| 把事件回传给组件 | planned | |
+
+## 演示浏览器外壳
+
+`aris_browser` 是参考外壳，不是产品：地址栏、标签页、后退 / 前进 / 重新加载、HTTP(S) 与
+`file://` 加载、文本输入、页内查找、缩放、上下文菜单、状态栏、会话恢复。其网络、cookie 和会话
+存储属于外壳。一个已知缺陷：当 `<head>` 中的样式表加载失败时，页面会一直空白，因为外壳从不把
+失败回报给文档。
+
+## CSS 兼容性
+
+- **由上游决定。** ARIS 不添加自己的任何兼容层——没有前缀处理，没有怪异模式。能解析什么，就
+  是 stylo 的 servo 构建（经 Blitz 的 crate 分发）接受什么。
+- **不在该构建中的遗留特性**：怪异模式；旧的 `-webkit-box` flexbox 模型；`-webkit-line-clamp`；
+  `@-webkit-keyframes`；`-webkit-text-size-adjust`；`-webkit-font-smoothing`；旧的
+  `image-rendering` 取值。依赖它们的页面会失去那部分样式——这是设计使然。
+- **仍能解析的厂商前缀别名**：stylo 的 servo 构建携带一组别名（`-webkit-*`、`-moz-*`，以及
+  少数无前缀的旧名称如 `word-wrap`）。每个别名与对应的标准属性共享其偏好设置，因此两者无法
+  分别关闭，ARIS 也不会假装这些别名不存在。不要依赖它们：它们是上游的事，可能随上游更新而消失。
+
+## 由检查强制执行
+
+当引擎源码安装了厂商私有的 JS 标识符（`webkit…`、`moz…`、`msSave…`、`attachEvent`）、携带了
+厂商 CSS 前缀字符串，或使其表中列出的桩化标准 API 数量增加时，`scripts/check_capabilities.py`
+会失败。它在 CI 与 `tests/run_all.py` 中运行。
