@@ -30975,10 +30975,11 @@ mod pending_attr_case_and_identity_tests {
     //! on both ends (the setter and the remover lowercase their argument), so
     //! a mixed-case `setAttribute('Class', 'cls')` + `removeAttribute('class')`
     //! pair must strip the tuple entry by its lowercased name and leave the
-    //! sibling `id` alone. Both readings recorded for F7 (class surviving the
-    //! removal, or the `id` being stripped) were ARTIFACTS of reading the
-    //! `attributes` NamedNodeMap mid-sequence: the tuple and the tree are
-    //! correct at every step.
+    //! sibling `id` alone. The mid-sequence divergence the F7 probes saw was
+    //! REAL on the JS-attribute surface (the NamedNodeMap read suppressed
+    //! state mid-sequence); the tuple and the tree were correct at every
+    //! step and the surfaces converge after materialisation. The readings
+    //! disagreed, but they were not probe artifacts.
     //!
     //! Why all three exist: an INVERTED `entry.2.retain(...)` (the mutation (b)
     //! of #177 that the round-3 suite could not see) turns every test in this
@@ -31037,7 +31038,7 @@ mod pending_attr_case_and_identity_tests {
             .tree()
             .iter()
             .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("x"))
-            .map(|(_, n)| n.clone());
+            .map(|(_, n)| n);
         let node = match node {
             Some(n) => n,
             None => panic!("the element with the surviving id must materialise"),
