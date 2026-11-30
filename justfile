@@ -194,8 +194,9 @@ dev:
 dev-html FILE:
     cargo run -p aris-render --features "desktop winit js" --bin aris_browser -- {{FILE}}
 
-dev-render:
-    cargo run -p aris-render --bin render_lagrange -- tests/fixtures/lagrange_index.html
+# Render an HTML file (or a built-in sample page) to render_html.ppm, headless.
+dev-render FILE="":
+    cargo run -p aris-render --example render_html -- {{FILE}}
 
 dev-wasm:
     cargo run -p aris-wasm --bin render_wasm -- tests/fixtures/tairitsu_website.wasm

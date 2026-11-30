@@ -48,3 +48,6 @@ packages/js/target/
 
 # Accidental doubled test dir (from running create_fixtures.sh with a relative arg)
 tests/tests/
+
+# Default output of `cargo run -p aris-render --example render_html` / `just dev-render`.
+/render_html.ppm
