@@ -2652,6 +2652,13 @@ fn populate_props(
     // the exact symptom this PR fixes for setAttribute. Seeding the cache
     // also gives parsed style attributes a cssText readback.
     for (k, v) in &s.attrs {
+        if k == "id" {
+            // `id` is the make_element_handle accessor (L940): the getter
+            // reads node_props.id and the setter runs the setAttribute
+            // cobweb. A data-property stamp here would replace that accessor
+            // and silently disable `el.id = x` on EVERY looked-up element.
+            continue;
+        }
         if k == "style" {
             if let Ok(style_val) = obj.get(boa_engine::js_string!("style"), ctx)
                 && let Some(style_obj) = style_val.as_object()
@@ -2936,10 +2943,10 @@ fn walk_handle(nid: u64, bridge: &Gc<GcRefCell<Bridge>>, ctx: &mut Context) -> O
                 .configurable(true)
                 .build()
         };
-        let _ = handle.insert_property(
-            boa_engine::js_string!("id"),
-            pd(JsValue::from(boa_engine::js_string!(snap.id.clone()))),
-        );
+        // (`id` is NOT written here: walk runs AFTER the mint/cache paths that
+        // install it as an accessor, and a data-property write would replace
+        // that accessor — `el.id = x` silently stopped reaching the ids index
+        // on every walked handle, which was exactly the round-2 S0 of PR #168.)
         let _ = handle.insert_property(
             boa_engine::js_string!("tagName"),
             pd(JsValue::from(boa_engine::js_string!(
@@ -3009,6 +3016,101 @@ fn set_populating(bridge: &Gc<GcRefCell<Bridge>>, nid: u64, on: bool) {
 /// (`childNodes` / `children`) and `className` still read stale because
 /// `node_props` is never refreshed after a mutation — a pre-existing gap, not
 /// one this cache introduces.
+/// Install the `id` accessor on an element handle (L940): the getter reads
+/// the live store (`node_props.id` for full handles, the pending attrs tuple
+/// for pending ones), the setter routes through the same cobweb as
+/// `setAttribute('id')`. Installed at mint time AND on cache hits — walk-seeded
+/// handles bypass `make_element_handle`, so the accessor must be re-asserted
+/// wherever a handle surfaces (a data-property `id` on a cached handle
+/// silently disabled `el.id = x` on the dominant path, round-2 S0 of PR #168).
+fn install_id_accessor(
+    obj: &boa_engine::JsObject,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) {
+    let id_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, b, _ctx| {
+            let this_v = this.clone();
+            if let Some(pid) = read_pending(&this_v) {
+                let id_val = b
+                    .borrow()
+                    .pending
+                    .get(&pid)
+                    .and_then(|(_, _, attrs)| {
+                        attrs
+                            .iter()
+                            .find(|(k, _)| k == "id")
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let id_val = b
+                    .borrow()
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.id.clone())
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
+            }
+            Ok(JsValue::from(boa_engine::js_string!("")))
+        },
+        Gc::clone(bridge),
+    );
+    let id_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, _ctx| {
+            let value = arg_string(args, 0);
+            let this_v = this.clone();
+            if let Some(pid) = read_pending(&this_v) {
+                let mut bb = b.borrow_mut();
+                if let Some(entry) = bb.pending.get_mut(&pid) {
+                    match entry.2.iter().position(|(n, _)| *n == "id") {
+                        Some(i) => entry.2[i] = ("id".to_string(), value.clone()),
+                        None => entry.2.push(("id".to_string(), value.clone())),
+                    }
+                }
+                return Ok(JsValue::undefined());
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let mut bb = b.borrow_mut();
+                let old_id = bb
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.id.clone())
+                    .unwrap_or_default();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.id = value.clone();
+                }
+                if !old_id.is_empty() && bb.ids.get(&old_id) == Some(&nid) {
+                    bb.ids.remove(&old_id);
+                    bb.query_by_id.remove(&old_id);
+                }
+                bb.ids.insert(value.clone(), nid);
+                bb.query_by_id.insert(value.clone(), nid);
+                bb.ops.push(Op::SetAttr {
+                    node_id: nid,
+                    name: "id".to_string(),
+                    value: value.clone(),
+                });
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let id_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_get).build();
+    let id_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_set).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("id"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(id_get_fn)
+            .set(id_set_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+}
+
 fn cached_element_handle(
     nid: u64,
     bridge: &Gc<GcRefCell<Bridge>>,
@@ -3053,7 +3155,14 @@ fn cached_element_handle_inner(
         .get(&nid)
         .cloned();
     let handle = match cached {
-        Some(h) => h,
+        Some(h) => {
+            // K-spot (round-2 S0 of PR #168): walk-seeded handles entered the
+            // cache WITHOUT minting through `make_element_handle`, so their
+            // `id` was still a plain data property — the accessor never fired
+            // on the dominant lookup path. Re-assert it on every surfacing.
+            install_id_accessor(&h, bridge, ctx);
+            h
+        }
         None => {
             // MINT with NO bridge borrow live. `make_element_handle` reads the
             // bridge only through short scoped borrows of its own closures, so
@@ -18553,87 +18662,7 @@ fn make_element_handle(
     // SAME run. The getter reads the live store (node_props for full
     // handles, the pending tuple for pending handles), never a data
     // property, so populate_props must not reinstall `id` as data.
-    let id_get = NativeFunction::from_copy_closure_with_captures(
-        |this, _args, b, _ctx| {
-            let this_v = this.clone();
-            if let Some(pid) = read_pending(&this_v) {
-                let id_val = b
-                    .borrow()
-                    .pending
-                    .get(&pid)
-                    .and_then(|(_, _, attrs)| {
-                        attrs
-                            .iter()
-                            .find(|(k, _)| k == "id")
-                            .map(|(_, v)| v.clone())
-                    })
-                    .unwrap_or_default();
-                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
-            }
-            if let Some(nid) = read_handle_id(&this_v) {
-                let id_val = b
-                    .borrow()
-                    .node_props
-                    .get(&nid)
-                    .map(|snap| snap.id.clone())
-                    .unwrap_or_default();
-                return Ok(JsValue::from(boa_engine::js_string!(id_val)));
-            }
-            Ok(JsValue::from(boa_engine::js_string!("")))
-        },
-        Gc::clone(&bridge),
-    );
-    let id_set = NativeFunction::from_copy_closure_with_captures(
-        |this, args, b, _ctx| {
-            let value = arg_string(args, 0);
-            let this_v = this.clone();
-            if let Some(pid) = read_pending(&this_v) {
-                let mut bb = b.borrow_mut();
-                if let Some(entry) = bb.pending.get_mut(&pid) {
-                    match entry.2.iter().position(|(n, _)| *n == "id") {
-                        Some(i) => entry.2[i] = ("id".to_string(), value.clone()),
-                        None => entry.2.push(("id".to_string(), value.clone())),
-                    }
-                }
-                return Ok(JsValue::undefined());
-            }
-            if let Some(nid) = read_handle_id(&this_v) {
-                let mut bb = b.borrow_mut();
-                let old_id = bb
-                    .node_props
-                    .get(&nid)
-                    .map(|snap| snap.id.clone())
-                    .unwrap_or_default();
-                if let Some(snap) = bb.node_props.get_mut(&nid) {
-                    snap.id = value.clone();
-                }
-                if !old_id.is_empty() && bb.ids.get(&old_id) == Some(&nid) {
-                    bb.ids.remove(&old_id);
-                    bb.query_by_id.remove(&old_id);
-                }
-                bb.ids.insert(value.clone(), nid);
-                bb.query_by_id.insert(value.clone(), nid);
-                bb.ops.push(Op::SetAttr {
-                    node_id: nid,
-                    name: "id".to_string(),
-                    value: value.clone(),
-                });
-            }
-            Ok(JsValue::undefined())
-        },
-        Gc::clone(&bridge),
-    );
-    let id_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_get).build();
-    let id_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), id_set).build();
-    let _ = obj.insert_property(
-        boa_engine::js_string!("id"),
-        boa_engine::property::PropertyDescriptor::builder()
-            .get(id_get_fn)
-            .set(id_set_fn)
-            .enumerable(true)
-            .configurable(true)
-            .build(),
-    );
+    install_id_accessor(&obj, &bridge, ctx);
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
@@ -30422,6 +30451,55 @@ mod el_id_accessor_tests {
             out_of(&doc),
             "run2=found",
             "the index update must survive apply_ops (not just the mirror)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod el_id_full_handle_tests {
+    //! R2 S0 acceptance (PR #168): the accessor must fire on the DOMINANT
+    //! path — a full handle surfaced by `getElementById` (walk-seeded cache).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_full_handle_id_write_moves_the_index_and_keeps_identity() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"><b id="k">k</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var el = document.getElementById('h');
+            el.id = 'renamed';
+            var found = document.getElementById('renamed');
+            var old = document.getElementById('h');
+            var d = Object.getOwnPropertyDescriptor(el, 'id');
+            var shape = d ? ('get' in d ? 'ACCESSOR' : 'DATA=' + String(d.value)) : 'NONE';
+            document.getElementById('out').setText(
+                'identity=' + (found === el) +
+                ' old=' + (old === null) +
+                ' readsBack=' + (el.id === 'renamed') +
+                ' shape=' + shape);
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "identity=true old=true readsBack=true shape=ACCESSOR",
+            "a full-handle el.id write must move the index, retire the old id, and read back"
         );
     }
 }
