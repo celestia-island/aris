@@ -37,7 +37,7 @@
 | Мутация дерева | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Изменения доходят до отрисованного дерева. |
 | Атрибуты | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Установка атрибута, который у элемента **уже есть**, добавляет второй атрибут рядом с первым вместо его замены (наблюдается на `class` и `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | Запись видна последующим чтениям в том же прогоне скрипта, но никогда не меняет то, что отрисовано. На только что созданном элементе `className`, заданный до `appendChild`, теряется. |
-| | `el.id = …` на элементе, уже находящемся в документе | partial | Поиск следует новому значению, но в отображаемом дереве остаётся старый атрибут `id` и добавляется второй. |
+| | `el.id = …` на элементе, уже находящемся в документе | broken | В пределах одного запуска скрипта поиск следует новому значению. Затем индекс id перестраивается по дереву, где старый атрибут `id` всё ещё идёт первым, поэтому снова находится старое значение; в дереве остаются оба атрибута. |
 | Текст | `textContent` (чтение и запись), методы `CharacterData` у `Text` и `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Чтение сериализует дерево; **присваивание в `innerHTML` ничего не делает.** |
 | Стиль | `el.style.cssText`, `setAttribute('style', …)` | works | Запись по отдельным свойствам, например `el.style.color`, не поддерживается. |

@@ -41,7 +41,7 @@
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
 | 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 요소가 **이미 가진** 속성을 설정하면 첫 번째 것을 대체하는 대신 그 옆에 두 번째 속성을 덧붙입니다(`class`와 `id`에서 관찰됨). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 그 쓰기는 같은 스크립트 실행 내의 이후 읽기에는 보이지만 렌더링되는 내용을 결코 바꾸지 않습니다. 방금 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라집니다. |
-| | 이미 문서에 있는 요소에 대한 `el.id = …` | partial | 조회는 새 값을 따르지만, 렌더링되는 트리에는 이전 `id` 속성이 남고 두 번째 속성이 추가됩니다. |
+| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 이후 id 인덱스가 트리에서 다시 만들어지는데 이전 `id` 속성이 여전히 앞에 있어 이전 값이 다시 조회됩니다. 트리에는 두 속성이 모두 남습니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
 | 스타일 | `el.style.cssText`, `setAttribute('style', …)` | works | `el.style.color` 같은 속성 단위 쓰기는 지원되지 않습니다. |

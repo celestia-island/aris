@@ -41,7 +41,7 @@
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
 | 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | **すでに持っている**属性を設定すると、最初のものを置き換えるのではなく、その隣に 2 つ目の属性を追加する（`class` と `id` で観測されている）。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | その書き込みは同じスクリプト実行内の後続の読み取りには見えるが、レンダリングされる内容は決して変わらない。作成直後の要素では、`appendChild` より前に設定した `className` は失われる。 |
-| | すでにドキュメントにある要素に対する `el.id = …` | partial | 検索は新しい値に従いますが、描画されるツリーには古い `id` 属性が残り、2 つ目が加わります。 |
+| | すでにドキュメントにある要素に対する `el.id = …` | broken | 同じスクリプト実行の中では検索は新しい値に従います。その後 id インデックスがツリーから再構築され、古い `id` 属性がまだ先頭にあるため、古い値が再び見つかります。ツリーには両方の属性が残ります。 |
 | テキスト | `textContent`（読み取りと書き込み）、`Text` と `Comment` 上の `CharacterData` メソッド | works | |
 | | `innerHTML`、`outerHTML` | partial | 読み取り側はツリーをシリアライズする。**`innerHTML` への代入は何もしない。** |
 | スタイル | `el.style.cssText`、`setAttribute('style', …)` | works | `el.style.color` のようなプロパティ単位の書き込みはサポートされていない。 |

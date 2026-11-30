@@ -40,7 +40,7 @@
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
 | 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對元素**已有**的屬性再次設定時，會在第一個旁邊附加第二個屬性而不是取代它（在 `class` 和 `id` 上觀察到）。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 該寫入在同一次腳本執行的後續讀取中可見，但從不改變渲染結果。在剛建立的元素上，`appendChild` 之前設定的 `className` 會遺失。 |
-| | 對已在文件中的元素執行 `el.id = …` | partial | 查詢會跟隨新值，但渲染樹上舊的 `id` 屬性仍在，並多出第二個。 |
+| | 對已在文件中的元素執行 `el.id = …` | broken | 同一段腳本執行內，查詢跟隨新值。此後 id 索引從樹重建，而舊的 `id` 屬性仍排在前面，於是舊值重新生效；樹上兩個屬性並存。 |
 | 文字 | `textContent`（讀與寫）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 讀取側會把樹序列化；**給 `innerHTML` 賦值什麼也不作。** |
 | 樣式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支援 `el.style.color` 這類逐項屬性寫入。 |

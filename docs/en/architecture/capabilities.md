@@ -41,7 +41,7 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 | Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
 | Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Setting an attribute the element **already has** appends a second attribute next to the first instead of replacing it (observed on `class` and `id`). |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write is visible to later reads in the same script run but never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost. |
-| | `el.id = …` on an element already in the document | partial | Lookups follow the new value, but the rendered tree keeps the old `id` attribute and gains a second one. |
+| | `el.id = …` on an element already in the document | broken | Within the same script run lookups follow the new value. Afterwards the id index is rebuilt from the tree, where the old `id` attribute still comes first, so the old value resolves again; the tree carries both attributes. |
 | Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Per-property writes such as `el.style.color` are not supported. |

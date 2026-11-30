@@ -37,7 +37,7 @@
 | تعديل الشجرة | `createElement`، `createTextNode`، `createComment`، `createDocumentFragment`، `appendChild`، `insertBefore`، `append`، `prepend`، `removeChild`، `replaceChild`، `before`، `after`، `replaceWith` | works | التغييرات تصل إلى الشجرة المعروضة. |
 | السمات | `setAttribute`، `getAttribute`، `removeAttribute`، `hasAttribute` | partial | تعيين سمة **يمتلكها العنصر أصلًا** يضيف سمة ثانية بجوار الأولى بدلًا من استبدالها (لوحظ على `class` و`id`). |
 | | `el.className = …`، `classList.add` / `remove` / `toggle` | broken | الكتابة مرئية للقراءات اللاحقة في الأمد نفسه من تنفيذ السكربت لكنها لا تغيّر ما يُعرض أبدًا. وعلى عنصر أُنشئ للتوّ، تُفقد قيمة `className` المعيَّنة قبل `appendChild`. |
-| | `el.id = …` على عنصر موجود أصلًا في المستند | partial | تتبع عمليات البحث القيمة الجديدة، لكن شجرة العرض تحتفظ بسمة `id` القديمة وتكتسب سمة ثانية. |
+| | `el.id = …` على عنصر موجود أصلًا في المستند | broken | أثناء تشغيل السكربت نفسه تتبع عمليات البحث القيمة الجديدة. بعد ذلك يُعاد بناء فهرس id من الشجرة، حيث لا تزال سمة `id` القديمة في المقدمة، فتعود القيمة القديمة إلى الظهور؛ وتحتفظ الشجرة بالسمتين معًا. |
 | النص | `textContent` (قراءةً وكتابةً)، وطرق `CharacterData` على `Text` و`Comment` | works | |
 | | `innerHTML`، `outerHTML` | partial | جهة القراءة تُسلسِل الشجرة؛ **والإسناد إلى `innerHTML` لا يفعل شيئًا.** |
 | الأنماط | `el.style.cssText`، `setAttribute('style', …)` | works | الكتابات لكل خاصية على حدة مثل `el.style.color` غير مدعومة. |
