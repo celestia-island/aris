@@ -12175,15 +12175,15 @@ fn move_fragment_children(
         // two-level chain, but a THREE-level one (a holds b, b holds c) lost
         // the innermost children (round-3 P8 of PR #154, L940 PR #155).
         //
-        // LIMIT: 16 expansion passes, i.e. a chain up to 17 levels deep. That
-        // is far beyond anything a page builds in one script, and the bound
-        // also stops a fragment that contains itself from spinning — but it is
-        // a FUNCTIONAL limit, not only an anti-cycle guard: a deeper chain
-        // silently keeps master's behaviour (round-2 S1, depth measured by
-        // round-5 of PR #155). Lifting it needs a visited-set.
-        let mut passes = 0u32;
+        // Unroll nested fragments to ANY depth: the 16-pass bound silently
+        // kept master's behaviour for deeper chains (round-2 S1 of PR #155).
+        // Each expanded fragment object is recorded; a fragment already
+        // expanded is treated as terminal, so a fragment that contains
+        // itself (reachable via the mirror-only surfaces) cannot spin the
+        // loop — it is expanded exactly once and its stale entry is kept as
+        // a leaf rather than re-expanded.
+        let mut expanded: Vec<boa_engine::JsObject> = Vec::new();
         loop {
-            passes += 1;
             let mut again = false;
             let mut next: Vec<JsValue> = Vec::with_capacity(kids.len());
             for v in kids {
@@ -12195,7 +12195,11 @@ fn move_fragment_children(
                             .and_then(|t| t.as_number())
                             == Some(11.0)
                     })
-                    .and_then(|o| o.get(boa_engine::js_string!("_children"), ctx).ok());
+                    .filter(|o| !expanded.iter().any(|e| JsObject::equals(e, o)))
+                    .and_then(|o| {
+                        expanded.push(o.clone());
+                        o.get(boa_engine::js_string!("_children"), ctx).ok()
+                    });
                 if let Some(nv) = nested
                     && let Some(na) = nv.as_object()
                     && let Ok(narr) = JsArray::from_object(na)
@@ -12212,7 +12216,7 @@ fn move_fragment_children(
                 }
             }
             kids = next;
-            if !again || passes >= 16 {
+            if !again {
                 break;
             }
         }
@@ -30017,6 +30021,82 @@ mod probe_identity {
         assert!(
             got.contains("expando=42"),
             "per-handle expando state did not ride the shared object: {got}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod unbound_nesting_tests {
+    //! L940 (PR #165): the 16-pass bound silently kept master's behaviour for
+    //! chains deeper than 17 levels. The unroll is now unbounded with a
+    //! seen-set, so arbitrary depth resolves and a self-containing fragment
+    //! still terminates.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_twenty_level_chain_resolves_to_the_innermost_children() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"><b id="a">A</b></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var chain = [];
+            for (var n = 0; n < 20; n++) { chain.push(document.createDocumentFragment()); }
+            chain[19].appendChild(document.createElement('i'));
+            chain[19].appendChild(document.createTextNode('T'));
+            for (var n = 19; n > 0; n--) { chain[n - 1].insertBefore(chain[n], null); }
+            var d = document.getElementById('d');
+            d.appendChild(chain[0]);
+            var r = ['d=' + d.childNodes.length + '/' + d.children.length];
+            r.push('tags=' + Array.prototype.map.call(d.children, function (e) { return e.tagName; }).join(','));
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "d=3/2 tags=B,I",
+            "twenty levels of nesting must still bring the innermost children out"
+        );
+    }
+
+    #[test]
+    fn a_self_containing_fragment_still_terminates() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="d"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var a = document.createDocumentFragment();
+            a.insertBefore(a, null);
+            var r = ['built=' + a.childNodes.length];
+            document.getElementById('d').appendChild(a);
+            r.push('d=' + document.getElementById('d').childNodes.length);
+            document.getElementById('out').setText(r.join(' '));
+        "#,
+        );
+        let out = out_of(&doc);
+        assert!(
+            out.starts_with("built=") && out.contains("d="),
+            "a self-containing fragment must not hang the unroll: {}",
+            out
         );
     }
 }
