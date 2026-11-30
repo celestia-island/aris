@@ -2745,8 +2745,10 @@ fn populate_props(
                 // two-phase discipline: the mint re-enters
                 // cached_element_handle_inner, whose cache-before-populate
                 // insert + `populating` guard stop the cycle, so the mirror
-                // can no longer disagree with the lookups. The 26 stub-shape
-                // test contracts are updated accordingly.
+                // can no longer disagree with the lookups. No existing test
+                // contract needed updating (the stub-pinning tests exercise
+                // the text/comment path); the text-sibling assertion below
+                // keeps the mirror length load-bearing.
                 let nt = bridge
                     .borrow()
                     .node_props
@@ -30984,7 +30986,7 @@ mod stub_to_handle_migration_tests {
     #[test]
     fn an_element_child_mirrors_as_the_shared_handle() {
         let mut doc = HtmlDocument::from_html(
-            r#"<html><body><div id="h"><i id="k"></i><span id="s"></span></div><div id="out">i</div></body></html>"#,
+            r#"<html><body><div id="h">lead<i id="k"></i><span id="s"></span>tail</div><div id="out">i</div></body></html>"#,
             DocumentConfig::default(),
         );
         let mut rt = JsRuntime::new();
@@ -30998,13 +31000,13 @@ mod stub_to_handle_migration_tests {
             document.getElementById('out').setText(
                 'ident=' + (byTag === byId) +
                 ' len=' + kids.length +
-                ' tag=' + kids[0].tagName);
+                ' childNodes=' + h.childNodes.length);
         "#,
         );
         assert_eq!(
             out_of(&doc),
-            "ident=true len=2 tag=I",
-            "every element child must be the shared handle, not a per-parent stub"
+            "ident=true len=2 childNodes=4",
+            "every element child must be the shared handle, and the mirror must keep text siblings (childNodes counts them)"
         );
     }
 }
