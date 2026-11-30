@@ -32,6 +32,10 @@ import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# The firmware crates (aris-core, aris-abi) live in a second Cargo workspace
+# that is independent of the engine workspace at the repository root.
+FIRMWARE_DIR = PROJECT_ROOT / "firmware"
+
 # evernight source locations (checked in order)
 EVERNIGHT_CANDIDATES = [
     PROJECT_ROOT.parent / "evernight",           # sibling directory
@@ -76,10 +80,12 @@ def find_kei_kernel(board: str) -> Path | None:
 
 def build_aris_core(rust_target: str) -> bool:
     cf.step("[2/7] Building aris-core")
+    # Run from the firmware workspace, not from the repository root: the root
+    # workspace no longer lists the `core` package.
     result = subprocess.run(
         ["cargo", "build", "--package", "core",
          "--target", rust_target, "--release"],
-        cwd=PROJECT_ROOT,
+        cwd=FIRMWARE_DIR,
     )
     if result.returncode != 0:
         cf.fail("aris-core build failed")
@@ -162,13 +168,14 @@ def assemble_rootfs(
     bin_dir = rootfs / "usr" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    # aris-core — check CARGO_TARGET_DIR (or /tmp/cargo-target) and project target/
+    # aris-core — check CARGO_TARGET_DIR (or /tmp/cargo-target) and the
+    # firmware workspace's own target directory.
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ""))
     if not target_dir or not target_dir.is_absolute():
-        target_dir = PROJECT_ROOT / "target"
+        target_dir = FIRMWARE_DIR / "target"
     core_candidates = [
         target_dir / rust_target / "release" / "aris-core",
-        PROJECT_ROOT / "target" / rust_target / "release" / "aris-core",
+        FIRMWARE_DIR / "target" / rust_target / "release" / "aris-core",
         Path("/tmp/cargo-target") / rust_target / "release" / "aris-core",
     ]
     core_bin = next((p for p in core_candidates if p.exists()), None)

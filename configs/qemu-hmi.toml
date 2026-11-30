@@ -15,7 +15,7 @@
 #
 # Cross-compile target for aarch64:
 #   cargo zigbuild --target aarch64-unknown-linux-musl --release
-#       -p aris-render --features "fbdev" --bin kei_fbtest
+#       -p aris-render --no-default-features --bin kei_fbtest
 #   (requires cargo-zigbuild + zig installed)
 
 name = "qemu-hmi"

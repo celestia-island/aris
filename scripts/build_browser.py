@@ -192,11 +192,15 @@ def build_cef(arch: str, rootfs: Path) -> bool:
 
 
 def build_blitz_vello(arch: str, rootfs: Path) -> bool:
-    """Cross-compile aris kiosk binary (Blitz + Vello CPU, fbdev backend).
+    """Cross-compile the aris framebuffer binary `kei_fbtest` via cargo zigbuild.
 
-    Builds ``aris-render`` with the ``fbdev`` feature via cargo zigbuild.
-    The resulting binary renders HTML/CSS directly to /dev/fb0 without
-    requiring X11, Wayland, or any external browser engine.
+    Builds ``aris-render`` **without default features** and keeps only the
+    ``kei_fbtest`` binary. That build contains ``Frame`` + ``FbDevBackend`` and
+    none of the HTML/CSS renderer: ``kei_fbtest`` draws a fixed browser-style
+    pixel pattern straight to /dev/fb0 (it is a display-path smoke test, not
+    an HTML kiosk). ``FbDevBackend`` is gated on unix, not on a feature, so
+    no feature has to be requested (an earlier ``fbdev`` feature name here
+    was empty and has been removed).
 
     Prerequisites:
       - cargo-zigbuild installed (cargo install cargo-zigbuild)
@@ -210,13 +214,12 @@ def build_blitz_vello(arch: str, rootfs: Path) -> bool:
         cf.fail(f"  Unsupported arch for blitz-vello: {arch}")
         return False
 
-    cf.step(f"[blitz-vello] 交叉编译 aris kiosk ({rust_target})")
-    cf.info("  Blitz + Vello CPU → /dev/fb0 (fbdev backend)")
+    cf.step(f"[blitz-vello] 交叉编译 aris framebuffer 二进制 ({rust_target})")
+    cf.info("  kei_fbtest → /dev/fb0 (Frame + FbDevBackend, no renderer)")
 
     r = subprocess.run(
         ["cargo", "zigbuild", "--target", rust_target, "--release",
          "-p", "aris-render", "--no-default-features",
-         "--features", "fbdev",
          "--bin", "kei_fbtest"],
         cwd=PROJECT_ROOT,
     )

@@ -1,6 +1,7 @@
 # Default board configuration template.
 # Copy this to create a new board config.
-# See common::BoardConfig for all supported fields.
+# There is no Rust schema for these files: the fields are read by the Python
+# build scripts (scripts/build.py load_board_config, scripts/build_browser.py).
 
 # Board display name
 name = ""

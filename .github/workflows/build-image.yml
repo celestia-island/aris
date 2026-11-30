@@ -32,13 +32,16 @@ jobs:
           sudo apt-get install -y qemu-user-static genimage mtools
 
       - name: Build firmware
+        # Entry points are the Python scripts (the former setup-cross.sh /
+        # build.sh were replaced by them). build.py builds aris-core from the
+        # firmware workspace and assembles target/output/<board>/sdcard.img.
         run: |
-          chmod +x scripts/*.sh
-          ./scripts/setup-cross.sh
-          ./scripts/build.sh ${{ inputs.board }} ${{ inputs.arch }}
+          python3 scripts/setup_cross.py
+          python3 scripts/build.py ${{ inputs.board }} --arch ${{ inputs.arch }}
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v4
         with:
           name: aris-${{ inputs.board }}-${{ inputs.arch }}
-          path: output/${{ inputs.board }}/image.img
+          path: target/output/${{ inputs.board }}/sdcard.img
+          if-no-files-found: error

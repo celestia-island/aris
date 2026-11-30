@@ -58,3 +58,25 @@ jobs:
       # The js/winit feature lane compiles the bridge unit tests (keyboard
       # mapping, id-domain round-trips) that the default feature set gates off.
       - run: cargo test --locked -p aris-render --features "winit js"
+
+  # The firmware line (aris-core supervisor + kei ABI compat layer) is a second,
+  # independent Cargo workspace under firmware/. The root-workspace jobs above
+  # no longer compile it, so it gets its own check / clippy / fmt / test lanes.
+  firmware:
+    runs-on: [self-hosted, linux, x64, local]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+      # Structural contract of the engine / firmware split and the build-script
+      # shim over celestia-devtools (no cargo needed; needs celestia-devtools).
+      - run: python3 tests/unit/test_workspace_layout.py
+      - run: python3 tests/unit/test_build_env.py
+      - run: cargo fmt --manifest-path firmware/Cargo.toml --all -- --check
+      - run: cargo clippy --locked --manifest-path firmware/Cargo.toml --workspace -- -D warnings
+      - run: cargo test --locked --manifest-path firmware/Cargo.toml --workspace

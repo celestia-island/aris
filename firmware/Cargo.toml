@@ -1,0 +1,76 @@
+# aris firmware workspace — the gateway-box product line: the PID 1 supervisor
+# (`aris-core`, package `core`) and the kei Linux-ABI compatibility layer
+# (`aris-abi`).
+#
+# This is a SECOND, independent Cargo workspace on purpose. A separate
+# workspace cannot path-depend on the engine crates under packages/, so the
+# engine's dependency and feature graph stays narrow no matter what the
+# firmware needs. There is no Cargo edge in either direction; the firmware
+# build scripts only consume engine *binaries* (see scripts/build_browser.py).
+#
+# Build and test from this directory, or pass the manifest explicitly:
+#   cargo check --manifest-path firmware/Cargo.toml --locked
+#   cargo test  --manifest-path firmware/Cargo.toml --locked
+# scripts/build.py builds the `core` package from here.
+
+[workspace]
+resolver = "2"
+members = ["core", "abi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+authors = ["langyo <langyo.china@gmail.com>"]
+license-file = "../LICENSE"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+
+tracing = { version = "0.1", features = ["log"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "net",
+    "io-util",
+    "fs",
+    "sync",
+    "signal",
+    "process",
+] }
+
+# OTA subsystem: download, verify, apply.
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls",
+    "stream",
+] }
+futures-util = "0.3"
+
+# Dev / test
+tempfile = "3"
+
+# ── Build profiles (same shape as the engine workspace) ─────
+
+[profile.dev]
+debug = 1
+opt-level = 0
+strip = "none"
+incremental = true
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+debug = 0
+strip = "debuginfo"
