@@ -370,8 +370,10 @@ fn js_dom_tests() -> Vec<TestResult> {
                 // replace), so a flat iteration would still see the removed
                 // span and the new node would sort last by id (L940, PR #164).
                 // What this asserts is the RENDER-INPUT contract: the children
-                // chain is what the renderer paints, so the pinned order
-                // B, i, #text, B is the paint order after the replace.
+                // chain is what the renderer paints and the layout engine
+                // reads — the tree update from the replaceChild ops replay
+                // lands here, so the pinned order B, i, #text, B is the paint
+                // order after the replace.
                 let d_id = doc
                     .tree()
                     .iter()
