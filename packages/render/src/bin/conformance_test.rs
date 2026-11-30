@@ -346,6 +346,55 @@ fn js_dom_tests() -> Vec<TestResult> {
             }
         ),
         t!(
+            "js-replaceChild",
+            "js-dom",
+            "replaceChild swaps a fragment's children in for the old node",
+            "https://dom.spec.whatwg.org/#dom-childnode-replacechild",
+            {
+                let html =
+                    r#"<div id="d"><b id="a">A</b><span id="s">S</span><b id="z">Z</b></div>"#;
+                let mut doc = make_doc(html);
+                let mut rt = aris_render::js_runtime::JsRuntime::new();
+                rt.bind_and_run(
+                    &mut doc,
+                    r#"
+                        var d = document.getElementById('d');
+                        var f = document.createDocumentFragment();
+                        f.appendChild(document.createElement('i'));
+                        f.appendChild(document.createTextNode('T'));
+                        d.replaceChild(f, document.getElementById('s'));
+                    "#,
+                );
+                // NOTE: walk the CHILDREN CHAIN from div#d — `tree().iter()`
+                // covers the whole node arena (including nodes detached by the
+                // replace), so a flat iteration would still see the removed
+                // span and the new node would sort last by id (L940, PR #164).
+                let d_id = doc
+                    .tree()
+                    .iter()
+                    .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("d"))
+                    .map(|(id, _)| id)
+                    .expect("d present");
+                let node = doc.get_node(d_id).expect("d node");
+                let mut desc: Vec<String> = Vec::new();
+                for cid in node.children.iter() {
+                    if let Some(cn) = doc.get_node(*cid) {
+                        let tag = cn
+                            .element_data()
+                            .map(|e| format!("{:?}", e.name.local))
+                            .unwrap_or_else(|| "#text".to_string());
+                        desc.push(tag);
+                    }
+                }
+                let joined = desc.join(",");
+                (
+                    joined
+                        == "Atom('b' type=inline),Atom('i' type=inline),#text,Atom('b' type=inline)",
+                    format!("children={}", joined),
+                )
+            }
+        ),
+        t!(
             "js-createElement-appendChild",
             "js-dom",
             "createElement + appendChild adds a child node",
