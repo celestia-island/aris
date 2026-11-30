@@ -369,7 +369,7 @@ fn js_dom_tests() -> Vec<TestResult> {
                 // covers the whole node arena (including nodes detached by the
                 // replace). A flat iteration does not walk the parent chain,
                 // so it still sees the removed span and sorts the new node
-                // last by id (L940, PR #164).
+                // last by id — MUT:flat-iter, review-verified red (L940, PR #164).
                 // What this asserts is the RENDER-INPUT contract: the children
                 // chain is what the renderer paints and the layout engine
                 // reads — the tree update from the replaceChild ops replay
