@@ -496,8 +496,8 @@ impl JsRuntime {
     }
 
     /// Run the PAGE's `<script>` blocks. `replay` marks a run whose
-    /// registrations should be idempotent against the previous one (resize /
-    /// zoom / reload re-execute the same scripts): slots are numbered per
+    /// registrations should be idempotent against the previous one (a reload
+    /// re-executes the same scripts): slots are numbered per
     /// (node, type) and start from zero, so an unchanged page re-uses the
     /// same global names, and the bind then reconciles any slot the run did
     /// not re-declare. Prefer this over [`Self::bind_and_run_with_url`] for
