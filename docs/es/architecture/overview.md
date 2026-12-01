@@ -63,7 +63,7 @@ El shell posee una ventana de winit, carga páginas por HTTP(S) o `file://`, iny
 
 ## Limitaciones conocidas
 
-- **Redimensionar reconstruye el documento.** En lugar de actualizar el viewport, el navegador de demostración reconstruye el documento a partir de su HTML y vuelve a ejecutar los scripts de la página en el mismo runtime: las globales y los oyentes registrados sobreviven, pero todo cambio que los scripts hayan hecho en el árbol se pierde al redimensionar y al hacer zoom.
+- **- **Redimensionar conserva el documento.** El navegador de demostración aplica la nueva geometría, escala y zoom al documento existente en lugar de reconstruirlo: los globales de la página, los listeners registrados, los valores de formulario y las posiciones de desplazamiento sobreviven a un redimensionado o a un cambio de zoom. Una recarga sí reconstruye el documento y vuelve a ejecutar sus scripts.
 - **El puente de script refleja el árbol.** Los objetos JS hacen de nodos reales y los cambios se reproducen sobre el árbol después; la mayoría de los defectos viven en ese espejo. Las lagunas concretas se listan en la [superficie de capacidades](./capabilities.md).
 - **Una hoja de estilos fallida deja la página en blanco.** El shell de demostración no devuelve al documento el fallo al cargar un recurso, así que una página cuya hoja de estilos de `<head>` no pueda obtenerse nunca se renderiza.
 - **`render_test` y `render_lagrange` presentan en `/dev/fb0` por defecto** cuando existe uno. Use el ejemplo `render_html` para una salida sin pantalla a un archivo.
