@@ -540,7 +540,8 @@ impl App {
         // kills the whole browser process (see `crate::depth_guard` for the
         // measured thresholds). Swap in a shallow error page instead; the
         // rejected document's drop is a flat arena walk and stays safe.
-        if let Some(depth) = crate::depth_guard::over_depth_bound(&doc) {
+        let rejected_depth = crate::depth_guard::over_depth_bound(&doc);
+        if let Some(depth) = rejected_depth {
             tracing::warn!(
                 "[winit] page rejected: nesting depth {depth} exceeds the supported maximum {}",
                 crate::depth_guard::max_dom_depth()
@@ -574,7 +575,17 @@ impl App {
         // injection above.)
         #[cfg(feature = "js")]
         {
-            let scripts = aris_js::extract_scripts(&self.active_tab().current_html);
+            // SECURITY (round-3 S1 of #208): a REJECTED page's scripts must
+            // not run. `current_html` is the untrusted original; binding its
+            // scripts to the substitute error page would execute arbitrary
+            // input on a page that never laid out. This is the funnel the
+            // round-2 probe measured — the fix has to land HERE, not only in
+            // the EngineDocument path.
+            let scripts = if rejected_depth.is_some() {
+                Vec::new()
+            } else {
+                aris_js::extract_scripts(&self.active_tab().current_html)
+            };
             let url = self
                 .active_tab()
                 .current_url

@@ -92,10 +92,23 @@ impl EngineDocument {
         };
         doc_config.base_url = base_url;
 
+        // Parse the RAW html first so the depth guard can vet it BEFORE any
+        // page script runs. (Round-3 S1 of #208: the SSR pre-pass used to run
+        // here, ahead of the guard, so a rejected document's scripts executed
+        // anyway — measured with a console.log marker.)
+        let raw_doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        let rejected = crate::depth_guard::over_depth_bound(&raw_doc);
+        drop(raw_doc);
+
         // SSR-style pre-pass under `js`: page scripts run once at load time,
-        // and any `document.write` output is spliced in before parsing.
+        // and any `document.write` output is spliced in before parsing. SKIPPED
+        // for a document the guard will reject — untrusted input must not run.
         #[cfg(feature = "js")]
-        let html = ssr_pre_pass(html);
+        let html = if rejected.is_some() {
+            html.to_owned()
+        } else {
+            ssr_pre_pass(html)
+        };
         #[cfg(not(feature = "js"))]
         let html = html.to_owned();
 
@@ -109,7 +122,7 @@ impl EngineDocument {
         // for the measured thresholds). Substitute an error page; the
         // rejected document's drop is a flat arena walk and stays safe.
         let mut too_deep: Option<usize> = None;
-        if let Some(depth) = crate::depth_guard::over_depth_bound(&doc) {
+        if let Some(depth) = rejected {
             too_deep = Some(depth);
             doc = too_deep_error_page(depth, crate::depth_guard::max_dom_depth());
         }
