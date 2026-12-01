@@ -63,6 +63,9 @@ def main():
 
     # ── Capability gate ────────────────────────────────────
     # The engine must not grow vendor-private interfaces or new stubs.
+    # The selftest is its own lane because a gate whose own self-check was
+    # deleted never turns red here on its own
+    # (MUT: self-check-deleted, aris #179 round R3b A9).
     results.append(("Capability gate selftest",
         run_test("Capability gate selftest",
             ["python3", "scripts/check_capabilities.py", "--selftest"], 30)))
