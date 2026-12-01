@@ -471,7 +471,6 @@ impl App {
         )
     }
 
-    /// Build a fresh document from `current_html` / `current_url`.
     /// Push the current window geometry, scale, zoom and colour scheme into
     /// the active tab's document WITHOUT rebuilding it: DOM state — input
     /// values, scroll positions, registered script bindings — survives.
@@ -508,6 +507,7 @@ impl App {
         self.active_tab_mut().needs_rerender = true;
     }
 
+    /// Build a fresh document from `current_html` / `current_url`.
     fn build_doc(&mut self) {
         let (pw, ph) = self.phys_size;
         if pw == 0 || ph == 0 {
