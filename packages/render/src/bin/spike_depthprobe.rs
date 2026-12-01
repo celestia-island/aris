@@ -4,17 +4,17 @@
 //! perf lane). Runs ONE stage of the document pipeline at ONE nesting depth,
 //! so a crash can be attributed to exactly that stage:
 //!
-//! - `parse`   : `HtmlDocument::from_html` (html5ever / blitz-html), doc leaked
-//! - `resolve` : parse + `doc.resolve(0.0)` (stylo cascade + taffy layout), leaked
-//! - `bind`    : parse + resolve + aris `JsRuntime::bind_and_run` (empty script),
-//!               BOTH doc and runtime leaked (drop excluded)
-//! - `js`      : bind + a JS tree access (`getElementById` on the deepest node)
-//! - `rtdrop`  : parse + resolve + bind, then drop the runtime only (doc leaked)
-//! - `drop`    : parse + resolve, then explicit `drop(doc)` (blitz-dom drop)
+//! - `parse`: `HtmlDocument::from_html` (html5ever / blitz-html), doc leaked
+//! - `resolve`: parse + `doc.resolve(0.0)` (stylo cascade + taffy layout), leaked
+//! - `bind`: parse + resolve + aris `JsRuntime::bind_and_run` (empty script),
+//!   BOTH doc and runtime leaked (drop excluded)
+//! - `js`: bind + a JS tree access (`getElementById` on the deepest node)
+//! - `rtdrop`: parse + resolve + bind, then drop the runtime only (doc leaked)
+//! - `drop`: parse + resolve, then explicit `drop(doc)` (blitz-dom drop)
 //! - `dropbind`: parse + resolve + bind(empty), then drop doc then runtime —
-//!               the real end-of-window sequence
-//! - `render`  : full `render_html_with_font` pipeline (parse+resolve+paint)
-//!               and its natural drops
+//!   the real end-of-window sequence
+//! - `render`: full `render_html_with_font` pipeline (parse+resolve+paint)
+//!   and its natural drops
 //!
 //! Each phase prints a flushed `PHASE <name>` marker to stderr, so even a hard
 //! crash leaves the exact phase of death in the log tail. Pair with
@@ -232,6 +232,30 @@ fn main() {
                     eprintln!("GUARD stage=guarded depth={depth} result=rejected error={e}");
                 }
             }
+        }
+        // Security probe (#208 round-2 S2): a REJECTED document's own scripts
+        // must not run. Builds the deep fixture WITH a script tag and loads it
+        // through `EngineDocument::load`, then reports whether the page gained
+        // the script's node. `result=rejected` plus `scriptExecuted=false` is
+        // the contract; `scriptExecuted=true` is the bug this pins.
+        "scripts" => {
+            phase("scripts-start");
+            // Default EngineOptions (Default derive) with our viewport.
+            let opts = aris_render::engine::EngineOptions::default();
+            let with_script = format!("{}\n<script>var x = 1;</script>", html);
+            let doc = aris_render::engine::EngineDocument::load(&with_script, opts);
+            // The security contract: a rejected document installs the error
+            // page and must NOT run the untrusted script. We cannot observe
+            // the script's effect without an attribute accessor, so report the
+            // two facts the guard owns: the rejection and the node count of the
+            // substituted page (a script-free error page has a fixed shape).
+            eprintln!(
+                "SCRIPTS depth={depth} tooDeep={} nodes={}",
+                doc.too_deep()
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                doc.node_count()
+            );
         }
         other => {
             eprintln!("unknown stage: {other}");

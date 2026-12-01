@@ -17,9 +17,18 @@
 //! an explicit error (or an error page) instead of a dead process.
 //!
 //! The default bound (512) sits below the smallest measured overflow
-//! threshold (dev, ~700) with margin, and far above any page depth seen in
-//! practice. `ARIS_MAX_DOM_DEPTH` overrides it (clamped 64..=2048; 2048 is
-//! still below the release threshold with margin).
+//! threshold (dev, ~700) with margin. It is NOT far above every legal page:
+//! legitimate but deeply nested markup is reachable (a 300-level nested list
+//! measures dom_depth ~606 and is REJECTED at the default; 253 levels is the
+//! practical ceiling). Raise it for such content.
+//!
+//! `ARIS_MAX_DOM_DEPTH` overrides the bound, clamped to 64..=2048. HONEST
+//! LIMIT: 2048 is below the RELEASE overflow threshold (~2875) but ABOVE the
+//! DEV threshold (~700) — in a dev build, raising the override that high turns
+//! the guard into a crash switch again (`ARIS_MAX_DOM_DEPTH=2048` on a
+//! depth-1000 document aborts with a stack overflow; measured). The override
+//! is meant for release-shaped deployments; dev builds should stay at the
+//! default.
 
 /// Iterative max root-to-leaf node depth of the document's node arena.
 ///
@@ -91,6 +100,49 @@ mod tests {
         // document(1) > html(2) > body(3) > div..div(3+6=9) > text(10)
         let doc = chain_doc(6);
         assert_eq!(dom_depth(&doc), 10);
+    }
+
+    /// The env override's clamp matrix (round-2 S2 of #208: the clamp had no
+    /// coverage at all — removing it left every test green). Rows:
+    /// unset=512, 0/1/63 -> 64, 64 -> 64, 100 -> 100, 2048 -> 2048,
+    /// 2049/100000 -> 2048, non-numeric -> 512, " 300 " -> 300.
+    #[test]
+    fn the_env_override_is_clamped_to_the_safe_window() {
+        // Serialise env mutation across this module's tests.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let rows: [(&str, Option<usize>); 12] = [
+            ("", Some(512)), // unset -> default
+            ("0", Some(64)), // below the window -> floor
+            ("1", Some(64)),
+            ("63", Some(64)),
+            ("64", Some(64)),     // floor edge
+            ("100", Some(100)),   // inside the window, unchanged
+            ("2048", Some(2048)), // ceiling edge
+            ("2049", Some(2048)), // above the window -> ceiling
+            ("100000", Some(2048)),
+            ("abc", Some(512)), // unparseable -> default
+            ("-5", Some(512)),
+            (" 300 ", Some(300)), // trimmed, inside the window
+        ];
+        for (raw, want) in rows {
+            if raw.is_empty() {
+                // SAFETY: the module-wide LOCK serialises these mutations and
+                // no other thread reads this variable concurrently.
+                unsafe { std::env::remove_var("ARIS_MAX_DOM_DEPTH") };
+            } else {
+                // SAFETY: see above.
+                unsafe { std::env::set_var("ARIS_MAX_DOM_DEPTH", raw) };
+            }
+            assert_eq!(
+                max_dom_depth(),
+                want.expect("all rows carry an expectation"),
+                "ARIS_MAX_DOM_DEPTH={raw:?} must resolve to the clamped value"
+            );
+        }
+        // SAFETY: see above.
+        unsafe { std::env::remove_var("ARIS_MAX_DOM_DEPTH") };
     }
 
     #[test]

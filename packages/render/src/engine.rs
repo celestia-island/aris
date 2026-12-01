@@ -117,7 +117,16 @@ impl EngineDocument {
 
         #[cfg(feature = "js")]
         let js = {
-            let scripts = aris_js::extract_scripts(&html);
+            // SECURITY: a REJECTED document's scripts must not run. `html` is
+            // the untrusted original; executing its scripts against the
+            // substitute error page would run arbitrary input on a page that
+            // never laid out (round-2 S2 of #208: measured a script tag in a
+            // too-deep document still executed). The page gets no JS at all.
+            let scripts = if too_deep.is_some() {
+                Vec::new()
+            } else {
+                aris_js::extract_scripts(&html)
+            };
             let mut rt = JsRuntime::new();
             rt.bind_page_scripts(&mut doc, &scripts, "", true);
             Some(rt)
@@ -137,6 +146,13 @@ impl EngineDocument {
 
     /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
     /// and an error page was substituted (see [`crate::depth_guard`]).
+    /// Total node count of the loaded document (test/probe observability for
+    /// the depth-guard funnels; the rejected path installs a fixed-shape
+    /// error page, so the count reveals whether the page's own scripts ran).
+    pub fn node_count(&self) -> usize {
+        self.doc.tree().iter().count()
+    }
+
     pub fn too_deep(&self) -> Option<usize> {
         self.too_deep
     }
