@@ -163,15 +163,15 @@ impl EngineDocument {
         }
     }
 
-    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
-    /// and an error page was substituted (see [`crate::depth_guard`]).
-    /// Total node count of the loaded document (test/probe observability for
-    /// the depth-guard funnels; the rejected path installs a fixed-shape
-    /// error page, so the count reveals whether the page's own scripts ran).
+    /// Total node count of the loaded document (probe observability for the
+    /// depth-guard funnels; the rejected path installs a fixed-shape error
+    /// page).
     pub fn node_count(&self) -> usize {
         self.doc.tree().iter().count()
     }
 
+    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
+    /// and an error page was substituted (see [`crate::depth_guard`]).
     pub fn too_deep(&self) -> Option<usize> {
         self.too_deep
     }
@@ -480,6 +480,59 @@ mod depth_guard_funnel_tests {
             appending.node_count() > noop.node_count(),
             "a shallow page's own script must still run: with both documents \
              carrying a script element, only a real append explains a count difference"
+        );
+    }
+
+    /// CALLER-SIDE pin (round-7 S2 of #208): the shared pin in
+    /// `depth_guard::tests` fixes the FUNCTION; this one fixes the FUNNEL, so
+    /// deleting the engine's call to `vet_before_scripts` cannot pass silently.
+    ///
+    /// Observable: the SSR closure logs a `tracing::warn!` per script error, so
+    /// a scoped subscriber sees whether it ran. Measured: pristine -> no such
+    /// warning for a rejected document; with the pre-vet call removed ->
+    /// `Script 0 error: Error: PWNED` appears.
+    #[test]
+    fn the_engine_funnel_does_not_run_a_rejected_documents_scripts() {
+        use std::sync::{Arc, Mutex};
+        use tracing::subscriber::with_default;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let _ = with_default(subscriber, || {
+            EngineDocument::load(
+                &deep_html(4000, "<script>throw new Error('PWNED')</script>"),
+                EngineOptions::default(),
+            )
+        });
+
+        let logged = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains("PWNED"),
+            "the engine funnel must not run a rejected document's scripts \
+             (a script error would be logged); logged tail: {logged}"
         );
     }
 
