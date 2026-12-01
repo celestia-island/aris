@@ -36,6 +36,17 @@ ARIS convierte HTML y CSS en píxeles en Rust puro, y se está moldeando como el
 - Solo se apunta a la superficie moderna y estándar: sin modo quirks, sin interfaces heredadas. La compatibilidad CSS es la que trae la compilación servo de stylo en upstream — véase
   [Compatibilidad CSS](./architecture/capabilities.md).
 
+## La relación con Servo
+
+Servo agrupa SpiderMonkey (C++), WebRender (C++/SWGL) y un amplio grafo de dependencias. ARIS toma las mejores piezas de servo — el frontal HTML/CSS en Rust puro (html5ever, stylo, cssparser, selectors) — y reconstruye las capas de JavaScript, rasterización y WASM con alternativas 100% Rust.
+
+| Componente Servo | Alternativa ARIS | Razón |
+|-----------------|-----------------|-------|
+| SpiderMonkey (C++) | boa_engine | 100% Rust, sin build C++ |
+| WebRender + SWGL (C++) | vello_cpu | Rasterización CPU 100% Rust |
+| components/script | Puente Boa | Sin acoplamiento a SpiderMonkey |
+| — | wasmtime | WASM Component Model, WASI |
+
 ## Qué hay en el repositorio
 
 | Parte | Dónde | Estado |

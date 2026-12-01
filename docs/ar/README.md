@@ -36,6 +36,17 @@
 - لا يُستهدف إلا السطح الحديث القياسي: لا وضع quirks ولا واجهات قديمة. توافق CSS هو ما تأتي به نسخة servo من stylo في المنبع — انظر
   [توافق CSS](./architecture/capabilities.md).
 
+## العلاقة مع Servo
+
+يجمع Servo بين SpiderMonkey (C++) و WebRender (C++/SWGL) ورسم بياني ضخم من الاعتماديات. يأخذ ARIS أفضل قطع servo — واجهة HTML/CSS الأمامية بـ Rust الخالص (html5ever و stylo و cssparser و selectors) — ويعيد بناء طبقات JavaScript والتنقيط و WASM ببدائل Rust خالصة.
+
+| مكون Servo | بديل ARIS | السبب |
+|-----------|----------|------|
+| SpiderMonkey (C++) | boa_engine | Rust خالص، بدون بناء C++ |
+| WebRender + SWGL (C++) | vello_cpu | تنقيط CPU بـ Rust خالص |
+| components/script | جسر Boa | بدون اقتران بـ SpiderMonkey |
+| — | wasmtime | WASM Component Model, WASI |
+
 ## ما يوجد في المستودع
 
 | الجزء | الموضع | الحالة |

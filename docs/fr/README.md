@@ -36,6 +36,17 @@ Ce n'est **pas un navigateur généraliste** et il ne cherche pas à en remplace
 - Seule la surface moderne et standard est visée : pas de mode quirks, pas d'interfaces héritées. La compatibilité CSS est celle que fournit la build servo de stylo en amont — voir
   [Compatibilité CSS](./architecture/capabilities.md).
 
+## La relation avec Servo
+
+Servo embarque SpiderMonkey (C++), WebRender (C++/SWGL) et un graphe de dépendances volumineux. ARIS reprend les meilleurs éléments de servo — le frontal HTML/CSS en Rust pur (html5ever, stylo, cssparser, selectors) — et reconstruit les couches JavaScript, rastérisation et WASM avec des alternatives 100% Rust.
+
+| Composant Servo | Alternative ARIS | Raison |
+|-----------------|-----------------|--------|
+| SpiderMonkey (C++) | boa_engine | 100% Rust, pas de build C++ |
+| WebRender + SWGL (C++) | vello_cpu | Rastérisation CPU 100% Rust |
+| components/script | Pont Boa | Sans couplage SpiderMonkey |
+| — | wasmtime | WASM Component Model, WASI |
+
 ## Ce que contient le dépôt
 
 | Partie | Emplacement | État |

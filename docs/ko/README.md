@@ -44,6 +44,17 @@ ARIS는 HTML과 CSS를 순수 Rust로 픽셀로 바꾸며, **패키징된 로컬
   없습니다. CSS 호환성은 업스트림 stylo의 servo 빌드가 제공하는 그대로입니다 —
   [CSS 호환성](./architecture/capabilities.md)을 참조하세요.
 
+## Servo와의 관계
+
+Servo는 SpiderMonkey(C++), WebRender(C++/SWGL), 방대한 컴포넌트 의존성 그래프를 묶고 있습니다. ARIS는 servo의 가장 뛰어난 부분인 순수 Rust HTML/CSS 프론트엔드(html5ever, stylo, cssparser, selectors)를 취하고, JavaScript, 래스터화, WASM 계층을 순수 Rust 대안으로 재구축합니다.
+
+| Servo 컴포넌트 | ARIS 대안 | 이유 |
+|---------------|----------|------|
+| SpiderMonkey (C++) | boa_engine | 순수 Rust, C++ 빌드 불필요 |
+| WebRender + SWGL (C++) | vello_cpu | 순수 Rust CPU 래스터화 |
+| components/script | Boa 브릿지 | SpiderMonkey 결합 없음 |
+| — | wasmtime | WASM Component Model, WASI |
+
 ## 저장소 구성
 
 | 부분 | 위치 | 상태 |

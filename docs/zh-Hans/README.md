@@ -40,6 +40,17 @@ ARIS 用纯 Rust 把 HTML 和 CSS 变成像素，并且正在被塑造成**打�
   上游 stylo 的 servo 构建所提供的一切——参见
   [CSS 兼容性](./architecture/capabilities.md)。
 
+## 与 Servo 的关系
+
+Servo 捆绑了 SpiderMonkey（C++）、WebRender（C++/SWGL）以及庞大的组件依赖图。ARIS 取 servo 最精华的部分——纯 Rust 实现的 HTML/CSS 前端（html5ever、stylo、cssparser、selectors）——并用纯 Rust 方案重建 JavaScript、光栅化和 WASM 层。最终产物是一个更小、更简洁、完全自包含的 Rust 代码库。
+
+| Servo 组件 | ARIS 替代方案 | 理由 |
+|-----------|-------------|------|
+| SpiderMonkey (C++) | boa_engine | 纯 Rust，无需 C++ 构建 |
+| WebRender + SWGL (C++) | vello_cpu | 纯 Rust CPU 光栅化 |
+| components/script | Boa 桥接层 | 无 SpiderMonkey 耦合 |
+| — | wasmtime | WASM Component Model, WASI |
+
 ## 仓库内容
 
 | 部分 | 位置 | 状态 |
