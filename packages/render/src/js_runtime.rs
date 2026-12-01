@@ -12325,8 +12325,11 @@ fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
 /// `snap.attrs` follows the same rule: the setAttribute / removeAttribute /
 /// `el.id` cobwebs keep the snapshot's attribute LIST in step (replace-by-name
 /// on write, drop on remove), so `[attr]` and `[attr="v"]` see same-run
-/// writes exactly the way `#id` / `.class` see theirs — pinned in
+/// writes — pinned in
 /// `compound_selector_tests::attribute_selectors_see_same_run_writes`.
+/// Removing `id` / `class` also retires the dedicated `snap.id` /
+/// `snap.class_name` fields, so `#id` / `.class` stop resolving in the same
+/// run instead of splitting from the retired `[id]` / `[class]` spellings.
 ///
 /// Tag comparison is ASCII-case-insensitive (the fast paths lowercase the
 /// tag too); id, class and attribute VALUE comparison is exact; attribute
@@ -17191,10 +17194,11 @@ fn make_element_handle(
                     });
                     // The remove-side cobweb: drop the entry from the snapshot's
                     // attribute list too, or `[attr]` keeps matching the
-                    // removed name for the rest of the run — the mirror image
-                    // of the setAttribute cobweb above (`#id` / `.class`
-                    // retire through their dedicated fields; every other
-                    // attribute retires here).
+                    // removed name for the rest of the run. `id` additionally
+                    // retires through its dedicated field in the id branch
+                    // below (index + snapshot id, the #109 cobweb), and
+                    // `class`'s class_name clear lives in its own branch;
+                    // every other attribute retires HERE (list only).
                     if let Some(snap) = bb.node_props.get_mut(&nid) {
                         snap.attrs.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
                     }
@@ -17218,6 +17222,21 @@ fn make_element_handle(
                         boa_engine::js_string!("class"),
                         pd_clear(JsValue::null()),
                     );
+                    // Mirror the id branch's dedicated-field retirement: clear
+                    // the SNAPSHOT class_name too, or `.cls` and
+                    // getElementsByClassName (which read
+                    // `node_props.class_name`) kept matching inside the run
+                    // while `[class]` / `[class="…"]` retired through the
+                    // remove cobweb — an intra-run split between the two
+                    // spellings that this PR's attribute-list cobweb would
+                    // otherwise introduce (master was stale-consistent: both
+                    // kept matching).
+                    if let Some(nid) =
+                        read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                        && let Some(snap) = b.borrow_mut().node_props.get_mut(&nid)
+                    {
+                        snap.class_name = String::new();
+                    }
                 } else if name == "id" {
                     // (The `id` shortcut property is NOT written here — `id`
                     // is an accessor, and the cobweb below clears the index
@@ -32979,8 +32998,10 @@ mod compound_selector_tests {
     //!
     //! Attribute selectors read `node_props.attrs`, and the setAttribute /
     //! removeAttribute / `el.id` cobwebs keep that list in step, so a same-run
-    //! write is visible to `[attr]` exactly the way `#id` and `.class` see
-    //! their own writes. Pinned below, and stated in the capability docs.
+    //! write is visible to `[attr]`; removing `id` / `class` also retires the
+    //! dedicated snapshot fields, keeping `#id` / `.class` in step with the
+    //! retired `[id]` / `[class]` spellings. Pinned below, and stated in the
+    //! capability docs.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
@@ -33194,8 +33215,10 @@ mod compound_selector_tests {
 
     /// The same-run attribute cobweb: the setAttribute cobweb now keeps
     /// `node_props.attrs` in step, so `[attr]` / `[attr="v"]` selectors see
-    /// the run's writes exactly the way `#id` / `.class` see theirs through
-    /// their dedicated snapshot fields.
+    /// the run's writes while `#id` / `.class` see theirs through their
+    /// dedicated snapshot fields. (Removals: `removeAttribute('id')` /
+    /// `('class')` also retire the dedicated fields — pinned separately in
+    /// `same_run_class_remove_retires_every_spelling`.)
     ///
     /// This is the deliberate successor of this module's old bind-time pin
     /// (the measured master gap was `attrNew=null` while `fastNew=true`,
@@ -33309,6 +33332,32 @@ mod compound_selector_tests {
             out_of(&doc),
             "keep=true keepBare=true added=true removedGone=true",
             "the cobweb must keep the snapshot's original bind-time entries matching"
+        );
+    }
+
+    /// (6e) `removeAttribute('class')` must retire the class through the
+    /// DEDICATED field as well as the attribute list: `.cls` and
+    /// `getElementsByClassName('cls')` read `node_props.class_name`, and
+    /// leaving it set while the remove cobweb retires `[class]` /
+    /// `[class="…"]` splits the spellings inside the run. Mirrors the id
+    /// branch's retirement shape (#109 cobweb: index + snapshot id; here:
+    /// snapshot class_name + attribute list). Both `.cls` elements of the
+    /// fixture must be stripped — one survivor would keep every lookup
+    /// resolving through it.
+    #[test]
+    fn same_run_class_remove_retires_every_spelling() {
+        let out = run(r#"
+            document.getElementById('h').removeAttribute('class');
+            document.getElementById('p1').removeAttribute('class');
+            document.getElementById('out').setText(
+                'clsDot=' + (document.querySelector('.cls') !== null) +
+                ' clsColl=' + document.getElementsByClassName('cls').length +
+                ' clsBracket=' + (document.querySelector('[class="cls"]') !== null) +
+                ' clsBare=' + (document.querySelector('[class]') !== null));
+            "#);
+        assert_eq!(
+            out, "clsDot=false clsColl=0 clsBracket=false clsBare=false",
+            "removeAttribute('class') must retire .cls, the class collection and the [class] spellings together"
         );
     }
 
