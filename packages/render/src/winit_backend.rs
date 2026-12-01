@@ -519,29 +519,19 @@ impl App {
         // below executes page scripts, so it must not run for a document the
         // depth guard will reject — measured before this fix: an untrusted
         // marker printed ~50 ms ahead of the rejection warning.
-        let raw_rejected = {
-            let config = blitz_dom::DocumentConfig {
-                font_ctx: Some(crate::new_embedded_font_context()),
-                ..Default::default()
-            };
-            let raw = HtmlDocument::from_html(&self.active_tab().current_html, config);
-            crate::depth_guard::over_depth_bound(&raw)
-        };
-
-        let html_to_parse: String = if raw_rejected.is_some() {
-            self.active_tab().current_html.clone()
-        } else if cfg!(feature = "js") {
-            #[cfg(feature = "js")]
-            {
-                run_scripts_ssr(&self.active_tab().current_html)
-            }
-            #[cfg(not(feature = "js"))]
-            {
-                self.active_tab().current_html.clone()
-            }
-        } else {
-            self.active_tab().current_html.clone()
-        };
+        // The decision lives in `depth_guard::vet_before_scripts` so it is
+        // testable without a window (round-6 S2 of #208: this logic used to be
+        // inline here and had no coverage at all).
+        #[cfg(feature = "js")]
+        let (_raw_rejected, html_to_parse) = crate::depth_guard::vet_before_scripts(
+            &self.active_tab().current_html,
+            run_scripts_ssr,
+        );
+        #[cfg(not(feature = "js"))]
+        let (_raw_rejected, html_to_parse) =
+            crate::depth_guard::vet_before_scripts(&self.active_tab().current_html, |raw| {
+                raw.to_owned()
+            });
 
         let mut doc = HtmlDocument::from_html(&html_to_parse, doc_config);
         // Clamp the root to the viewport so wide content can't force the page

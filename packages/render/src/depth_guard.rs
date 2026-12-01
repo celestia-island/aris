@@ -76,6 +76,34 @@ pub fn over_depth_bound(doc: &blitz_dom::BaseDocument) -> Option<usize> {
     (depth > max_dom_depth()).then_some(depth)
 }
 
+/// Decide whether a load funnel may run the page's scripts, and return the
+/// html to parse.
+///
+/// THE SEAM the funnels share (extracted so the decision is testable without a
+/// window or a GUI harness — round-6 S2 of #208: the winit funnel's depth logic
+/// had no coverage because it lived inline in `build_doc`):
+///
+///  * parse the RAW html and vet it FIRST — a document we are about to reject
+///    must not execute its scripts while we decide (measured before this split:
+///    an untrusted marker printed ahead of the rejection warning);
+///  * only a document that passes gets `ssr` applied to it.
+///
+/// Returns `(rejected_depth, html_to_parse)`.
+pub fn vet_before_scripts(
+    raw_html: &str,
+    ssr: impl FnOnce(&str) -> String,
+) -> (Option<usize>, String) {
+    // A cheap config is enough for a depth measurement: no fonts, no net.
+    let raw = blitz_html::HtmlDocument::from_html(raw_html, blitz_dom::DocumentConfig::default());
+    let rejected = over_depth_bound(&raw);
+    drop(raw);
+    if rejected.is_some() {
+        (rejected, raw_html.to_owned())
+    } else {
+        (None, ssr(raw_html))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +134,53 @@ mod tests {
     /// coverage at all — removing it left every test green). Rows:
     /// unset=512, 0/1/63 -> 64, 64 -> 64, 100 -> 100, 2048 -> 2048,
     /// 2049/100000 -> 2048, non-numeric -> 512, " 300 " -> 300.
+    /// THE SEAM pin (round-6 S2 of #208): the shared load decision must vet the
+    /// raw html BEFORE the SSR pass, so a document that will be rejected never
+    /// runs its scripts. Measured shapes: rejected raw → the ssr closure is
+    /// never called and the raw html comes back unchanged; accepted raw → the
+    /// closure's output is what gets parsed.
+    #[test]
+    fn vet_before_scripts_skips_the_ssr_pass_for_a_rejected_document() {
+        let deep = {
+            let mut h = String::from("<html><body>");
+            for _ in 0..4000 {
+                h.push_str("<div>");
+            }
+            h.push_str("leaf");
+            for _ in 0..4000 {
+                h.push_str("</div>");
+            }
+            h.push_str("</body></html>");
+            h
+        };
+        // Rejected: the closure must NOT run (track it), and the html must be
+        // the raw one (the error page is substituted later by the caller).
+        let mut ran = false;
+        let (rejected, html) = vet_before_scripts(&deep, |raw| {
+            ran = true;
+            format!("{raw}<!--SSR-->")
+        });
+        assert!(rejected.is_some(), "the deep fixture must be rejected");
+        assert!(!ran, "the SSR pass must not run for a document we reject");
+        assert!(
+            !html.contains("SSR"),
+            "the raw html must come back untouched"
+        );
+
+        // Accepted: the closure DOES run and its output is returned.
+        let mut ran_ok = false;
+        let (ok, html_ok) = vet_before_scripts("<html><body><p>x</p></body></html>", |raw| {
+            ran_ok = true;
+            format!("{raw}<!--SSR-->")
+        });
+        assert!(ok.is_none(), "the shallow fixture must pass");
+        assert!(ran_ok, "the SSR pass must run for an accepted document");
+        assert!(
+            html_ok.contains("SSR"),
+            "the SSR output must be what gets parsed"
+        );
+    }
+
     #[test]
     fn the_env_override_is_clamped_to_the_safe_window() {
         // Serialise env mutation across this module's tests.

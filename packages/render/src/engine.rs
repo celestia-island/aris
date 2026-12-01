@@ -96,21 +96,13 @@ impl EngineDocument {
         // page script runs. (Round-3 S1 of #208: the SSR pre-pass used to run
         // here, ahead of the guard, so a rejected document's scripts executed
         // anyway — measured with a console.log marker.)
-        let raw_doc = HtmlDocument::from_html(html, DocumentConfig::default());
-        let rejected = crate::depth_guard::over_depth_bound(&raw_doc);
-        drop(raw_doc);
-
-        // SSR-style pre-pass under `js`: page scripts run once at load time,
-        // and any `document.write` output is spliced in before parsing. SKIPPED
-        // for a document the guard will reject — untrusted input must not run.
+        // The shared seam (see `depth_guard::vet_before_scripts`): vet the RAW
+        // html first, and only apply the SSR pre-pass to a document that
+        // passes — untrusted input must not run while we decide.
         #[cfg(feature = "js")]
-        let html = if rejected.is_some() {
-            html.to_owned()
-        } else {
-            ssr_pre_pass(html)
-        };
+        let (rejected, html) = crate::depth_guard::vet_before_scripts(html, ssr_pre_pass);
         #[cfg(not(feature = "js"))]
-        let html = html.to_owned();
+        let (rejected, html) = crate::depth_guard::vet_before_scripts(html, |raw| raw.to_owned());
 
         let mut doc = HtmlDocument::from_html(&html, doc_config);
         if let Some(sheet) = ua_stylesheet {
@@ -122,13 +114,19 @@ impl EngineDocument {
         // for the measured thresholds). Substitute an error page; the
         // rejected document's drop is a flat arena walk and stays safe.
         let mut too_deep: Option<usize> = None;
-        // Vet BOTH: the raw pre-vet above stops untrusted scripts from running
-        // at all, and this post-parse check catches a document that becomes
-        // deep only CANNOT happen here (SSR was skipped when raw was rejected)
-        // — but a document that was shallow raw and deep AFTER the SSR pass
-        // MUST be caught too, or `document.write()` walks past the guard into
-        // `resolve()` and kills the process (round-5 S1: a 129-byte page built
-        // 3000 levels that way and aborted with a stack overflow).
+        // TWO checks, each guarding a different property:
+        //
+        //  * `rejected` (the raw pre-vet, above) guards the SECURITY property:
+        //    a document we are about to reject must not run its scripts.
+        //  * `post_depth` (here) guards the CRASH property: a document that is
+        //    shallow when parsed but deep afterwards must still be rejected, or
+        //    `document.write()` walks past the guard into `resolve()` and kills
+        //    the process (round-5 S1: a 129-byte page built 3000 levels that
+        //    way and aborted with a stack overflow).
+        //
+        // Neither subsumes the other: skipping the post check lets a
+        // write-deepened page abort; skipping the pre check lets a rejected
+        // page's scripts run.
         let post_depth = crate::depth_guard::over_depth_bound(&doc);
         if let Some(depth) = rejected.or(post_depth) {
             too_deep = Some(depth);
