@@ -79,20 +79,19 @@ ARIS renders to a pixel buffer which can be displayed through multiple backends:
 
 ```
 aris/
-├── packages/
-│   ├── render/        # Rendering pipeline (Blitz + Vello CPU)
+├── packages/            # Engine workspace (repository-root Cargo.toml)
+│   ├── render/          # Rendering pipeline (Blitz + Vello CPU)
 │   │   ├── src/lib.rs          # Public API
 │   │   ├── src/fbdev.rs        # /dev/fb0 mmap backend
 │   │   ├── src/winit_backend.rs # Desktop window backend
 │   │   └── src/bin/            # render_lagrange, render_window, etc.
 │   ├── js/             # Boa JS engine bridge (aris-js)
-│   ├── wasm/           # Wasmtime WASM host + WIT adapter
-│   ├── abi/            # Linux ABI compatibility layer
-│   ├── core/           # PID 1 system supervisor
-│   └── common/         # Shared types
-├── configs/            # Board configurations
-├── board/              # Device trees, boot scripts
-├── kernel/             # Kernel patches (when on Linux)
+│   └── wasm/           # Wasmtime WASM host + WIT adapter
+├── firmware/           # Second, independent Cargo workspace
+│   ├── Cargo.toml
+│   ├── core/           # PID 1 system supervisor (aris-core)
+│   └── abi/            # Linux ABI compatibility layer (aris-abi)
+├── configs/            # Board configurations, overlays, kernel patches
 └── scripts/            # Build and test automation
 ```
 
@@ -108,7 +107,7 @@ let pixels: Vec<u8> = render_html("<h1>Hello</h1>", 800, 600)?;
 ### 2. Standalone (Desktop Browser)
 Run the `render_window` binary for a full desktop browser window:
 ```bash
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --features "winit js" --bin render_window
 ```
 
 

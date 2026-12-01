@@ -21,6 +21,8 @@ __pycache__/
 
 dist/
 packages/js/target/
+# The firmware line is a second Cargo workspace with its own target directory.
+/firmware/target/
 
 # celestia-devtools: staged-on-demand shared justfile recipes (just fetch)
 /.just/
@@ -40,9 +42,6 @@ packages/js/target/
 /tests/fixtures/*.rgba
 /tests/fixtures/*.html
 /tests/fixtures/*.jpg
-
-# 顶层 kei_desktop.html 是 PPM 格式的样例图像（文件名误导），保留在树里。
-# （如果未来改为生成产物，再添加到 ignore）
 
 .cargo/config.toml
 

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """QEMU desktop launcher for aris HMI testing.
 
-Boots a Linux kernel + aris rootfs in QEMU with virtio-gpu display,
-launching the HMI kiosk browser (Blitz + Vello CPU, fbdev backend)
-pointed at the evernight dashboard.
+Boots a prebuilt kernel image and an initramfs in QEMU with a virtio-gpu
+display. The launcher builds nothing: it looks for the kernel where the
+selected kernel backend leaves it (the board's output directory or the
+system QEMU kernel for the Linux backend; kei's build output for the kei
+backend), the initramfs in kei's test build or the same output directory,
+and it only reports which ``[display] engine`` the board config selects —
+it does not put any display binary into an image. ``configs/qemu-hmi.toml``
+selects ``blitz-vello``, whose display binary is ``kei_fbtest``, a
+fixed-pattern framebuffer smoke test (nothing in that path renders HTML);
+the default board config selects ``none``.
 
 Usage:
     python3 scripts/qemu_desktop.py [board] [--kernel-source linux|kei]
@@ -16,10 +23,9 @@ The script reads the board config from configs/<board>.toml to determine:
   - QEMU machine type and CPU
   - evernight features to compile
 
-The rendering engine is Blitz + Vello CPU rendering directly to /dev/fb0
-via virtio-gpu. No X11/Wayland compositor required. The aris kiosk binary
-(kei_fbtest or similar) runs inside the VM and writes RGBA frames to the
-framebuffer.
+When the image carries ``kei_fbtest``, it runs inside the VM and writes to
+the framebuffer that virtio-gpu exposes; no X11/Wayland compositor is
+involved. With ``engine = "none"`` the VM is headless and the script says so.
 """
 
 import argparse

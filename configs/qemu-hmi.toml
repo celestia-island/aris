@@ -1,21 +1,22 @@
 # QEMU HMI board — virtual machine with display for desktop system testing.
 #
-# This board config is used for Phase 1 of the desktop system roadmap:
-# validating the HMI kiosk browser on a standard Linux kernel in QEMU
-# before porting to kei. The rendering engine is now Blitz + Vello CPU
-# (replacing the earlier WebKitGTK/Cogs approach).
+# This board config was created for Phase 1 of the desktop system roadmap:
+# exercising the HMI display path on a standard Linux kernel in QEMU before
+# porting to kei. Its `[display] engine` is ``blitz-vello`` (a historical
+# name): that engine only cross-compiles the ``kei_fbtest`` framebuffer smoke
+# test — no HTML kiosk is built from this config today.
 #
 # Usage:
 #   just build-board qemu-hmi --kernel-source linux
 #   python3 scripts/qemu_desktop.py qemu-hmi
 #
 # Architecture:
-#   aris_browser (Blitz + Vello CPU, fbdev backend) → /dev/fb0
+#   kei_fbtest (framebuffer smoke test, no HTML renderer) → /dev/fb0
 #   virtio-gpu exposes /dev/fb0 → QEMU SDL/GTK window
 #
 # Cross-compile target for aarch64:
 #   cargo zigbuild --target aarch64-unknown-linux-musl --release
-#       -p aris-render --features "fbdev" --bin kei_fbtest
+#       -p aris-render --no-default-features --bin kei_fbtest
 #   (requires cargo-zigbuild + zig installed)
 
 name = "qemu-hmi"
@@ -47,9 +48,9 @@ entelecheia_server = "ws://entelecheia.local:8443/api/ws"
 [usb_gadget]
 enabled = false
 
-# Local HMI display — Blitz + Vello CPU rendering to /dev/fb0.
-# The aris kiosk binary renders directly to the framebuffer provided
-# by virtio-gpu, no X11/Wayland compositor required.
+# Local HMI display. The `blitz-vello` engine name is historical: today it
+# cross-compiles `kei_fbtest`, a fixed-pattern framebuffer smoke test — not
+# an HTML kiosk. It writes to the framebuffer provided by virtio-gpu.
 [display]
 engine = "blitz-vello"
 resolution = [1280, 800]

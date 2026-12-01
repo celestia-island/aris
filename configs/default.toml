@@ -1,6 +1,7 @@
 # Default board configuration template.
 # Copy this to create a new board config.
-# See common::BoardConfig for all supported fields.
+# There is no Rust schema for these files: the fields are read by the Python
+# build scripts (scripts/build.py load_board_config, scripts/build_browser.py).
 
 # Board display name
 name = ""
@@ -61,10 +62,16 @@ usb_net_cidr = 24
 usb_net_dhcp_start = "10.0.99.100"
 usb_net_dhcp_end = "10.0.99.200"
 
-# Local HMI display (Chromebook-style: the gateway renders its own dashboard
-# on an attached screen, not just serving a web page to a host browser).
+# Local HMI display (original "Chromebook-style" design: the gateway renders
+# its own dashboard on an attached screen). STATUS: no board image built from
+# this repository renders a dashboard today. The `blitz-vello` engine only builds a
+# fixed-pattern framebuffer smoke test; `webkitgtk` and `servo` have real but
+# legacy builders that no shipped config selects; `cef` is a stub (its builder
+# prints instructions and returns False on every architecture).
 #
-# `engine` selects the browser engine used to render the HMI:
+# `engine` selects the display binary builder to run:
+#   "blitz-vello" — cross-compiles the `kei_fbtest` framebuffer smoke test
+#                (historical name; no HTML renderer).
 #   "webkitgtk" — WebKitGTK via Cogs/Epiphany (best prebuilt availability;
 #                apt has arm64 packages. ~150-250MB RAM. Good CSS/JS compat.)
 #   "servo"     — Servo engine (Rust, lightweight ~50-80MB RAM, but fewer
@@ -80,7 +87,8 @@ usb_net_dhcp_end = "10.0.99.200"
 engine = "none"
 # Resolution in pixels (ignored if engine = "none").
 resolution = [1024, 768]
-# The URL the kiosk browser loads on boot (the gateway's own dashboard).
+# URL the generated init script passes to the display binary (the
+# `kei_fbtest` smoke test ignores it).
 kiosk_url = "http://127.0.0.1:8080/"
 # Extra args passed to the browser engine (e.g. "--disable-gpu --single-process").
 extra_args = ""

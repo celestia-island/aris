@@ -2,6 +2,7 @@
 name = "aris-render"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license-file.workspace = true
 description = "HTML/CSS rendering pipeline for aris HMI — Blitz + Vello CPU + /dev/fb0"
@@ -27,9 +28,8 @@ anyrender_vello_cpu = { version = "0.19", optional = true }
 # kurbo + peniko for Canvas 2D vector geometry (must match anyrender's versions).
 kurbo = "0.13"
 peniko = "0.6"
-# For embedded font registration (render_html_with_font).
+# Font stack for text shaping and font collection (embedded font registration).
 # All font stack crates come from crates.io (no local forks).
-linebender_resource_handle = { version = "0.1", optional = true }
 parley = { version = "0.13", default-features = false, features = [
     "std",
 ], optional = true }
@@ -75,20 +75,12 @@ image = { version = "0.25", default-features = false, features = [
 
 # Dev-only: PNG encoding for the offscreen_chrome test binary.
 png = { version = "0.18", optional = true }
-# WebGL rendering backend (wgpu + naga for GLSL→WGSL translation).
-wgpu = { version = "30", optional = true }
-naga = { version = "30", features = ["wgsl-out", "glsl-in"], optional = true }
-pollster = { version = "1", optional = true }
-# WebRTC support (str0m = pure Rust sans-IO WebRTC, with pure Rust crypto).
-str0m = { version = "0.26", default-features = false, features = [
-    "rust-crypto",
-], optional = true }
 
 [features]
 default = ["desktop", "render"]
-# Minimal fbdev-only build: no Blitz/Vello, just Frame + FbDevBackend.
-# Use: cargo build --no-default-features --features fbdev
-fbdev = []
+# Minimal framebuffer-only build: no Blitz/Vello, just Frame + FbDevBackend.
+# FbDevBackend is gated on unix, not on a feature, so this is simply:
+#   cargo build --no-default-features
 # HTML rendering engine (Blitz DOM + Vello CPU + parley fonts).
 render = [
     "dep:blitz-dom",
@@ -97,7 +89,6 @@ render = [
     "dep:blitz-html",
     "dep:anyrender",
     "dep:anyrender_vello_cpu",
-    "dep:linebender_resource_handle",
     "dep:parley",
     "dep:keyboard-types",
     "dep:png",
@@ -110,10 +101,6 @@ js = ["dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
 # PNG encoding/decoding only (for pre-rendered framebuffer assets, e.g. the
 # kei vtty console frame embedded by kei_tty).
 png = ["dep:png"]
-# WebGL support via wgpu (GLSL→WGSL via naga, renders to offscreen texture).
-webgl = ["dep:wgpu", "dep:naga", "dep:pollster"]
-# WebRTC support via str0m (pure Rust sans-IO WebRTC).
-webrtc = ["dep:str0m"]
 # Desktop browser output via winit + softbuffer (Windows/Linux/macOS), with
 # a full browser chrome: address bar, back/forward, HTTP networking.
 winit = [
@@ -133,7 +120,6 @@ winit = [
 # skips them. Run a specific bin with the explicit feature set, e.g.:
 #   cargo run -p aris-render --features "winit js" --bin aris_browser
 #   cargo run -p aris-render --features "winit js" --bin conformance_test
-#   cargo run -p aris-render --features "winit js webgl" --bin offline_webgl_test
 # kei_* bins additionally require #[cfg(unix)] gate (file-level) since they
 # use libc::{ioctl,fcntl,poll,AF_INET,sockaddr_in,...} that don't exist on Windows.
 [[bin]]
@@ -225,11 +211,6 @@ required-features = ["winit", "js"]
 name = "offline_timer_test"
 path = "src/bin/offline_timer_test.rs"
 required-features = ["winit", "js"]
-
-[[bin]]
-name = "offline_webgl_test"
-path = "src/bin/offline_webgl_test.rs"
-required-features = ["winit", "js", "webgl"]
 
 [[bin]]
 name = "offscreen_chrome"

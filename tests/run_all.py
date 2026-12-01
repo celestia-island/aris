@@ -93,15 +93,32 @@ def main():
         run_test("Test 5: Windows installer (Wine)",
             ["python3", os.path.join(SCRIPT_DIR, "installer", "test_windows_wine.py")], 30)))
 
+    # ── Workspace layout ───────────────────────────────────
+    # Structural contract of the engine / firmware split (pure Python).
+    results.append(("Workspace layout",
+        run_test("Workspace layout",
+            ["python3", os.path.join(SCRIPT_DIR, "unit", "test_workspace_layout.py")], 30)))
+    # The build scripts' shim over celestia-devtools must keep importing.
+    results.append(("Build shim (build_env)",
+        run_test("Build shim (build_env)",
+            ["python3", os.path.join(SCRIPT_DIR, "unit", "test_build_env.py")], 30)))
+
     # ── Rust tests ────────────────────────────────────────────
     results.append(("Rust unit tests",
         run_test("Rust unit tests",
             ["cargo", "test", "--workspace"], 120)))
+    # The firmware line is a second Cargo workspace; cover it too.
+    results.append(("Firmware Rust unit tests",
+        run_test("Firmware Rust unit tests",
+            ["cargo", "test", "--locked", "--workspace", "--manifest-path", "firmware/Cargo.toml"], 120)))
 
     # ── Clippy ────────────────────────────────────────────
     results.append(("Clippy lint",
         run_test("Clippy",
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], 60)))
+    results.append(("Firmware clippy lint",
+        run_test("Firmware clippy",
+            ["cargo", "clippy", "--locked", "--workspace", "--manifest-path", "firmware/Cargo.toml", "--", "-D", "warnings"], 60)))
 
     # ── Summary ────────────────────────────────────────────
     print()
