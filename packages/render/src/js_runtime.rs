@@ -173,12 +173,24 @@ pub(crate) struct Bridge {
     /// it, so replacing it is what makes the page's own handle the identity
     /// its node answers with.
     minted_handles: HashSet<u64>,
-    /// Node ids a page handle was completed onto by
-    /// [`complete_materialised_handles`]. Survives a rebind on purpose: the
-    /// completion is re-asserted once per window (the bind clears
-    /// `element_handle_cache`), and this set is what lets Gate 1 recognise a
-    /// pending it already completed rather than re-reject it as stale.
-    completed_nids: HashSet<u64>,
+    /// node id -> the PAGE'S OWN handle the completion asserted onto that node
+    /// ([`complete_materialised_handles`]). Survives a rebind on purpose: the
+    /// bind clears `element_handle_cache`, and THIS map is what the populate
+    /// path consults (`cached_element_handle_inner` phase 1) so the FIRST
+    /// lookup of the next window surfaces the page's object instead of minting
+    /// a twin. Without it the bind-time `populate_doc_elements` walk re-minted
+    /// a twin for every previously-materialised node, and every identity
+    /// lookup before that window's completion answered with the twin —
+    /// `querySelector('i') === m` was false on every bind after the first
+    /// (measured, PR #194's recorded follow-up). The keys carry what
+    /// `completed_nids` used to (Gate 1's re-assertion guard).
+    ///
+    /// Bounded by the ELEMENTS THE PAGE CREATED (one entry per completed
+    /// pending — the same bound as `retired_pids`), not by binds. The handle
+    /// is deliberately denormalised from `retired_pids`' `(pid, (nid, handle))`
+    /// shape: the populate path knows the NODE id, and a pid scan per mint
+    /// would reintroduce per-lookup linear work.
+    completed_page_handles: HashMap<u64, JsObject>,
     /// Pids retired by [`Self::retire_pids_below_watermark`], each mapped to
     /// the node it materialised and (when it had one) the PAGE'S OWN handle.
     ///
@@ -630,9 +642,11 @@ impl JsRuntime {
             .retain(|pid, _| *pid >= watermark);
         // NOT cleared here: keyed by NODE id, and a node keeps its identity
         // across a rebind. `minted_handles` is the engine-vs-page distinction
-        // and stays true for the life of the runtime; `completed_nids` records
-        // which nodes a page handle owns. Both are bounded by the tree's node
-        // count, not by the number of binds.
+        // and stays true for the life of the runtime; `completed_page_handles`
+        // records which nodes a page handle owns — and is the map the populate
+        // path consults so the next window's first lookup already surfaces the
+        // page's object. Bounded by the elements the page created, not by the
+        // number of binds.
     }
 
     /// Fire any click listeners attached to `node_id`. Each listener function
@@ -3538,28 +3552,56 @@ fn cached_element_handle_inner(
             h
         }
         None => {
-            // MINT with NO bridge borrow live. `make_element_handle` reads the
-            // bridge only through short scoped borrows of its own closures, so
-            // it is safe here — that is exactly what the old code got wrong by
-            // calling it from under the caller's populate-time borrow.
-            let h = make_element_handle(ctx, Gc::clone(bridge), nid, None)?;
-            // Cache BEFORE anyone can re-enter: this is what makes the parent
-            // hops resolve to the SAME object, and what stops a cyclic tree
-            // from minting the same node twice.
-            //
-            // ORDERING INVARIANT (round-2 S1 of PR #163): mint -> insert ->
-            // populate, in that order, and the insert must win the Gc write
-            // borrow. If this insert is moved AFTER populate_props, the next
-            // populate-time mint finds the cache empty and mints again, and
-            // ~279 suite tests fail with `GcCell already borrowed` — that
-            // failure is loud but says nothing about WHY, so this note is the
-            // why: the insert must stay first.
-            {
-                let mut bb = bridge.borrow_mut();
-                bb.element_handle_cache.borrow_mut().insert(nid, h.clone());
-                bb.minted_handles.insert(nid);
+            // CROSS-BIND RE-POINT (populate half, closes PR #194's recorded
+            // follow-up): a node whose page handle the completion already
+            // asserted must NOT be re-minted. Serving the recorded object
+            // here is what makes the FIRST lookup and the FIRST mirror seed
+            // of the new window answer with the page's own handle — before
+            // this, the mint below produced the twin that made
+            // `querySelector('i') === m` false on every bind after the
+            // first (measured), because the completion pass only re-homes
+            // the cache AFTER the window's script has run. The served object
+            // is deliberately NOT recorded in `minted_handles`: it is the
+            // page's own object, not engine bookkeeping, and Gate 2b must
+            // keep treating a mismatch against it as a theft.
+            let served = bridge.borrow().completed_page_handles.get(&nid).cloned();
+            match served {
+                Some(h) => {
+                    // Same insert-before-anyone-re-enters discipline as the
+                    // mint below (the ordering invariant of PR #163): the
+                    // parent hops must resolve to THIS object.
+                    bridge
+                        .borrow_mut()
+                        .element_handle_cache
+                        .borrow_mut()
+                        .insert(nid, h.clone());
+                    h
+                }
+                None => {
+                    // MINT with NO bridge borrow live. `make_element_handle` reads the
+                    // bridge only through short scoped borrows of its own closures, so
+                    // it is safe here — that is exactly what the old code got wrong by
+                    // calling it from under the caller's populate-time borrow.
+                    let h = make_element_handle(ctx, Gc::clone(bridge), nid, None)?;
+                    // Cache BEFORE anyone can re-enter: this is what makes the parent
+                    // hops resolve to the SAME object, and what stops a cyclic tree
+                    // from minting the same node twice.
+                    //
+                    // ORDERING INVARIANT (round-2 S1 of PR #163): mint -> insert ->
+                    // populate, in that order, and the insert must win the Gc write
+                    // borrow. If this insert is moved AFTER populate_props, the next
+                    // populate-time mint finds the cache empty and mints again, and
+                    // ~279 suite tests fail with `GcCell already borrowed` — that
+                    // failure is loud but says nothing about WHY, so this note is the
+                    // why: the insert must stay first.
+                    {
+                        let mut bb = bridge.borrow_mut();
+                        bb.element_handle_cache.borrow_mut().insert(nid, h.clone());
+                        bb.minted_handles.insert(nid);
+                    }
+                    h
+                }
             }
-            h
         }
     };
 
@@ -3697,22 +3739,26 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
             // promotion stays in place. A handle whose pending no longer maps
             // to a LIVE node is rejected below by the cache/anchor gates.
             //
-            // WHAT THIS DOES **NOT** BUY (measured, and previously claimed
-            // here in error): after the first window, `querySelector('i') ===
-            // m` is FALSE on every subsequent bind, for the completed handle
+            // WHAT THIS DOES **NOT** BUY on its own (measured, and previously
+            // claimed here in error): after the first window, `querySelector('i')
+            // === m` was FALSE on every subsequent bind, for the completed handle
             // AND for a plain `createElement` handle alike. The reason is not
-            // this pass — it is that the bind clears `element_handle_cache`
-            // and `populate_doc_elements` mints a TWIN for the node from
-            // `node_props` before `apply_ops` runs. Re-promoting here puts the
-            // page's object back into the cache, but lookups that ran earlier
-            // in the SAME script (and every `_children` / `children` mirror
-            // seeded in that window) still hold the twin. Closing that needs
-            // the mirror and the completion pass to coordinate the re-point;
-            // it is tracked as a follow-up, not claimed as working.
+            // this pass — the bind clears `element_handle_cache` and
+            // `populate_doc_elements` minted a TWIN for the node from
+            // `node_props` before `apply_ops` runs, so every lookup and every
+            // `_children` / `children` mirror seeded in that window answered
+            // with the twin until this pass re-homed the cache AFTER the
+            // script. That follow-up is CLOSED here, in two halves: the
+            // populate path now SERVES the page's own handle for a completed
+            // node (`completed_page_handles` — no twin is minted at all), and
+            // this pass collects + batch-repoints any mirror slot a twin did
+            // reach (see `mirror_repoints` / `repoint_collected_mirrors`).
             if bb.pending_run.get(&pid).copied() != Some(bb.run_epoch) {
                 // Same node, earlier window: allowed — but only for a pending
                 // whose handle is still the one this runtime minted.
-                if !bb.minted_handles.contains(&nid) && !bb.completed_nids.contains(&nid) {
+                if !bb.minted_handles.contains(&nid)
+                    && !bb.completed_page_handles.contains_key(&nid)
+                {
                     continue;
                 }
             }
@@ -3731,7 +3777,24 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
         return;
     }
     let mut completed: HashSet<u32> = HashSet::new();
-    let mut candidates_done: Vec<(u32, u64)> = Vec::new();
+    let mut candidates_done: Vec<(u32, u64, boa_engine::object::JsObject)> = Vec::new();
+    // CROSS-BIND MIRROR RE-POINT (collect half): triples of
+    // (mirror_parent_object, twin, page_handle) gathered DURING this single
+    // pass, executed in one batch AFTER it — see `repoint_collected_mirrors`.
+    // A twin reaching this pass is a cache entry that is not the page's own
+    // handle: with the populate-side serve (`cached_element_handle_inner`
+    // phase 1) in place that no longer happens on the pinned shapes, and this
+    // collection stays empty; the batch is the net that keeps ONE OBJECT PER
+    // NODE if a twin did get seeded into a mirror this window. Collecting
+    // here (instead of repointing inline per node) is what keeps the pass
+    // single-traversal: the batch walks each AFFECTED mirror array exactly
+    // once, where an inline repoint walked the parent's mirror once PER NODE.
+    let mut mirror_repoints: Vec<(
+        boa_engine::object::JsObject,
+        boa_engine::object::JsObject,
+        u64,
+        boa_engine::object::JsObject,
+    )> = Vec::new();
     for (pid, nid, handle) in candidates {
         // Gate 2: one completion per pending, and never over a live handle
         // the page is already using for this node.
@@ -3767,6 +3830,42 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
             demote_pending_handle(ctx, &handle);
             continue;
         }
+        // Collect the mirror re-point facts BEFORE the cache insert below
+        // replaces the twin: whatever the cache holds for `nid` right now and
+        // is not the page's own handle is exactly the object this window's
+        // mirror seeding could have installed into the parent's `_children`.
+        {
+            let twin = bridge
+                .borrow()
+                .element_handle_cache
+                .borrow()
+                .get(&nid)
+                .cloned()
+                .filter(|t| !JsObject::equals(t, &handle));
+            if let Some(twin) = twin {
+                let parent_nid = bridge
+                    .borrow()
+                    .node_props
+                    .get(&nid)
+                    .map(|s| s.parent_id)
+                    .filter(|&p| p > 0);
+                if let Some(parent_nid) = parent_nid {
+                    let parent = bridge
+                        .borrow()
+                        .element_handle_cache
+                        .borrow()
+                        .get(&parent_nid)
+                        .cloned();
+                    if let Some(parent_obj) = parent {
+                        // The node id rides along so the batch can match the
+                        // `_arisId` clause WITHOUT re-reading the twin's id
+                        // (`read_handle_id` allocates a `Context::default()`
+                        // per call — one read here, none in the walk).
+                        mirror_repoints.push((parent_obj, twin, nid, handle.clone()));
+                    }
+                }
+            }
+        }
         let pd = |v: JsValue| {
             boa_engine::property::PropertyDescriptor::builder()
                 .value(v)
@@ -3784,7 +3883,7 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
         // `read_pending(this)`-gated, and `read_pending` would still answer
         // for a 0. Removal is what moves the handle onto the node paths.
         let _ = handle.delete_property_or_throw(boa_engine::js_string!("_pending"), ctx);
-        candidates_done.push((pid, nid));
+        candidates_done.push((pid, nid, handle.clone()));
         // `populate_props` refreshes the SNAPSHOT-backed members from the
         // node (tag / attributes NamedNodeMap / text mirror). Same cycle guard
         // as the cache path: a handle reached as somebody's parent must not
@@ -3814,8 +3913,119 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
         for pid in &completed {
             bb.pending.remove(pid);
         }
-        for (_, nid) in &candidates_done {
-            bb.completed_nids.insert(*nid);
+        for (_, nid, handle) in &candidates_done {
+            let _ = bb.completed_page_handles.insert(*nid, handle.clone());
+        }
+    }
+    // CROSS-BIND MIRROR RE-POINT (execute half): one traversal per AFFECTED
+    // mirror array, after the pass — never per node inside it.
+    repoint_collected_mirrors(ctx, mirror_repoints);
+}
+
+/// Execute the mirror re-points the completion pass collected.
+///
+/// Takes `(mirror_parent_object, twin, twin_node_id, page_handle)` tuples and
+/// re-points every `_children` slot that still holds the twin onto the page's
+/// own handle. The WHOLE POINT of batching: the tuples are grouped by parent
+/// object, and each AFFECTED mirror array is fetched and walked exactly ONCE,
+/// replacing every collected twin in a single pass. The previous attempt's
+/// WIP did the opposite — one full mirror walk PER completed node — which
+/// turned the 30-bind probe (>150 completed pids re-asserted per window) into
+/// a >60 s hang on this very lane (reproduced under mutation below: the
+/// per-node shape never finished the 30-bind test inside 600 s, while the
+/// batch stayed at master's cost even with twins present).
+///
+/// Matching order is the mirror family's (identity first, then `_arisId` —
+/// the L940 slot consolidation): the twin the completion saw in the cache IS
+/// the object the seeding pushed, so identity matches; the `_arisId` clause
+/// covers a seeded entry that was re-minted between the seed and this batch.
+///
+/// `childNodes` / `children` need no separate re-point: they are accessors
+/// over the same `_children` array (the live store), and the document-level
+/// mirror holds only the parsed documentElement — never a page handle.
+fn repoint_collected_mirrors(
+    ctx: &mut Context,
+    repoints: Vec<(
+        boa_engine::object::JsObject,
+        boa_engine::object::JsObject,
+        u64,
+        boa_engine::object::JsObject,
+    )>,
+) {
+    if repoints.is_empty() {
+        return;
+    }
+    // Group by parent object (identity equality), preserving one walk per
+    // affected array even when several twins share a parent.
+    let mut groups: Vec<(
+        boa_engine::object::JsObject,
+        Vec<(
+            boa_engine::object::JsObject,
+            u64,
+            boa_engine::object::JsObject,
+        )>,
+    )> = Vec::new();
+    for (parent, twin, nid, handle) in repoints {
+        match groups
+            .iter_mut()
+            .find(|(p, _)| JsObject::equals(p, &parent))
+        {
+            Some((_, replacements)) => replacements.push((twin, nid, handle)),
+            None => groups.push((parent, vec![(twin, nid, handle)])),
+        }
+    }
+    let pd = |val: JsValue| {
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(val)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    for (parent, replacements) in groups {
+        let arr = get_or_create_children(&parent, ctx);
+        let Ok(len) = arr.length(ctx) else {
+            continue;
+        };
+        let len = len as u32;
+        for i in 0..len {
+            let Ok(elem) = arr.at(i, ctx) else {
+                continue;
+            };
+            let Some(elem_obj) = elem.as_object() else {
+                continue;
+            };
+            // Identity first — a pointer compare, no engine work. Only when
+            // identity misses everywhere does the slot's `_arisId` get read
+            // (ONE `Context::default()` per slot, and only on that miss):
+            // matching per (slot, replacement) PAIR with an id read each is
+            // O(slots x replacements) context creations, which measured as
+            // an O(N^3) total blow-up on the 30-bind probe (>540 s with the
+            // populate-side serve disabled; the serve normally keeps this
+            // batch empty, so the green lane never sees it). The twin's own
+            // id is never re-read here — the completion carried it in the
+            // triple.
+            let mut replacement: Option<&boa_engine::object::JsObject> = None;
+            for (t, _, h) in &replacements {
+                if JsObject::equals(t, &elem_obj) {
+                    replacement = Some(h);
+                    break;
+                }
+            }
+            if replacement.is_none() {
+                let elem_id = read_handle_id(&JsValue::from(elem_obj.clone()));
+                if let Some(elem_id) = elem_id {
+                    replacement = replacements
+                        .iter()
+                        .find_map(|(_, nid, h)| (*nid == elem_id).then_some(h));
+                }
+            }
+            // The `_arisId` clause can also match the page's own handle
+            // already sitting in the slot; re-pointing that slot is a
+            // same-object write, which is exactly the desired end state.
+            if let Some(handle) = replacement {
+                let _ = arr.insert_property(i, pd(JsValue::from(handle.clone())));
+            }
         }
     }
 }
@@ -33073,6 +33283,144 @@ mod compound_selector_tests {
             out,
             "#h=1 #hId=true .cls=2 .clsFirst=h div=3 divFirst=h divUp=h *=9 starNull=true emptyKey=true emptyDot=true",
             "the four fast paths (and their empty-key / case rules) must be untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod crossbind_identity_tests {
+    //! The cross-bind twin-object fix (PR #194's recorded follow-up).
+    //!
+    //! A `createElement` handle `m` completed onto its node in run 1 must stay
+    //! THE object every surface hands back in run 2+ on the SAME runtime.
+    //! Before this fix every bind cleared `element_handle_cache` and
+    //! `populate_doc_elements` minted a TWIN for the previously-materialised
+    //! node, so every identity lookup before that window's completion pass
+    //! answered with the twin — measured as `qs=false byId=false kids=false
+    //! tag=false` on the second and third bind (the completion pass runs
+    //! after the script, too late for its own window's reads; its post-run
+    //! cache re-home only healed `qs`/`byId` in a timer turn, never the
+    //! mirrors).
+    //!
+    //! Two halves close it: the populate path serves the page's recorded
+    //! object for a completed node (`completed_page_handles`), and the
+    //! completion pass collects + batch-repoints any mirror slot a twin did
+    //! reach. The assertions here are evaluated IN the second script — the
+    //! pre-completion window whose reads were exactly the ones that failed.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    /// THE acceptance shape: run 1 appends `<i id="x">` via the page's own
+    /// handle `m`; run 2 — a second bind on the same runtime — must surface
+    /// THAT object from `querySelector`, `getElementById`, the parent's
+    /// `children` mirror and `getElementsByTagName`, all read IN the script
+    /// (pre-completion). Run 3 re-asserts the "window 2+" claim.
+    #[test]
+    fn a_second_bind_surfaces_the_page_handles_own_object() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            "#,
+        );
+        // Second bind: the in-script identity reads. `m` is the global the
+        // first script created; `alive` proves it survived the rebind so a
+        // false below can only be the twin, not a lost variable.
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h2 = document.getElementById('h');
+            document.getElementById('out').setText(
+                'alive=' + (typeof m !== 'undefined') +
+                ' qs=' + (document.querySelector('i') === m) +
+                ' byId=' + (document.getElementById('x') === m) +
+                ' kids=' + (h2.children[0] === m) +
+                ' tag=' + (document.getElementsByTagName('i')[0] === m));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "alive=true qs=true byId=true kids=true tag=true",
+            "the second bind must surface THE object the page created, on every lookup surface"
+        );
+        // Third bind: the identity must hold on every subsequent window too,
+        // not just once.
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h3 = document.getElementById('h');
+            document.getElementById('out').setText(
+                'qs=' + (document.querySelector('i') === m) +
+                ' byId=' + (document.getElementById('x') === m) +
+                ' kids=' + (h3.children[0] === m) +
+                ' tag=' + (document.getElementsByTagName('i')[0] === m));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "qs=true byId=true kids=true tag=true",
+            "window 3+ must keep the page's own handle as the one object"
+        );
+    }
+
+    /// The timer-turn half: after the second bind's completion ran, the
+    /// mirror surface must ALSO answer with the page's object. This is the
+    /// read that stayed `kids=false` on master even in the timer shape (the
+    /// completion re-homed the cache but no path re-pointed the mirror).
+    #[test]
+    fn a_timer_read_after_the_second_bind_sees_the_mirror_repointed() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            "#,
+        );
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            setTimeout(function () {
+                var h2 = document.getElementById('h');
+                document.getElementById('out').setText(
+                    'qs=' + (document.querySelector('i') === m) +
+                    ' byId=' + (document.getElementById('x') === m) +
+                    ' kids=' + (h2.children[0] === m) +
+                    ' childNodes=' + (h2.childNodes[0] === m));
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(
+            out_of(&doc),
+            "qs=true byId=true kids=true childNodes=true",
+            "the mirror surfaces must answer with the page's own object after the rebind"
         );
     }
 }
