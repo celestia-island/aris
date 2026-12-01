@@ -333,10 +333,12 @@ struct FindState {
 /// `html,body{max-width:100vw;overflow-x:hidden}`, so a vertical delta passed
 /// as `x` moves nothing.
 ///
-/// Two other vertical-scroll paths are deliberately left alone: a scrollbar
-/// drag reads an offset the viewport path never writes (it does not move the
-/// page), and Home / End scroll the viewport through `scroll_viewport_by`,
-/// which already passes both components in order.
+/// Two other vertical-scroll paths are deliberately left alone. A scrollbar
+/// drag still passes its delta in the `x` slot, so it has the same defect this
+/// change fixes here. Home / End scroll the viewport through
+/// `scroll_viewport_by`, which takes its components in order — but `scroll_to`
+/// discards its argument and always requests the same offset, so both keys
+/// currently land at the bottom.
 fn scroll_hovered(doc: &mut HtmlDocument, dy: f64) -> bool {
     let hover = doc.get_hover_node_id().unwrap_or_default();
     doc.scroll_node_by_has_changed(hover, 0.0, dy)
