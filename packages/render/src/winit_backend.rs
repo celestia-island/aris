@@ -156,7 +156,7 @@ fn run_window_impl(
 struct Tab {
     state: Arc<BrowserState>,
     doc: Option<HtmlDocument>,
-    /// Source HTML of the current document (kept so a resize rebuild keeps it).
+    /// Source HTML of the current document (kept for reloads and new tabs).
     current_html: String,
     /// Canonical URL of the current document (base URL for relative resolution).
     current_url: Option<Url>,
