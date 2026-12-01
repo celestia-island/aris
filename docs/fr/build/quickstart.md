@@ -2,7 +2,7 @@
 
 ## Prérequis
 
-- Rust 1.85+ (via `rustup`)
+- Rust 1.91+ (via `rustup`)
 - `just` (`cargo install just`)
 
 ## 1. Cloner
@@ -16,7 +16,7 @@ cd aris
 
 ```bash
 cargo build -p aris-render --release
-cargo build -p aris-render --release --features winit-backend
+cargo build -p aris-render --release --features winit
 cargo build -p aris-wasm --release
 ```
 
@@ -25,7 +25,7 @@ cargo build -p aris-wasm --release
 ```bash
 cargo run -p aris-render --bin render_test
 cargo run -p aris-render --bin render_lagrange -- page.html
-cargo run -p aris-render --bin render_window --features winit-backend
+cargo run -p aris-render --bin render_window --features "winit js"
 cargo run -p aris-wasm --bin render_wasm -- composant.wasm
 ```
 

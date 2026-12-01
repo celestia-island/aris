@@ -1,113 +1,91 @@
-# ARIS Architecture
+# Architecture
 
-## Overview
+ARIS is a pure-Rust rendering engine being turned into a native host for WASM components. This
+page describes what exists in the repository today and where the seams are. Which web APIs work
+is tracked separately in the [capability surface](./capabilities.md).
 
-ARIS is a browser engine derived from servo. It can be embedded as a library
-in any Rust application, or run as a standalone desktop browser. The rendering
-pipeline uses pure-Rust crates (html5ever, stylo, taffy, parley, vello),
-replacing servo's SpiderMonkey (C++), WebRender (C++/SWGL), and
-components/script with Boa, Vello CPU, and Wasmtime respectively.
-
-## Rendering Pipeline
+## Rendering pipeline
 
 ```mermaid
 flowchart LR
-    HTML["HTML\nhtml5ever"] --> DOM["DOM Tree"]
-    CSS["CSS\nstylo"] --> STYLE["Computed Styles"]
-    DOM --> LAYOUT["Layout\ntaffy"]
+    HTML["HTML<br/>html5ever"] --> DOM["DOM tree"]
+    CSS["CSS<br/>stylo"] --> STYLE["computed styles"]
+    DOM --> LAYOUT["layout<br/>taffy"]
     STYLE --> LAYOUT
-    LAYOUT --> TEXT["Text Shaping\nparley"]
-    TEXT --> RAST["Rasterization\nvello_cpu"]
-    RAST --> RGBA["RGBA Buffer"]
-    JS["JavaScript\nboa_engine"] -.-> DOM
-    JS -.-> STYLE
-    WASM["WASM\nwasmtime"] -.-> JS
+    LAYOUT --> TEXT["text shaping<br/>parley"]
+    TEXT --> RAST["rasterization<br/>vello_cpu"]
+    RAST --> RGBA["RGBA buffer"]
+    JS["JavaScript<br/>boa_engine"] -.-> DOM
+    WASM["WASM component<br/>wasmtime"] -.-> HTML
 ```
 
-### Component Details
+| Layer | Crate | Reached through |
+|---|---|---|
+| HTML parsing | html5ever | Blitz (`blitz-html`) |
+| CSS cascade | stylo | Blitz (`blitz-dom`) |
+| Layout | taffy | Blitz (`stylo_taffy`) |
+| Text shaping | parley | Blitz (`blitz-paint`) |
+| Rasterization | Vello CPU | `anyrender_vello_cpu`, painted by `blitz-paint` |
+| JavaScript | boa_engine | direct |
+| WASM | wasmtime | `tairitsu-ssr` |
 
-| Layer | Crate | Role | Origin |
-|-------|-------|------|--------|
-| HTML parsing | html5ever | Parse HTML into DOM tree | Servo (pure Rust) |
-| CSS parsing & cascade | stylo + cssparser + selectors | Parse CSS, compute cascaded styles | Servo (pure Rust) |
-| Layout | taffy | Flexbox, Grid, Block layout | Independent (pure Rust) |
-| Text shaping | parley | Text layout and shaping | Independent (pure Rust) |
-| Rasterization | vello_cpu | CPU-based vector graphics → RGBA pixels | Independent (pure Rust) |
-| JavaScript | boa_engine | ECMAScript execution | Independent (pure Rust) |
-| WASM runtime | wasmtime | WASM Component Model, WASI | Independent |
+ARIS's own code is the glue: a Boa-to-DOM bridge, the window and framebuffer shells, the component
+loader, and the build-up of font and document configuration.
 
-### What We Replaced from Servo
+## Package layout
 
-| Servo Component | ARIS Replacement | Reason |
-|----------------|-----------------|--------|
-| SpiderMonkey (C++) | boa_engine | Pure Rust, no C++ build dependency |
-| WebRender + SWGL (C++) | vello_cpu | Pure Rust CPU rasterization |
-| components/script | Boa bridge (aris-js) | No SpiderMonkey coupling |
-| components/layout (partial) | taffy + parley | Pure Rust, independently maintained |
-| — | wasmtime | WASM Component Model with WASI |
+| Crate or directory | Role |
+|---|---|
+| `packages/render` — `aris-render` | The engine. Rendering pipeline, the Boa bridge (`js` feature), the framebuffer backend, the demo-browser shell (`winit` feature), the `render_html` example and the test binaries. |
+| `packages/js` — `aris-js` | Minimal one-shot script pre-pass used by `render_html_with_js`. |
+| `packages/wasm` — `aris-wasm` | Component loader: runs a component once and hands its HTML to the renderer. |
+| `firmware/` | A second, independent Cargo workspace: `core` (the `aris-core` gateway supervisor) and `abi` (the `aris-abi` kei ABI compatibility layer). There is no Cargo dependency between it and the engine; `tests/unit/test_workspace_layout.py` pins that. |
 
-## Display Backends
+The repository root `Cargo.toml` is the engine workspace. The firmware workspace has its own
+manifest and lockfile under `firmware/`.
 
-ARIS renders to a pixel buffer which can be displayed through multiple backends:
+## Three ways the engine is driven
 
-| Backend | Crate | Use Case |
-|---------|-------|----------|
-| /dev/fb0 mmap | aris-render (fbdev) | Embedded devices, kei kernel |
-| winit + softbuffer | aris-render (winit_backend) | Desktop (Linux, macOS, Windows) |
-| WASM canvas | aris-wasm | Browser embedding via WASM |
+### Embedded (library)
 
-## System Integration
-
-```
-┌──────────────────────────────────────────────────────────┐
-│  Application Layer                                       │
-│  tairitsu (VDOM) · hikari (UI components)                │
-├──────────────────────────────────────────────────────────┤
-│  ARIS Browser Engine                                     │
-│  ┌─────────┐ ┌─────────┐ ┌──────────┐ ┌──────────┐     │
-│  │ render  │ │   js    │ │  wasm    │ │   abi    │     │
-│  │ HTML→   │ │ boa_    │ │ wasmtime │ │ Linux    │     │
-│  │ pixels  │ │ engine  │ │ + WIT   │ │ compat   │     │
-│  └─────────┘ └─────────┘ └──────────┘ └──────────┘     │
-├──────────────────────────────────────────────────────────┤
-│  Kernel Layer                                            │
-│  kei (syscall ABI, /dev/fb0, virtio-gpu) or Linux       │
-└──────────────────────────────────────────────────────────┘
-```
-
-## Package Structure
-
-```
-aris/
-├── packages/            # Engine workspace (repository-root Cargo.toml)
-│   ├── render/          # Rendering pipeline (Blitz + Vello CPU)
-│   │   ├── src/lib.rs          # Public API
-│   │   ├── src/fbdev.rs        # /dev/fb0 mmap backend
-│   │   ├── src/winit_backend.rs # Desktop window backend
-│   │   └── src/bin/            # render_lagrange, render_window, etc.
-│   ├── js/             # Boa JS engine bridge (aris-js)
-│   └── wasm/           # Wasmtime WASM host + WIT adapter
-├── firmware/           # Second, independent Cargo workspace
-│   ├── Cargo.toml
-│   ├── core/           # PID 1 system supervisor (aris-core)
-│   └── abi/            # Linux ABI compatibility layer (aris-abi)
-├── configs/            # Board configurations, overlays, kernel patches
-└── scripts/            # Build and test automation
-```
-
-## Two Operating Modes
-
-### 1. Embedded (Library)
-Link `aris-render` as a dependency, call `render_html()` or `render_dom_ops()`:
 ```rust
-use aris_render::render_html;
-let pixels: Vec<u8> = render_html("<h1>Hello</h1>", 800, 600)?;
+use aris_render::{render_html, RenderConfig};
+
+let frame = render_html("<h1>Hello</h1>", &RenderConfig { width: 800, height: 600, scale: 1.0 })?;
+frame.save_ppm("out.ppm")?;
 ```
 
-### 2. Standalone (Desktop Browser)
-Run the `render_window` binary for a full desktop browser window:
-```bash
-cargo run -p aris-render --features "winit js" --bin render_window
-```
+This is a one-shot renderer: it returns an RGBA buffer and keeps no document. `render_html` is a
+kei-compatibility path: if parsing or layout panics it returns a placeholder frame
+instead of an error; a panic later, in painting, aborts the process. There is no long-lived document handle and no API to inject input yet.
 
+### Demo browser (`aris_browser`)
 
+The shell owns a winit window, loads pages over HTTP(S) or `file://`, feeds pointer and keyboard
+events to the document, runs page scripts and paints. Its networking, cookies and session storage
+belong to the shell, not to the engine. It exists to exercise the engine; it is not the product.
+
+### Component loader (`aris-wasm`)
+
+`tairitsu-ssr` instantiates a `wasm32-wasip2` component against the `tairitsu-browser:full`
+world, calls `lifecycle::start`, and hands the resulting HTML to the renderer. One-shot: nothing
+is delivered back to the component.
+
+## Known limitations
+
+- **Resizing rebuilds the document.** The demo browser recreates the document from its HTML and re-runs the page scripts on the same runtime instead of updating the viewport: page globals and registered listeners survive, but every change the scripts made to the tree is lost on resize and zoom.
+- **The script bridge mirrors the tree.** JS objects stand in for real nodes and changes are
+  replayed onto the tree afterwards; most defects live in that mirror. The concrete gaps are
+  listed in the [capability surface](./capabilities.md).
+- **A failed stylesheet leaves the page blank.** The demo shell does not report a failed resource
+  load back to the document, so a page whose `<head>` stylesheet cannot be fetched never renders.
+- **`render_test` and `render_lagrange` present to `/dev/fb0` by default** when one exists. Use the
+  `render_html` example for headless output to a file.
+
+## Direction
+
+The ruled direction is to make the engine a native host for WASM components: a long-lived document
+with host-injected events, a WIT host implementation, and a provider registry so that the
+capabilities an application registers are the only ones script can see. The fake stubs listed in
+the capability surface are to be removed on the way. Work is tracked in the project ledger outside
+this repository.

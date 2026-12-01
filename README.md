@@ -2,12 +2,11 @@
 
 <h1 align="center">ARIS</h1>
 
-<p align="center"><strong>A pure-Rust browser engine derived from servo.</strong></p>
+<p align="center"><strong>A pure-Rust rendering engine and native host for WASM components.</strong></p>
 
 <div align="center">
 
 [![License: SySL-1.0](https://img.shields.io/badge/License-SySL--1.0-blue.svg)](https://sysl.celestia.world)
-[![Checks](https://img.shields.io/github/actions/workflow/status/celestia-island/aris/ci.yml)](https://github.com/celestia-island/aris/actions/workflows/ci.yml)
 
 </div>
 
@@ -27,27 +26,20 @@
 
 ## What ARIS is
 
-ARIS is a **browser engine** derived from servo. It can be embedded as a library
-in any Rust application, or run as a standalone desktop browser. The rendering
-pipeline is assembled from pure-Rust crates — html5ever, stylo, taffy, parley,
-vello — and servo's original SpiderMonkey / WebRender / SWGL dependencies are
-replaced with Boa (JS), Vello CPU (rasterization), and Wasmtime (WASM).
+ARIS turns HTML and CSS into pixels in pure Rust, and is being shaped into the runtime that a
+**packaged local application** is built against: a native host for WASM components (WIT) that
+renders what they produce.
 
-```mermaid
-flowchart TB
-    subgraph ARIS["ARIS Browser Engine"]
-        HTML["html5ever\nHTML parsing"]
-        CSS["stylo\nCSS cascade"]
-        LAYOUT["taffy\nlayout"]
-        TEXT["parley\ntext shaping"]
-        RAST["vello_cpu\nrasterization"]
-        JS["boa_engine\nJavaScript"]
-        WASM["wasmtime\nWASM runtime"]
-    end
-    EMBED["Embed in your Rust app"] --> ARIS
-    ARIS --> STANDALONE["Standalone desktop browser"]
-    ARIS --> FB["framebuffer / winit\npixel output"]
-```
+It is **not a general-purpose browser** and does not try to replace one (project ruling,
+2026-11-30):
+
+- The first-class application model is the **WASM component**. HTML and JavaScript are an
+  optional bridge (the `js` feature), not the product.
+- Peripheral browser capabilities — Web Bluetooth / WebUSB, Service Workers, hardware-accelerated
+  3D, vendor-private or non-standard interfaces — are **not implemented by the engine**. An
+  application writes native code for them, or registers a host provider with the engine
+  (the provider registry is planned; until it exists such APIs are simply absent from script).
+- Only the modern, standard surface is targeted: no quirks mode, no legacy interface is added here. What the current build actually carries — including the vendor aliases stylo's servo build ships — is listed on the [capability surface](./docs/en/architecture/capabilities.md#css-compatibility) rather than changed.
 
 ## The relationship to Servo
 
@@ -64,73 +56,89 @@ result is a smaller, simpler, and fully self-contained Rust codebase.
 | components/script | Boa bridge | No SpiderMonkey coupling |
 | — | wasmtime | WASM Component Model, WASI |
 
-## Quick Start
+## What is in the repository
+
+| Part | Where | State |
+|---|---|---|
+| Rendering engine | `aris-render` (library) | **Works.** HTML → CSS → layout → text → pixels, entirely in Rust. Embeddable as a one-shot renderer. |
+| Demo browser | `aris_browser` binary | **Works as a demo.** A reference desktop shell (address bar, tabs, find-in-page, zoom, context menu) that exercises the engine. Not the product. |
+| Script bridge | `aris-render` with the `js` feature, `aris-js` | **Partial.** Runs `<script>` through Boa with a hand-written DOM bridge. A subset of the DOM and event APIs works; several web APIs are stubs and many are absent. |
+| Component loader | `aris-wasm` | **One-shot.** Runs a `wasm32-wasip2` component once and rasterizes the HTML it produced. No events are delivered back to the component yet. |
+| Firmware | `firmware/` — a second, independent Cargo workspace | Gateway-box supervisor (`aris-core`) and kei ABI compatibility layer (`aris-abi`). No Cargo dependency in either direction. |
+
+The per-API truth is in the [capability surface](./docs/en/architecture/capabilities.md).
+
+## Rendering pipeline
+
+```mermaid
+flowchart LR
+    HTML["HTML<br/>html5ever"] --> DOM["DOM tree"]
+    CSS["CSS<br/>stylo"] --> STYLE["computed styles"]
+    DOM --> LAYOUT["layout<br/>taffy"]
+    STYLE --> LAYOUT
+    LAYOUT --> TEXT["text shaping<br/>parley"]
+    TEXT --> RAST["rasterization<br/>vello_cpu"]
+    RAST --> RGBA["RGBA buffer"]
+    JS["JavaScript<br/>boa_engine"] -.-> DOM
+    WASM["WASM component<br/>wasmtime"] -.-> HTML
+```
+
+## Build and run
+
+Prerequisites: Rust 1.91 or newer. The default features need the fontconfig development headers
+and `pkg-config` (Debian/Ubuntu: `sudo apt install libfontconfig-dev pkg-config`). The demo
+browser additionally needs the system libraries winit requires on Linux
+(`libx11-dev`, `libxkbcommon-dev`, `libwayland-dev`).
 
 ```bash
-# Build and run the interactive desktop browser (with JS + networking)
-cargo run -p aris-render --features "desktop winit js" --bin aris_browser
+# Render an HTML file to a PPM image — no window, no network, no framebuffer
+cargo run -p aris-render --example render_html -- page.html out.ppm
 
-# Navigate to a URL, file, or search query
-cargo run -p aris-render --features "desktop winit js" --bin aris_browser -- https://example.com
-cargo run -p aris-render --features "desktop winit js" --bin aris_browser -- ./local-page.html
-cargo run -p aris-render --features "desktop winit js" --bin aris_browser -- "search query"
+# Demo browser in a desktop window (needs a graphical session)
+cargo run -p aris-render --features "winit js" --bin aris_browser -- https://example.com
 
-# Or use the just recipe
-just dev              # start page
-just dev-html FILE    # load a local HTML file
-
-# Render a web page to a PPM file (headless, no window)
-cargo run -p aris-render --bin render_lagrange -- example.html
+# Run a WASM component once and rasterize the HTML it produced
+cargo run -p aris-wasm --bin render_wasm -- path/to/component.wasm out.ppm
 ```
 
-## Browser features
+`render_wasm` expects a component built against the `tairitsu-browser:full` world. The repository
+ships one at `tests/fixtures/tairitsu_website.wasm`, but it is a test input, not a working demo:
+on today's host the component traps after emitting its HTML and the image comes out almost
+blank (the binary exits 2 on its own 1% non-black threshold).
 
-The `aris_browser` binary (`cargo run --bin aris_browser`) is a working desktop
-browser with:
+### Embed the engine
 
-| Feature | Status |
-|---------|--------|
-| HTML/CSS rendering (html5ever + stylo + taffy + parley + Vello CPU) | ✅ |
-| Navigation: URL bar, link clicks, form submission, back/forward/reload | ✅ |
-| HTTP(S) + `file://` networking with subresource fetching (img, CSS, fonts) | ✅ |
-| Response caching + cookie storage | ✅ |
-| Browser chrome: back/forward/reload/close buttons, favicon, address bar | ✅ |
-| Mouse hover/click/scroll, keyboard text input into `<input>`/`<textarea>` | ✅ |
-| Scrollbar (draggable) + keyboard scrolling (Space/PgUp/PgDn/Home/End) | ✅ |
-| Right-click context menu (with text labels) | ✅ |
-| Find-in-page (Ctrl+F) with match highlights | ✅ |
-| Page zoom (Ctrl+= / Ctrl+- / Ctrl+0) | ✅ |
-| OS clipboard copy/paste (Ctrl+C / Ctrl+V) | ✅ |
-| Keyboard shortcuts (Ctrl+L, Ctrl+R/F5, Alt+Left/Right, Esc) | ✅ |
-| Bottom status bar (hovered link URL + loading indicator) | ✅ |
-| Page title → window title; window title reflects `<title>` | ✅ |
-| JavaScript: `<script>` execution (Boa), `document.write` SSR | ✅ |
-| JavaScript: interactive `onclick`, `addEventListener('click')` | ✅ |
-| JavaScript: DOM manipulation (`getElementById`, `createElement`, `appendChild`, `setAttribute`, `textContent`, `style`) | ✅ |
-| HiDPI super-sampled rendering | ✅ |
+```rust
+use aris_render::{render_html, RenderConfig};
 
-See the [build guide](./docs/en/build/quickstart.md) for detailed instructions.
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────┐
-│  tairitsu (VDOM) / hikari (UI components)            │
-│  WASM Component Model → WIT interface                │
-├──────────────────────────────────────────────────────┤
-│  ARIS render pipeline                                 │
-│  html5ever → stylo → taffy → parley → vello_cpu → RGBA│
-│  Boa JS engine (page scripts)                        │
-│  Wasmtime (WASM components, WASI)                    │
-├──────────────────────────────────────────────────────┤
-│  Display backends: /dev/fb0 · winit+softbuffer       │
-├──────────────────────────────────────────────────────┤
-│  kei kernel (syscall ABI) or Linux                   │
-└──────────────────────────────────────────────────────┘
+let frame = render_html(
+    "<h1>Hello</h1>",
+    &RenderConfig { width: 800, height: 600, scale: 1.0 },
+)?;
+frame.save_ppm("out.ppm")?;
 ```
 
-See the [architecture overview](./docs/en/architecture/overview.md) for details.
+This is a one-shot renderer today: it returns an RGBA buffer and keeps no document. A long-lived
+document handle with host-injected input, and a host API for components, are the next pieces of
+work — see [Architecture](./docs/en/architecture/overview.md).
+
+## Status in one paragraph
+
+HTML/CSS rendering and the demo browser work. The script bridge is a shrinking subset with known
+gaps — for example `requestAnimationFrame` is a synchronous stub, there is no `clearTimeout`, and
+assigning to `innerHTML` does nothing. Component hosting renders once and does not yet deliver
+events. Numbers for the self-authored checks are in the
+[conformance report](./docs/guides/conformance-report.md); the
+[WPT report](./docs/guides/wpt-report.md) states the commit and date of its last measurement.
+
+## Documentation
+
+- [Architecture overview](./docs/en/architecture/overview.md)
+- [Capability surface](./docs/en/architecture/capabilities.md)
+- [Build guide](./docs/en/build/quickstart.md)
+- [Conformance report](./docs/guides/conformance-report.md) · [WPT report](./docs/guides/wpt-report.md)
 
 ## License
 
-SySL-1.0 (Synthetic Source License). See [LICENSE](./LICENSE) or the [SySL website](https://sysl.celestia.world).
+SySL-1.0 (Synthetic Source License). See [LICENSE](./LICENSE) or the
+[SySL website](https://sysl.celestia.world).
