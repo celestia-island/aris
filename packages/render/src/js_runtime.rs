@@ -100,6 +100,18 @@ pub struct JsRuntime {
     timers: Vec<Timer>,
     /// Monotonic counter for timer global names.
     next_timer: u32,
+    /// Snapshot of `inner_hop_count` at the end of the most recent run —
+    /// test-only read surface for the exponential-fix pin
+    /// (`inner_counter_pin_tests`).
+    last_inner_hop_count: u64,
+}
+
+#[cfg(test)]
+impl JsRuntime {
+    /// The inner-hop counter snapshot from the most recent run.
+    pub(crate) fn last_inner_hop_count(&self) -> u64 {
+        self.last_inner_hop_count
+    }
 }
 
 /// A pending timer.
@@ -251,6 +263,14 @@ pub(crate) struct Bridge {
     /// untouched — only the redundant ANCESTOR passes are skipped.
     #[unsafe_ignore_trace]
     populated_handles: std::cell::RefCell<std::collections::HashSet<u64>>,
+    /// DEBUG-ONLY instrumentation for the exponential-fix pin
+    /// (`inner_counter_pin_tests`): counts `cached_element_handle_inner`
+    /// ENTRIES since the last bind — the mutual-recursion hop itself, which
+    /// ANY brake regression (populate-once skip, hop populate flag) makes
+    /// super-linear even though the deeper guards keep the wall-clock flat.
+    /// The pin bounds it in delta form (see the test).
+    #[unsafe_ignore_trace]
+    inner_hop_count: std::cell::Cell<u64>,
     /// Snapshot of node properties: node_id → (tag_name, text_content, id_attr, class_attr, node_type)
     node_props: HashMap<u64, NodePropSnapshot>,
     /// Listener actions in SCRIPT ORDER (add / remove), so a same-window
@@ -427,6 +447,7 @@ impl JsRuntime {
             next_listener: 0,
             timers: Vec::new(),
             next_timer: 0,
+            last_inner_hop_count: 0,
         }
     }
 
@@ -524,6 +545,7 @@ impl JsRuntime {
             // re-minted and re-populated next window, so "populated this
             // window" must not leak across the bind.
             b.populated_handles.borrow_mut().clear();
+            b.inner_hop_count.set(0);
             b.walk_handle_cache.clear();
             b.slots_active = replay;
             if replay {
@@ -584,6 +606,7 @@ impl JsRuntime {
         // relied on every entry point re-assigning it — made explicit here.
         self.bridge.borrow_mut().slots_active = false;
         self.harvest_timers();
+        self.last_inner_hop_count = self.bridge.borrow().inner_hop_count.get();
     }
 
     /// Drop the previous windows' per-pending bookkeeping.
@@ -3525,6 +3548,10 @@ fn cached_element_handle_inner(
     ctx: &mut Context,
     populate: bool,
 ) -> JsResult<JsObject> {
+    bridge
+        .borrow()
+        .inner_hop_count
+        .set(bridge.borrow().inner_hop_count.get().saturating_add(1));
     // ── PHASE 1: mint + cache, under NO bridge borrow ────────────────────────
     //
     // The probe shape is a cycle: `out`'s `populate_props` needs `body`'s
@@ -33585,6 +33612,85 @@ mod crossbind_identity_tests {
             out_of(&doc),
             "qs=true byId=true kids=true childNodes=true",
             "the mirror surfaces must answer with the page's own object after the rebind"
+        );
+    }
+}
+
+#[cfg(test)]
+mod inner_counter_pin_tests {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn chain_doc() -> String {
+        let mut depth = String::from("<html><body>");
+        for i in 0..10 {
+            depth.push_str(&format!(r#"<div id="d{i}">"#));
+        }
+        depth.push_str("leaf");
+        for _ in 0..10 {
+            depth.push_str("</div>");
+        }
+        depth.push_str(r#"<div id="out">i</div></body></html>"#);
+        depth
+    }
+
+    /// The exponential-fix pin (#199 follow-up), v2 — counts the
+    /// mutual-recursion hop (`cached_element_handle_inner` ENTRIES) instead of
+    /// populate passes. Goal-round-51's v1 counted `populate_props` entries and
+    /// had zero discriminating power on head: four structural guards
+    /// (`populated_handles`, the hop's `populate=false`, the `populating`
+    /// in-flight set, `already_seeded`) keep the PASS count flat even under
+    /// double-brake removal. The HOP count is the super-linear signal: R3 of
+    /// #199 measured single-brake regressions at 3.5×/3.6× on nested500 —
+    /// driven by extra hops, not extra passes.
+    ///
+    /// Delta form: two binds on the same fixture. Bind 1 = no deep lookup
+    /// (baseline hops: bind-time mint + populate of the parsed tree). Bind 2 =
+    /// three identical deepest-node lookups. The delta isolates the lookup
+    /// walk: O(D) hops on the fixed tree, ~D per lookup worst case.
+    #[test]
+    fn three_deep_lookups_keep_the_inner_hop_count_bounded() {
+        let html = chain_doc();
+        let mut doc = HtmlDocument::from_html(&html, DocumentConfig::default());
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, r#"document.getElementById('out').setText('b1');"#);
+        let bind1 = rt.last_inner_hop_count();
+
+        // The discriminating shape: MINT a new handle INSIDE the depth chain
+        // (bind-time minting covers the parsed tree — those lookups are pure
+        // cache hits). Minting into the deepest div walks the ancestor chain;
+        // a brake regression multiplies that walk.
+        let mut doc2 = HtmlDocument::from_html(&html, DocumentConfig::default());
+        rt.bind_and_run(
+            &mut doc2,
+            r#"
+            var deep = document.getElementById('d9');
+            var m = document.createElement('i');
+            m.id = 'minted';
+            deep.appendChild(m);
+            document.getElementById('minted');
+            document.getElementById('minted');
+            document.getElementById('minted');
+        "#,
+        );
+        let bind2 = rt.last_inner_hop_count();
+
+        let delta = bind2.saturating_sub(bind1);
+        eprintln!("[IC] bind1={bind1} bind2={bind2} delta={delta}");
+        // Calibrated bound: three O(D) walks (~10 hops each) + margins. The
+        // pre-fix shape at depth 10 was ~1024 hops for ONE lookup; a
+        // single-brake regression measured 3.5× on the 500-node shape.
+        assert!(
+            bind1 >= 12,
+            "the counter must be live (a disabled bump reads as healthy — \
+             round-2 mutation (d))"
+        );
+        assert!(
+            delta <= 6,
+            "three deep lookups must stay O(D) in inner hops (got delta={delta} \
+             after bind1={bind1}); the pre-#199 shape was ~2^D for one lookup and \
+             a single-brake regression measured delta=19 (R3 of this PR)"
         );
     }
 }
