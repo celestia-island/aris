@@ -10,7 +10,7 @@
 | 상태 | 의미 | 예시 |
 |---|---|---|
 | **works** | 구현되어 있으며, 엔진이 다루는 경우에 대해 표준이 규정한 대로 동작합니다. | HTML 파싱, CSS 캐스케이드와 레이아웃, 트리 변형, 이벤트 |
-| **partial** | 구현되어 있지만 표준보다 좁은 범위에 그칩니다. | 복합 선택자를 쓴 `querySelector` |
+| **partial** | 구현되어 있지만 표준보다 좁은 범위에 그칩니다. | 단일 단순 선택자만 다루는 `querySelector` |
 | **stub** | 페이지가 예외를 던지지 않도록 스크립트에 존재하지만, 표준이 규정한 일을 하지 않습니다. 이것들은 제거가 예정되어 있습니다. 목표는 "호스트 provider가 등록되지 않는 한 존재하지 않음"입니다. | `fetch`, `WebSocket`, `localStorage` |
 | **absent** | 아예 정의되어 있지 않습니다. 스크립트는 `ReferenceError`를 받습니다. | `XMLHttpRequest`, `Worker`, `URL` |
 | **provider**(계획됨) | 엔진은 트레이트만 정의하고, 애플리케이션이 구현을 등록하며, 그 뒤에야 스크립트가 그 API를 봅니다. | 네트워킹, 스토리지, 기기 접근 |
@@ -39,9 +39,9 @@
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
-| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 요소가 **이미 가진** 속성을 설정하면 첫 번째 것을 대체하는 대신 그 옆에 두 번째 속성을 덧붙입니다(`class`와 `id`에서 관찰됨). |
+| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `class`를 설정하면 이후 읽기는 새 값을 반환하지만 렌더링되는 트리는 이전 속성을 남긴 채 두 번째 속성을 추가합니다. 같은 방식으로 `id`를 설정하면 두 번째 `id` 속성이 추가되는 반면 읽기와 조회는 이전 값을 유지합니다. `removeAttribute`는 아무 효과가 없습니다. |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 그 쓰기는 같은 스크립트 실행 내의 이후 읽기에는 보이지만 렌더링되는 내용을 결코 바꾸지 않습니다. 방금 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라집니다. |
-| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 이후 id 인덱스가 트리에서 다시 만들어지는데 이전 `id` 속성이 여전히 앞에 있어 이전 값이 다시 조회됩니다. 트리에는 두 속성이 모두 남습니다. |
+| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 읽기와 조회는 같은 스크립트 실행 안에서든 다시 바인딩한 뒤에서든 계속 이전 값을 반환합니다. 렌더링되는 트리에는 두 번째 `id` 속성이 추가됩니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
 | 스타일 | `el.style.cssText`, `setAttribute('style', …)` | works | `el.style.color` 같은 속성 단위 쓰기는 지원되지 않습니다. |

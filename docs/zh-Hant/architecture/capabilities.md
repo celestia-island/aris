@@ -9,7 +9,7 @@
 | 狀態 | 含義 | 範例 |
 |---|---|---|
 | **works** | 已實作，並且在引擎所處理的情境中符合標準的規定。 | HTML 解析、CSS 級聯與佈局、樹狀變更、事件 |
-| **partial** | 已實作，但涵蓋範圍比標準更窄。 | 帶複合選擇器的 `querySelector` |
+| **partial** | 已實作，但涵蓋範圍比標準更窄。 | 只認單一簡單選擇器的 `querySelector` |
 | **stub** | 在腳本中存在，使頁面不至於拋錯，但它並不作標準規定的事。這些都被排上了移除時程：目標是「除非註冊了宿主 provider，否則缺失」。 | `fetch`、`WebSocket`、`localStorage` |
 | **absent** | 完全未定義；腳本得到的是 `ReferenceError`。 | `XMLHttpRequest`、`Worker`、`URL` |
 | **provider**（計畫中） | 引擎只定義一個 trait；由應用程式註冊實作，只有在那之後腳本才能看到該 API。 | 網路、儲存、裝置存取 |
@@ -38,9 +38,9 @@
 | 文件查詢 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`。複合選擇器與組合器匹配不到任何東西。 |
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
-| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對元素**已有**的屬性再次設定時，會在第一個旁邊附加第二個屬性而不是取代它（在 `class` 和 `id` 上觀察到）。 |
+| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對已在文件中的元素設定 `class` 後，後續讀取回傳新值，但渲染樹保留舊屬性並多出第二個；以同樣方式設定 `id` 會多出第二個 `id` 屬性，而讀取與查詢仍是舊值；`removeAttribute` 不起作用。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 該寫入在同一次腳本執行的後續讀取中可見，但從不改變渲染結果。在剛建立的元素上，`appendChild` 之前設定的 `className` 會遺失。 |
-| | 對已在文件中的元素執行 `el.id = …` | broken | 同一段腳本執行內，查詢跟隨新值。此後 id 索引從樹重建，而舊的 `id` 屬性仍排在前面，於是舊值重新生效；樹上兩個屬性並存。 |
+| | 對已在文件中的元素執行 `el.id = …` | broken | 讀取與查詢一直回傳舊值——同一段腳本執行內和重綁後都一樣；渲染樹上多出第二個 `id` 屬性。 |
 | 文字 | `textContent`（讀與寫）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 讀取側會把樹序列化；**給 `innerHTML` 賦值什麼也不作。** |
 | 樣式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支援 `el.style.color` 這類逐項屬性寫入。 |

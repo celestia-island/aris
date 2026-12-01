@@ -7,7 +7,7 @@ Qué capacidades web implementa hoy el motor, cuáles solo finge, y cuáles nunc
 | Estado | Significado | Ejemplos |
 |---|---|---|
 | **works** (funciona) | Implementado, y se comporta como dice el estándar para los casos que el motor maneja. | Análisis HTML, cascada y maquetación CSS, mutación del árbol, eventos |
-| **partial** (parcial) | Implementado para un rango más estrecho que el estándar. | `querySelector` con selectores compuestos |
+| **partial** (parcial) | Implementado para un rango más estrecho que el estándar. | `querySelector` con un solo selector simple |
 | **stub** (stub) | Presente en el script para que una página no lance una excepción, pero no hace lo que dice el estándar. Están programados para eliminarse: el objetivo es «ausente salvo que se registre un proveedor de anfitrión». | `fetch`, `WebSocket`, `localStorage` |
 | **absent** (ausente) | No definido en absoluto; el script recibe un `ReferenceError`. | `XMLHttpRequest`, `Worker`, `URL` |
 | **provider** (proveedor, previsto) | El motor define solo un trait; una aplicación registra una implementación, y solo entonces el script ve la API. | red, almacenamiento, acceso a dispositivos |
@@ -35,9 +35,9 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 | Consultas al documento | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Entiende un único `#id`, `.class`, nombre de etiqueta o `*`. Los selectores compuestos y los combinadores no coinciden con nada. |
 | Mutación del árbol | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Los cambios llegan al árbol renderizado. |
-| Atributos | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Establecer un atributo que el elemento **ya tiene** añade un segundo atributo junto al primero en lugar de reemplazarlo (observado en `class` e `id`). |
+| Atributos | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | En un elemento que ya está en el documento, definir `class` hace que las lecturas siguientes devuelvan el nuevo valor, pero el árbol renderizado conserva el atributo antiguo y gana un segundo; definir `id` de la misma manera añade un segundo atributo `id` mientras las lecturas y las búsquedas siguen devolviendo el valor antiguo; `removeAttribute` deja el atributo en su sitio. |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | La escritura es visible para lecturas posteriores de la misma ejecución de script pero nunca cambia lo que se renderiza. En un elemento recién creado, un `className` establecido antes de `appendChild` se pierde. |
-| | `el.id = …` en un elemento que ya está en el documento | broken | Durante la misma ejecución del script, las búsquedas siguen el nuevo valor. Después el índice de id se reconstruye desde el árbol, donde el antiguo atributo `id` sigue primero, así que vuelve a encontrarse el valor antiguo; el árbol conserva ambos atributos. |
+| | `el.id = …` en un elemento que ya está en el documento | broken | Las lecturas y las búsquedas siguen devolviendo el valor antiguo, tanto en la misma ejecución del script como después de una nueva vinculación; el árbol renderizado gana un segundo atributo `id`. |
 | Texto | `textContent` (lectura y escritura), métodos de `CharacterData` en `Text` y `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | El lado de lectura serializa el árbol; **asignar a `innerHTML` no hace nada.** |
 | Estilo | `el.style.cssText`, `setAttribute('style', …)` | works | Las escrituras por propiedad como `el.style.color` no están soportadas. |

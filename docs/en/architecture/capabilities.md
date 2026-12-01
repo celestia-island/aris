@@ -10,7 +10,7 @@ disagree, the code wins — please open an issue with the command that shows it.
 | State | Meaning | Examples |
 |---|---|---|
 | **works** | Implemented, and behaves as the standard says for the cases the engine handles. | HTML parsing, CSS cascade and layout, tree mutation, events |
-| **partial** | Implemented for a narrower range than the standard. | `querySelector` with compound selectors |
+| **partial** | Implemented for a narrower range than the standard. | `querySelector` with a single simple selector |
 | **stub** | Present in script so that a page does not throw, but it does not do what the standard says. These are scheduled for removal: the target is "absent unless a host provider is registered". | `fetch`, `WebSocket`, `localStorage` |
 | **absent** | Not defined at all; script gets a `ReferenceError`. | `XMLHttpRequest`, `Worker`, `URL` |
 | **provider** (planned) | The engine defines only a trait; an application registers an implementation, and only then does script see the API. | networking, storage, device access |
@@ -39,9 +39,9 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 | Document queries | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Understands a single `#id`, `.class`, tag name or `*`. Compound selectors and combinators match nothing. |
 | Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
-| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Setting an attribute the element **already has** appends a second attribute next to the first instead of replacing it (observed on `class` and `id`). |
+| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | On an element already in the document, setting `class` makes later reads return the new value, but the rendered tree keeps the old attribute and gains a second one; setting `id` the same way adds a second `id` attribute while reads and lookups keep the old value; `removeAttribute` leaves the attribute in place. |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write is visible to later reads in the same script run but never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost. |
-| | `el.id = …` on an element already in the document | broken | Within the same script run lookups follow the new value. Afterwards the id index is rebuilt from the tree, where the old `id` attribute still comes first, so the old value resolves again; the tree carries both attributes. |
+| | `el.id = …` on an element already in the document | broken | Reads and lookups keep returning the old value, in the same script run and after a re-bind alike; the rendered tree gains a second `id` attribute. |
 | Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Per-property writes such as `el.style.color` are not supported. |
