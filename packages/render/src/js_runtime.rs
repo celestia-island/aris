@@ -226,6 +226,19 @@ pub(crate) struct Bridge {
     /// seeding order and must not be relied on).
     #[unsafe_ignore_trace]
     populating: std::cell::RefCell<std::collections::HashSet<u64>>,
+    /// Node ids whose handle completed a `populate_props` pass THIS WINDOW.
+    /// Mirrors `element_handle_cache` exactly (cleared at the same bind site:
+    /// a fresh mint at the next window must be populated again). The ancestor
+    /// hop in `populate_props` consults this instead of re-running a full
+    /// pass per hop: re-populating an ancestor on EVERY descendant populate
+    /// was the second multiplier (after the `populate=true` + repopulate
+    /// double pass) that turned a depth-D chain into ~2^D work (#198 R2:
+    /// depth 16 = 173 s). Within a window the attribute / text / id cobwebs
+    /// keep a handle's JS-visible surface in step on every write, so the
+    /// refresh contract (`getElementById` re-populates THE LOOKED-UP node) is
+    /// untouched — only the redundant ANCESTOR passes are skipped.
+    #[unsafe_ignore_trace]
+    populated_handles: std::cell::RefCell<std::collections::HashSet<u64>>,
     /// Snapshot of node properties: node_id → (tag_name, text_content, id_attr, class_attr, node_type)
     node_props: HashMap<u64, NodePropSnapshot>,
     /// Listener actions in SCRIPT ORDER (add / remove), so a same-window
@@ -495,6 +508,10 @@ impl JsRuntime {
             // page state (and `_js_listeners`) from the previous run would
             // ride along on an object that now describes a different tree.
             b.element_handle_cache.borrow_mut().clear();
+            // Same window boundary as the cache above: every handle is
+            // re-minted and re-populated next window, so "populated this
+            // window" must not leak across the bind.
+            b.populated_handles.borrow_mut().clear();
             b.walk_handle_cache.clear();
             b.slots_active = replay;
             if replay {
@@ -2997,8 +3014,29 @@ fn populate_props(
         // construction, so this second pass is what makes
         // `el.parentNode.id` read the real value. Round-2 flagged the double
         // work — it is deliberate, and the name now says so.
+        //
+        // POPULATE-ONCE GUARD (#198 R2): a parent whose handle ALREADY
+        // completed a populate pass this window is left alone. Its
+        // snapshot-backed surface was installed by that pass, and the
+        // attribute / text / id cobwebs keep the OBJECT in step on every later
+        // write (setAttribute writes the property + the NamedNodeMap, the
+        // style cobweb seeds the cssText cache, the id accessor reads the live
+        // snapshot). Re-running a full pass per ancestor hop was the second
+        // multiplier — together with the `populate=true` phase-2 pass below it
+        // made every level of the chain run its parent TWICE, compounding to
+        // ~2^D (depth 16 measured 195 s on this probe; 790 ms at depth 8).
+        // The freshness CONTRACT is untouched: a top-level lookup still
+        // re-populates THE LOOKED-UP node; only redundant ANCESTOR passes are
+        // skipped. When the pass DOES run (first touch in this window), the
+        // handle gets the same completion surface `cached_element_handle_inner`
+        // phase 2 gives a populate=true hit — element prototype + classList —
+        // so a parent reached only through a child's `parentNode` keeps the
+        // full-handle surface (L940 defect classes #99/#131).
         let repopulate_parent_props = |handle: JsValue, ctx: &mut Context| -> JsValue {
             if let Some(h) = handle.as_object() {
+                if handle_populated_once(&bridge, s.parent_id) {
+                    return handle;
+                }
                 let snap = bridge.borrow().node_props.get(&s.parent_id).cloned();
                 // Same cycle guard as `cached_element_handle`'s phase 2: the
                 // probe tree is cyclic (out -> body -> s -> out), so a nested
@@ -3008,7 +3046,10 @@ fn populate_props(
                 {
                     set_populating(&bridge, s.parent_id, true);
                     populate_props(&h, &snap, Gc::clone(&bridge), ctx);
+                    set_element_prototype(&h, &snap.tag_name, ctx);
+                    install_class_list(&h, ctx);
                     set_populating(&bridge, s.parent_id, false);
+                    mark_handle_populated(&bridge, s.parent_id);
                 }
             }
             handle
@@ -3018,7 +3059,11 @@ fn populate_props(
                 .and_then(|d| d.get(boa_engine::js_string!("body"), ctx).ok())
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .unwrap_or_else(|| {
-                    cached_element_handle(s.parent_id, &bridge, ctx)
+                    // populate=false: `repopulate_parent_props` below runs the
+                    // ONE property pass this hop needs (populate-once guarded).
+                    // A populate=true pass here plus that repopulate was the
+                    // per-level doubling of the #198 recursion.
+                    cached_element_handle_inner(s.parent_id, &bridge, ctx, false)
                         .map(|h| repopulate_parent_props(JsValue::from(h), ctx))
                         .unwrap_or_else(|_| {
                             let pn =
@@ -3035,7 +3080,9 @@ fn populate_props(
                 .and_then(|d| d.get(boa_engine::js_string!("documentElement"), ctx).ok())
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .unwrap_or_else(|| {
-                    cached_element_handle(s.parent_id, &bridge, ctx)
+                    // populate=false: same populate-once reasoning as the body
+                    // fallback above.
+                    cached_element_handle_inner(s.parent_id, &bridge, ctx, false)
                         .map(|h| repopulate_parent_props(JsValue::from(h), ctx))
                         .unwrap_or_else(|_| {
                             let pn =
@@ -3059,7 +3106,7 @@ fn populate_props(
             // `repopulate_parent_props` below already does the one property
             // pass this handle needs, and a nested full pass would recurse
             // through the cycle instead of just resolving the object.
-            cached_element_handle_inner(s.parent_id, &bridge, ctx, true)
+            cached_element_handle_inner(s.parent_id, &bridge, ctx, false)
                 .map(|h| repopulate_parent_props(JsValue::from(h), ctx))
                 .unwrap_or_else(|_| {
                     let pn = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
@@ -3201,7 +3248,25 @@ fn set_populating(bridge: &Gc<GcRefCell<Bridge>>, nid: u64, on: bool) {
     }
 }
 
-/// The ONE handle for `nid`, re-populated from the snapshot on every access.
+/// True when `nid`'s handle already completed a `populate_props` pass in this
+/// window (see [`Bridge::populated_handles`]).
+fn handle_populated_once(bridge: &Gc<GcRefCell<Bridge>>, nid: u64) -> bool {
+    bridge.borrow().populated_handles.borrow().contains(&nid)
+}
+
+/// Record that `nid`'s handle completed a `populate_props` pass in this
+/// window. Must be called at the SAME choke points the pass runs through
+/// (`cached_element_handle_inner` phase 2 and the parent-hop repopulate), and
+/// never across a window boundary (the bind clears the set with the cache).
+fn mark_handle_populated(bridge: &Gc<GcRefCell<Bridge>>, nid: u64) {
+    bridge.borrow().populated_handles.borrow_mut().insert(nid);
+}
+
+/// The ONE handle for `nid`, re-populated from the snapshot on every TOP-LEVEL
+/// access (a pinned contract: `cached_handle_properties_stay_fresh` +
+/// the enumerable-sweep pins). What #198 R2 removed is the recursion that the
+/// re-population used to trigger: the ANCESTOR hops inside `populate_props` no
+/// longer re-run full passes (populate-once, see `populated_handles`).
 /// Identity must be stable across `getElementById` calls: per-handle state
 /// (`_js_listeners`) lives on the handle, so a fresh object per call made
 /// register-then-dispatch silently fail (L940, PR #103 R3).
@@ -3512,6 +3577,21 @@ fn cached_element_handle_inner(
     // `bridge.borrow()` when `populate_props` (and the parent hop's cache
     // insert) runs — a nested `borrow_mut` and `GcCell<T> already borrowed`.
     // Measured: this ordering alone accounted for the remaining panic.
+    //
+    // WHY EVERY CACHE HIT STILL RE-POPULATES (#198 R2 spike, measured): this
+    // refresh IS a pinned contract. Skipped once behind `populated_handles`,
+    // three pins went red — `cached_handle_properties_stay_fresh` (a script
+    // overwrite of `tagName`/`nodeType` must be restored by the next lookup),
+    // and both enumerable-sweep pins (`own=0 forin=0`, because
+    // `install_id_accessor` re-asserts `id` as enumerable on every surfacing
+    // and only the sweep inside `populate_props` flips it back). The re-bind
+    // window boundary is what makes this affordable: the snapshot the pass
+    // stamps from is refreshed by `collect_node_props` per bind, and the
+    // ancestor-hop populate-once guard (this file) removed the DOUBLING that
+    // made the pass compound per chain level. A cheaper sanitize fast-path
+    // (re-stamp scalars + sweep, skip children seeding / parent hop) was
+    // sketched and rejected for this lane: the stamps+sweep dominate the pass
+    // cost, so it buys ~nothing.
     let snap = if populate && !populating_active(bridge, nid) {
         bridge.borrow().node_props.get(&nid).cloned()
     } else {
@@ -3538,6 +3618,10 @@ fn cached_element_handle_inner(
         // `querySelector` / the collections lacked `classList` entirely and
         // `d.classList.length` threw TypeError (L940, PR #131).
         install_class_list(&handle, ctx);
+        // This pass IS the window's single populate for `nid` (top-level
+        // refreshes re-run it, but the ancestor hop in `populate_props` no
+        // longer re-runs it per descendant — see `populated_handles`).
+        mark_handle_populated(bridge, nid);
     }
     Ok(handle)
 }
@@ -3712,6 +3796,11 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
             set_populating(bridge, nid, true);
             populate_props(&handle, &snap, Gc::clone(bridge), ctx);
             set_populating(bridge, nid, false);
+            // The promoted handle completed its populate pass for this window:
+            // record it so the ancestor hop treats it like every other
+            // populated handle (`populated_handles` mirrors the cache, and the
+            // cache now holds THIS object).
+            mark_handle_populated(bridge, nid);
         }
         bridge
             .borrow()
