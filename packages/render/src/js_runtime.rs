@@ -33682,10 +33682,15 @@ mod inner_counter_pin_tests {
         // pre-fix shape at depth 10 was ~1024 hops for ONE lookup; a
         // single-brake regression measured 3.5× on the 500-node shape.
         assert!(
-            delta <= 60,
+            bind1 >= 12,
+            "the counter must be live (a disabled bump reads as healthy — \
+             round-2 mutation (d))"
+        );
+        assert!(
+            delta <= 6,
             "three deep lookups must stay O(D) in inner hops (got delta={delta} \
              after bind1={bind1}); the pre-#199 shape was ~2^D for one lookup and \
-             a single-brake regression is ≥3.5× the hop count"
+             a single-brake regression measured delta=19 (R3 of this PR)"
         );
     }
 }
