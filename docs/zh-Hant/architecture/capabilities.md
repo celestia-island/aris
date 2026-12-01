@@ -61,7 +61,7 @@
 
 | 能力 | 狀態 | 備註 |
 |---|---|---|
-| 一次性渲染 | works | `aris_render::render_html(html, &RenderConfig)` 回傳一個 RGBA `Frame`；`Frame::save_ppm` 寫出 PPM。`render_html` 範例是參考用法。 |
+| 一次性渲染 | works | `aris_render::render_html(html, &RenderConfig)` 回傳一個 RGBA `Frame`；`Frame::save_ppm` 寫出 PPM。`render_html` 範例用的是 `render_html_with_font`——同樣的渲染，但不帶 kei 回退。 |
 | 幀緩衝輸出 | works | `FbDevBackend::present` 把一個 `Frame` 寫入 `/dev/fb0`。 |
 | 帶宿主注入輸入的長生命週期文件 | planned | 目前只有示範瀏覽器外殼跨帧持有一個文件。 |
 | provider 登錄表（由應用程式註冊的能力） | planned | 在它出現之前，上面的樁會保留，而 **never** 中的一切就是純粹缺失。 |

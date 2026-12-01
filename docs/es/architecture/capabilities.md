@@ -58,7 +58,7 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 
 | Capacidad | Estado | Notas |
 |---|---|---|
-| Renderizado de un solo uso | works | `aris_render::render_html(html, &RenderConfig)` devuelve un `Frame` RGBA; `Frame::save_ppm` escribe un PPM. El ejemplo `render_html` es el uso de referencia. |
+| Renderizado de un solo uso | works | `aris_render::render_html(html, &RenderConfig)` devuelve un `Frame` RGBA; `Frame::save_ppm` escribe un PPM. El ejemplo `render_html` usa `render_html_with_font`: el mismo renderizado, sin los fallbacks de kei. |
 | Salida a framebuffer | works | `FbDevBackend::present` escribe un `Frame` en `/dev/fb0`. |
 | Documento persistente con entrada inyectada por el anfitrión | planned | Hoy solo el shell del navegador de demostración posee un documento entre fotogramas. |
 | Registro de proveedores (capacidades que registra una aplicación) | planned | Mientras no exista, los stubs de arriba siguen y todo lo que está en **never** simplemente está ausente. |

@@ -58,7 +58,7 @@
 
 | القدرة | الحالة | ملاحظات |
 |---|---|---|
-| عرض يُنفَّذ مرة واحدة | works | يعيد `aris_render::render_html(html, &RenderConfig)` إطار `Frame` بتنسيق RGBA؛ ويكتب `Frame::save_ppm` ملف PPM. ومثال `render_html` هو الاستخدام المرجعي. |
+| عرض يُنفَّذ مرة واحدة | works | يعيد `aris_render::render_html(html, &RenderConfig)` إطار `Frame` بتنسيق RGBA؛ ويكتب `Frame::save_ppm` ملف PPM. يستخدم مثال `render_html` الدالة `render_html_with_font` — وهو الرسم نفسه دون مسارات kei الاحتياطية. |
 | إخراج إلى المخزن المؤقت للإطارات | works | يكتب `FbDevBackend::present` إطار `Frame` إلى `/dev/fb0`. |
 | مستند طويل العمر بإدخال يحقنه المضيف | planned | اليوم لا تملك مستندًا عبر الإطارات إلا قشرة المتصفح التجريبي. |
 | سجلّ المزوّدين (القدرات التي يسجّلها التطبيق) | planned | إلى أن يوجد، تبقى الأغلفة الشكلية أعلاه، وكل ما في **never** يكون ببساطة غائبًا. |

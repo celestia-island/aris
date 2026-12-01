@@ -62,7 +62,7 @@
 
 | 기능 | 상태 | 비고 |
 |---|---|---|
-| 일회성 렌더링 | works | `aris_render::render_html(html, &RenderConfig)`가 RGBA `Frame`을 반환하며, `Frame::save_ppm`이 PPM을 씁니다. `render_html` 예제가 참조 용법입니다. |
+| 일회성 렌더링 | works | `aris_render::render_html(html, &RenderConfig)`가 RGBA `Frame`을 반환하며, `Frame::save_ppm`이 PPM을 씁니다. `render_html` 예제는 `render_html_with_font`를 사용합니다. 같은 렌더링이지만 kei 폴백은 없습니다. |
 | 프레임버퍼 출력 | works | `FbDevBackend::present`가 `Frame`을 `/dev/fb0`에 씁니다. |
 | 호스트가 입력을 주입하는 장수명 문서 | planned | 오늘날 프레임을 넘겨 문서를 소유하는 것은 데모 브라우저 셸뿐입니다. |
 | provider 레지스트리(애플리케이션이 등록하는 기능) | planned | 그것이 존재하기 전까지 위의 스텁은 남고, **never**에 속한 것은 그저 존재하지 않습니다. |

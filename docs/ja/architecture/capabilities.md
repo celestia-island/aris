@@ -62,7 +62,7 @@
 
 | 機能 | 状態 | 備考 |
 |---|---|---|
-| ワンショットレンダリング | works | `aris_render::render_html(html, &RenderConfig)` は RGBA の `Frame` を返し、`Frame::save_ppm` が PPM を書き出す。`render_html` の例が参考となる使い方である。 |
+| ワンショットレンダリング | works | `aris_render::render_html(html, &RenderConfig)` は RGBA の `Frame` を返し、`Frame::save_ppm` が PPM を書き出す。`render_html` の例は `render_html_with_font` を使っています。同じ描画ですが、kei 互換のフォールバックはありません。 |
 | フレームバッファ出力 | works | `FbDevBackend::present` が `Frame` を `/dev/fb0` に書き込む。 |
 | ホストが入力を注入する長命ドキュメント | planned | 今日、フレームをまたいでドキュメントを所有しているのはデモブラウザのシェルだけである。 |
 | provider レジストリ（アプリケーションが登録する機能） | planned | それが存在するまでは上記のスタブが残り、**never** のものは単に欠落している。 |

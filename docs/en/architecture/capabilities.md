@@ -62,7 +62,7 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 
 | Capability | State | Notes |
 |---|---|---|
-| One-shot rendering | works | `aris_render::render_html(html, &RenderConfig)` returns an RGBA `Frame`; `Frame::save_ppm` writes a PPM. The `render_html` example is the reference use. |
+| One-shot rendering | works | `aris_render::render_html(html, &RenderConfig)` returns an RGBA `Frame`; `Frame::save_ppm` writes a PPM. The `render_html` example shows this with `render_html_with_font`, the same rendering without the kei fallbacks. |
 | Framebuffer output | works | `FbDevBackend::present` writes a `Frame` to `/dev/fb0`. |
 | Long-lived document with host-injected input | planned | Today only the demo-browser shell owns a document across frames. |
 | Provider registry (capabilities an application registers) | planned | Until it exists, the stubs above stay and everything in **never** is simply absent. |

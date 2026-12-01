@@ -58,7 +58,7 @@ Les scripts s'exécutent dans Boa face à une passerelle DOM écrite à la main 
 
 | Capacité | État | Notes |
 |---|---|---|
-| Rendu à usage unique | works | `aris_render::render_html(html, &RenderConfig)` renvoie une `Frame` RGBA ; `Frame::save_ppm` écrit un PPM. L'exemple `render_html` est l'usage de référence. |
+| Rendu à usage unique | works | `aris_render::render_html(html, &RenderConfig)` renvoie une `Frame` RGBA ; `Frame::save_ppm` écrit un PPM. L'exemple `render_html` utilise `render_html_with_font` — le même rendu, sans les replis de compatibilité kei. |
 | Sortie framebuffer | works | `FbDevBackend::present` écrit une `Frame` dans `/dev/fb0`. |
 | Document persistant avec entrées injectées par l'hôte | planned | Aujourd'hui, seul le shell du navigateur de démonstration possède un document d'une frame à l'autre. |
 | Registre de fournisseurs (capacités qu'une application enregistre) | planned | Tant qu'il n'existe pas, les bouchons ci-dessus restent et tout ce qui est en **never** est simplement absent. |
