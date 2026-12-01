@@ -7,7 +7,7 @@ Qué capacidades web implementa hoy el motor, cuáles solo finge, y cuáles nunc
 | Estado | Significado | Ejemplos |
 |---|---|---|
 | **works** (funciona) | Implementado, y se comporta como dice el estándar para los casos que el motor maneja. | Análisis HTML, cascada y maquetación CSS, mutación del árbol |
-| **partial** (parcial) | Implementado para un rango más estrecho que el estándar. | `querySelector` con un solo selector simple |
+| **partial** (parcial) | Implementado para un rango más estrecho que el estándar. | `querySelector` con los combinadores `>` `+` `~` |
 | **stub** (stub) | Presente en el script para que una página no lance una excepción, pero no hace lo que dice el estándar. Están programados para eliminarse: el objetivo es «ausente salvo que se registre un proveedor de anfitrión». | `fetch`, `WebSocket`, `localStorage` |
 | **broken** (roto) | Presente en el script pero incorrecto en la forma que la fila describe; no es un stub de una API estándar ni está programado para eliminarse. | escrituras `className` / `classList` en un elemento que ya está en el documento, `el.id = …` |
 | **absent** (ausente) | No definido en absoluto; el script recibe un `ReferenceError`. | `XMLHttpRequest`, `Worker`, `URL` |
@@ -34,7 +34,7 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 | Área | API | Estado | Notas |
 |---|---|---|---|
 | Consultas al documento | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
-| | `querySelector`, `querySelectorAll` | partial | Entiende un único `#id`, `.class`, nombre de etiqueta o `*`. Los selectores compuestos y los combinadores no coinciden con nada. |
+| | `querySelector`, `querySelectorAll` | partial | Entiende un único `#id`, `.class`, nombre de etiqueta o `*`, un compuesto de esas formas más `[attr]` / `[attr="v"]` (`div#h.cls`), y el combinador de DESCENDENCIA por espacio (`body div`). Los combinadores `>` `+` `~`, las listas de selectores separadas por comas y las pseudoclases no coinciden con nada. Los selectores de atributo leen la lista de atributos capturada al inicio de la ejecución del script: en un script que llama a `setAttribute`, `[attr]` sigue viendo el valor anterior y no encuentra uno nuevo, mientras que `#id` y `.class` sí ven su propia escritura. |
 | Mutación del árbol | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Los cambios llegan al árbol renderizado. |
 | Atributos | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | En un elemento que ya está en el documento, `setAttribute('class', …)` deja el atributo antiguo en el árbol renderizado y añade un segundo a su lado; las lecturas no se ponen de acuerdo sobre el valor actual y cambian de respuesta tras una nueva vinculación. `removeAttribute` no quita nada del árbol: el asa que lo llama lo da por eliminado, cualquier otra lectura lo encuentra todavía. |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | La escritura se queda en el objeto asa del script: leída a través del mismo asa devuelve el valor nuevo, a través de una nueva búsqueda o tras una nueva vinculación el antiguo, y nada llega al árbol renderizado. En un elemento recién creado, `className` se pierde tanto si se define antes como después de `appendChild`; `setAttribute('class', …)` después de `appendChild` llega al árbol. |

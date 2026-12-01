@@ -11911,12 +11911,210 @@ fn is_snapshot_descendant(bb: &Bridge, nid: u64, scope: u64) -> bool {
     false
 }
 
+/// One compound selector: `div#h.cls[attr="v"]`.
+///
+/// `tag = None` means "any tag" — a bare `*`, or a compound that names only
+/// an id / class / attribute. `attrs` carries `(name, Some(value))` for the
+/// `[name="v"]` form and `(name, None)` for the presence test `[name]`.
+struct CompoundPart<'a> {
+    tag: Option<&'a str>,
+    id: Option<&'a str>,
+    classes: Vec<&'a str>,
+    attrs: Vec<(&'a str, Option<&'a str>)>,
+}
+
+/// Parse ONE compound selector into its parts, or `None` when the string is
+/// not a compound this matcher understands.
+///
+/// The `None` cases are deliberate, and each one keeps master's behaviour
+/// (no match): an empty component (`#`, `.`, `div#`), an unterminated `[`,
+/// an empty attribute name, and junk after an attribute bracket (`[a]x` —
+/// the one way the `_` arm below is reachable, since the leading tag scan
+/// consumes everything up to the first `.` `#` `[`).
+///
+/// The UNSUPPORTED combinators are NOT a `None` case: the tag scan takes its
+/// head VERBATIM, so `>` parses successfully as `CompoundPart { tag: Some(">") }`.
+/// It matches nothing because `compound_matches` compares that against
+/// `tag_name`, which no element carries — the same "no match" outcome as
+/// master, reached through a successful parse rather than a rejected one.
+/// The same holds for `+`, `~` and a comma list (`a,b` parses as the single
+/// tag `a,b`). Only the whitespace split keeps them apart: `div > p` is
+/// three compounds whose middle one is the tag `>`.
+///
+/// A selector is split on WHITESPACE by the caller, so an attribute value
+/// containing a space (`[id="a b"]`) cannot be expressed and matches
+/// nothing — the same outcome as before this path existed.
+fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
+    const DELIM: [char; 3] = ['#', '.', '['];
+    let mut tag: Option<&str> = None;
+    let mut id: Option<&str> = None;
+    let mut classes: Vec<&str> = Vec::new();
+    let mut attrs: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut rest = part;
+    // Optional leading tag name. `*` names no tag, so it leaves `tag` empty
+    // (the "any" spelling) instead of asking for an element called `*`.
+    let head_len = rest.find(DELIM).unwrap_or(rest.len());
+    let head = &rest[..head_len];
+    rest = &rest[head_len..];
+    if !head.is_empty() && head != "*" {
+        tag = Some(head);
+    }
+    while let Some(first) = rest.chars().next() {
+        match first {
+            '#' | '.' => {
+                let tail = &rest[1..];
+                let len = tail.find(DELIM).unwrap_or(tail.len());
+                let name = &tail[..len];
+                if name.is_empty() {
+                    return None;
+                }
+                if first == '#' {
+                    id = Some(name);
+                } else {
+                    classes.push(name);
+                }
+                rest = &tail[len..];
+            }
+            '[' => {
+                let tail = &rest[1..];
+                let close = tail.find(']')?;
+                let body = &tail[..close];
+                rest = &tail[close + 1..];
+                let (name, value) = match body.find('=') {
+                    Some(eq) => {
+                        let raw = body[eq + 1..].trim();
+                        let value = raw
+                            .strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                            .unwrap_or(raw);
+                        (body[..eq].trim(), Some(value))
+                    }
+                    None => (body.trim(), None),
+                };
+                if name.is_empty() {
+                    return None;
+                }
+                attrs.push((name, value));
+            }
+            _ => return None,
+        }
+    }
+    Some(CompoundPart {
+        tag,
+        id,
+        classes,
+        attrs,
+    })
+}
+
+/// Does node `nid` satisfy ONE compound, read from the snapshot?
+///
+/// The id and class fields read `snap.id` / `snap.class_name`, which the
+/// `setAttribute` cobwebs keep in step, so a same-run `setAttribute('id'|'class', …)`
+/// IS visible here — `div#newid` and `div.k` resolve in the run that wrote
+/// them.
+///
+/// `snap.attrs` is the opposite: it is the bind-time attribute list and has
+/// NO cobweb (only `id`, `class` and `style` have one), so `[attr]` and
+/// `[attr="v"]` read the bind-time state. In the run that writes an
+/// attribute, a selector on it therefore sees the OLD value and misses a
+/// newly added one — while `#id` / `.class` see the write. That asymmetry is
+/// measured and pinned in `compound_selector_tests::attribute_selectors_see_the_bind_time_attribute_list`;
+/// it is a pre-existing property of the snapshot, not of this matcher.
+///
+/// Tag comparison is ASCII-case-insensitive (the fast paths lowercase the
+/// tag too); id, class and attribute VALUE comparison is exact; attribute
+/// NAMES are ASCII-case-insensitive, as in HTML.
+fn compound_matches(bb: &Bridge, nid: u64, c: &CompoundPart<'_>) -> bool {
+    let Some(snap) = bb.node_props.get(&nid) else {
+        return false;
+    };
+    if snap.node_type != 1 {
+        return false;
+    }
+    if let Some(tag) = c.tag
+        && !snap.tag_name.eq_ignore_ascii_case(tag)
+    {
+        return false;
+    }
+    if let Some(id) = c.id
+        && snap.id != id
+    {
+        return false;
+    }
+    if !c
+        .classes
+        .iter()
+        .all(|cls| snap.class_name.split_whitespace().any(|t| t == *cls))
+    {
+        return false;
+    }
+    c.attrs.iter().all(|(name, want)| {
+        snap.attrs
+            .iter()
+            .any(|(have, value)| have.eq_ignore_ascii_case(name) && want.is_none_or(|w| w == value))
+    })
+}
+
+/// Match a DESCENDANT chain right-to-left.
+///
+/// `nid` must satisfy the LAST compound; each earlier compound must then name
+/// an ANCESTOR of the one already matched, walking up `parent_id` so the
+/// order the selector spells is preserved. The walk stops at the 0 sentinel,
+/// which bounds it by the tree depth; `budget` (the node count) cannot cut a
+/// real chain, and only keeps a corrupt parent cycle from spinning.
+fn compound_chain_matches(bb: &Bridge, nid: u64, chain: &[CompoundPart<'_>]) -> bool {
+    let Some((last, ancestors)) = chain.split_last() else {
+        return false;
+    };
+    if !compound_matches(bb, nid, last) {
+        return false;
+    }
+    let mut cur = bb.node_props.get(&nid).map(|s| s.parent_id).unwrap_or(0);
+    let mut want = ancestors.len();
+    let mut budget = bb.node_props.len() + 1;
+    while want > 0 && cur != 0 && budget > 0 {
+        budget -= 1;
+        if compound_matches(bb, cur, &ancestors[want - 1]) {
+            want -= 1;
+        }
+        cur = bb.node_props.get(&cur).map(|s| s.parent_id).unwrap_or(0);
+    }
+    want == 0
+}
+
+/// Is `sel` EXACTLY one simple selector the fast paths cover — `#id`,
+/// `.class`, a bare tag or `*`?
+///
+/// Everything else (a compound, an attribute, a descendant chain) goes through
+/// the snapshot matcher above. Splitting this way is what keeps `#id` on the
+/// id index and the empty key rejected while still routing `#h.cls` to the
+/// compound path.
+fn is_simple_selector(sel: &str) -> bool {
+    if let Some(name) = sel.strip_prefix('#').or_else(|| sel.strip_prefix('.')) {
+        return is_plain_name(name);
+    }
+    is_plain_name(sel)
+}
+
+/// A single selector component with no syntax left in it: no combinator, no
+/// pseudo-class, no attribute bracket, no second marker, no whitespace.
+fn is_plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '#' | '.' | '[' | ']' | ':' | ',' | '>' | '+' | '~')
+        })
+}
+
 /// All element ids matching a simple selector, in document order.
 ///
 /// `scope = Some(nid)` restricts the result to that node's descendants (the
 /// `element.querySelectorAll` contract); `None` searches the document.
-/// Supports the three selector forms the document-level `querySelector`
-/// already handled: `#id`, `.class`, and a bare tag name.
+/// Handles `#id`, `.class` and a bare tag name through the original fast
+/// paths, and every compound / attribute / descendant form through
+/// [`compound_chain_matches`] — one matcher, two entries, so the document and
+/// the element surfaces cannot drift apart again.
 fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u64> {
     let sel = selector.trim();
     if sel.is_empty() {
@@ -11926,6 +12124,26 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
         Some(root) => is_snapshot_descendant(bb, nid, root),
         None => true,
     };
+    // Compound (`div#h`), attribute (`[id="h"]`) and descendant (`body div`)
+    // selectors: candidates in tree order, matched right-to-left against the
+    // snapshot. An unparseable selector returns nothing, which is what every
+    // one of these forms returned before this path existed.
+    if !is_simple_selector(sel) {
+        let mut chain: Vec<CompoundPart<'_>> = Vec::new();
+        for part in sel.split_whitespace() {
+            match parse_compound(part) {
+                Some(c) => chain.push(c),
+                None => return Vec::new(),
+            }
+        }
+        return bb
+            .all_element_ids
+            .iter()
+            .copied()
+            .filter(|&nid| in_scope(nid) && compound_chain_matches(bb, nid, &chain))
+            .collect();
+    }
+
     // An EMPTY id key (`querySelector('#')`) means "no id" per the DOM — the
     // empty-key lookup must not resolve anything (L940, PR #172: the
     // getElementById twin of this fix).
@@ -14275,6 +14493,24 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // must agree (R2 of #172 — a hash-space selector resolved on one
             // surface and not the other).
             let sel = arg_string(args, 0).trim().to_string();
+            // Compound (`div#h`), attribute (`[id="h"]`) and descendant
+            // (`body div`) selectors go through the shared snapshot matcher —
+            // the same one the element-level surfaces use, so the document and
+            // the scoped surface cannot disagree about what a selector means.
+            // This is what the measured gap needs on the DOCUMENT surface:
+            // `querySelectorAll` already delegated, `querySelector` did not.
+            // The four single-selector forms keep the code below unchanged
+            // (the id-index preference and the empty-key rule live there).
+            if !is_simple_selector(&sel) {
+                let first = {
+                    let bb = b.borrow();
+                    query_selector_ids(&bb, &sel, None).first().copied()
+                };
+                return match first {
+                    Some(nid) => Ok(cached_element_handle(nid, b, ctx)?.into()),
+                    None => Ok(JsValue::null()),
+                };
+            }
             // Scan the TREE-ORDER element list for the first match (L940,
             // PR #107 R3: the per-key indexes are frozen at bind, so a
             // same-run `setAttribute('class', ...)` — now reflected into
@@ -32376,6 +32612,378 @@ mod per_window_map_retirement_tests {
         assert!(
             retired <= 150,
             "retired_pids may hold one entry per element created (<=150 here), got {retired}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compound_selector_tests {
+    //! A MEASURED, user-visible gap on master: `querySelector` /
+    //! `querySelectorAll` resolved ONLY a single simple selector — `#id`,
+    //! `.class`, a bare tag or `*`. Every compound (`div#h`, `p.cls`),
+    //! descendant (`body div`) and attribute (`div[id="h"]`) selector
+    //! returned nothing, because the selector was compared WHOLE against a
+    //! tag name.
+    //!
+    //! The snapshot matcher added for this (`parse_compound` /
+    //! `compound_matches` / `compound_chain_matches`) covers the compound,
+    //! attribute and DESCENDANT forms. `>`, `+` and `~` are NOT implemented:
+    //! those selectors keep master's outcome and match nothing, because the
+    //! combinator character is parsed as a TAG NAME no element carries (see
+    //! `parse_compound` — the parse SUCCEEDS, the comparison fails). The four
+    //! single-selector fast paths are untouched, and the last test here pins
+    //! them.
+    //!
+    //! Attribute selectors read the BIND-TIME attribute list: `node_props.attrs`
+    //! has no cobweb, so a same-run `setAttribute` on anything other than
+    //! `id` / `class` / `style` is invisible to `[attr]` while `#id` and
+    //! `.class` do see their own writes. Pinned below, and stated in the
+    //! capability docs.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// `div#h` is the id-carrying div, `p#p1` the id-carrying p, `div#d2` a
+    /// div with NO class (so `div.cls` can be discriminated from `div`) that
+    /// sits inside the only `section`, and `#out` is a span so it never
+    /// counts as a `div`.
+    ///
+    /// `div#loose` is the div that makes a MIDDLE compound observable: it is
+    /// a `div` under `body` but NOT under `section`, so `body section div`
+    /// (1) and `body div` (3) differ. Without it every middle compound in
+    /// the fixture (`body`, `html`) held for every candidate, and the
+    /// mutation that collapses a three-link chain to one hop survived the
+    /// whole lane (R3 of PR #198, mutation `h`).
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h" class="cls">D</div><p id="p1" class="cls">P</p><div id="loose">L</div><section id="sec"><div id="d2">E</div></section><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    /// The nine-selector probe the gap was measured with. Its table is the
+    /// before/after evidence: every line except the two single-selector rows
+    /// printed `false` / an empty tag id before this change.
+    #[test]
+    fn selector_probe_matrix() {
+        let out = run(r#"
+            function has(s) { return document.querySelector(s) !== null; }
+            function n(s) { return document.querySelectorAll(s).length; }
+            var tagId = document.querySelector('div#h');
+            var star = document.querySelector('*');
+            var lines = [];
+            lines.push('div#h=' + has('div#h') + '  p.cls=' + has('p.cls') +
+                '  div.cls=' + has('div.cls') + '  div#h.cls=' + has('div#h.cls'));
+            lines.push('tagId=' + (tagId ? tagId.id : 'null') + '(div#h)' +
+                '  desc=' + has('body div') + '(body div, n=' + n('body div') + ')' +
+                '  attr=' + has('div[id="h"]') + '(div[id="h"])');
+            lines.push('idOnly=' + has('#h') + '(#h)  tagOnly=' + has('div') + '(div)');
+            lines.push('single: #h=' + n('#h') + ' .cls=' + n('.cls') +
+                ' div=' + n('div') + ' *=' + n('*') +
+                ' qs(*)' + (star === null ? '=null' : '=' + star.tagName));
+            document.getElementById('out').setText(lines.join(' | '));
+            "#);
+        println!("[compound-selector probe] {out}");
+        assert_eq!(
+            out,
+            "div#h=true  p.cls=true  div.cls=true  div#h.cls=true | \
+             tagId=h(div#h)  desc=true(body div, n=3)  attr=true(div[id=\"h\"]) | \
+             idOnly=true(#h)  tagOnly=true(div) | \
+             single: #h=1 .cls=2 div=3 *=9 qs(*)=null",
+            "the nine-selector probe table must read as the after-state"
+        );
+    }
+
+    /// (1) `div#h` — tag AND id — resolves the div and not the p.
+    #[test]
+    fn a_compound_tag_and_id_resolves_the_matching_element_only() {
+        let out = run(r#"
+            var q = document.querySelector('div#h');
+            document.getElementById('out').setText(
+                'found=' + (q !== null) +
+                ' isH=' + (q === document.getElementById('h')) +
+                ' isP=' + (q === document.getElementById('p1')));
+            "#);
+        assert_eq!(
+            out, "found=true isH=true isP=false",
+            "div#h must resolve #h by identity and never the p"
+        );
+    }
+
+    /// (2) `p.cls` — tag AND class — resolves the p and not the div whose
+    /// class is the same token.
+    #[test]
+    fn a_compound_tag_and_class_resolves_only_the_matching_tag() {
+        let out = run(r#"
+            var q = document.querySelector('p.cls');
+            document.getElementById('out').setText(
+                'found=' + (q !== null) +
+                ' isP=' + (q === document.getElementById('p1')) +
+                ' isH=' + (q === document.getElementById('h')) +
+                ' tag=' + (q && q.tagName));
+            "#);
+        assert_eq!(
+            out, "found=true isP=true isH=false tag=P",
+            "p.cls must resolve the p, not the div carrying the same class"
+        );
+    }
+
+    /// (3) `div.cls` resolves the div; the class-less `div#d2` is not it.
+    #[test]
+    fn a_compound_tag_and_class_excludes_the_class_less_div() {
+        let out = run(r#"
+            var q = document.querySelector('div.cls');
+            var all = document.querySelectorAll('div.cls');
+            document.getElementById('out').setText(
+                'isH=' + (q === document.getElementById('h')) +
+                ' n=' + all.length);
+            "#);
+        assert_eq!(
+            out, "isH=true n=1",
+            "div.cls must be the class-carrying div and nothing else"
+        );
+    }
+
+    /// (4) `body div` — the descendant combinator — resolves BOTH divs, in
+    /// document order, and the span is not one of them. `section div` is the
+    /// discriminator that a "only the last compound is checked" mutant
+    /// cannot survive: it may resolve ONLY the div the section wraps.
+    #[test]
+    fn a_descendant_chain_resolves_every_matching_descendant_in_order() {
+        let out = run(r#"
+            var all = document.querySelectorAll('body div');
+            var ids = [];
+            for (var i = 0; i < all.length; i++) { ids.push(all[i].id); }
+            document.getElementById('out').setText(
+                'n=' + all.length + ' ids=' + ids.join(',') +
+                ' sec=' + document.querySelectorAll('section div').length +
+                ' secId=' + document.querySelector('section div').id);
+            "#);
+        assert_eq!(
+            out, "n=3 ids=h,loose,d2 sec=1 secId=d2",
+            "body div must resolve every div in document order, and section div only the wrapped one"
+        );
+    }
+
+    /// (4b) A three-compound chain, so the ancestor walk is exercised for
+    /// more than one hop — and specifically so a MIDDLE compound can be the
+    /// thing that rejects a candidate.
+    ///
+    /// `body section div` is the discriminator: `#d2` is under a `section`
+    /// and `#loose` is not, so the count is 1 and `#loose` is absent. Every
+    /// mutation that DROPS or COLLAPSES a middle compound (`want =
+    /// ancestors.len().min(1)`, or "only the last compound") turns this
+    /// reading into 2, because a one-hop check only ever consults `body`.
+    #[test]
+    fn a_three_link_chain_walks_every_ancestor() {
+        let out = run(r#"
+            var all = document.querySelectorAll('html body div');
+            var underSection = document.querySelectorAll('body section div');
+            var ids = [];
+            for (var i = 0; i < underSection.length; i++) { ids.push(underSection[i].id); }
+            document.getElementById('out').setText(
+                'n=' + all.length +
+                ' subsectionOnly=' + underSection.length +
+                ' ids=' + ids.join(',') +
+                ' loose=' + (document.querySelector('body section div#loose') === null) +
+                ' looseAny=' + (document.querySelector('div#loose') !== null));
+            "#);
+        assert_eq!(
+            out, "n=3 subsectionOnly=1 ids=d2 loose=true looseAny=true",
+            "html body div must walk both hops, and body section div must reject the div that is not under the section"
+        );
+    }
+
+    /// (5) Attribute selectors: value equality in both quote styles, and the
+    /// presence form `[name]`.
+    #[test]
+    fn attribute_selectors_match_by_value_and_by_presence() {
+        let out = run(r#"
+            var dq = document.querySelector('div[id="h"]');
+            var sq = document.querySelector("div[id='h']");
+            var any = document.querySelectorAll('div[id]');
+            var cls = document.querySelectorAll('div[class]');
+            document.getElementById('out').setText(
+                'dq=' + (dq === document.getElementById('h')) +
+                ' sq=' + (sq === document.getElementById('h')) +
+                ' any=' + any.length +
+                ' cls=' + cls.length);
+            "#);
+        assert_eq!(
+            out, "dq=true sq=true any=3 cls=1",
+            "div[id=\"h\"] / div[id='h'] must resolve #h, [id] must be presence-only and [class] must exclude the class-less div"
+        );
+    }
+
+    /// (6) `div#h.cls` — tag, id and class at once.
+    #[test]
+    fn a_compound_with_tag_id_and_class_resolves() {
+        let out = run(r#"
+            var q = document.querySelector('div#h.cls');
+            var n = document.querySelectorAll('div#h.cls').length;
+            var miss = document.querySelector('div#h.nothere');
+            document.getElementById('out').setText(
+                'isH=' + (q === document.getElementById('h')) +
+                ' n=' + n +
+                ' miss=' + (miss === null));
+            "#);
+        assert_eq!(
+            out, "isH=true n=1 miss=true",
+            "the three-part compound must resolve #h and its wrong-class twin must not"
+        );
+    }
+
+    /// The attribute surface reads the BIND-TIME attribute list, and this
+    /// pins the asymmetry that comes with it (measured on the branch):
+    /// `node_props.attrs` has no cobweb, so in the run that writes an
+    /// attribute, `[data-x="old"]` still matches and `[data-x="new"]` does
+    /// not — while `#newid` / `.k` DO see their own writes, because `id` and
+    /// `class` each have a dedicated snapshot field the cobweb updates.
+    ///
+    /// This is a pre-existing property of the snapshot (it is why the
+    /// capability docs carry a caveat), not a claim that the matcher is
+    /// wrong: the same staleness applies to `getElementsByClassName` and
+    /// every other snapshot reader. The assertion exists so a future cobweb
+    /// for `attrs` must come with a deliberate update of this expectation
+    /// rather than silently changing which surface answers.
+    #[test]
+    fn attribute_selectors_see_the_bind_time_attribute_list() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h" data-x="old">D</div><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var el = document.getElementById('h');
+            el.setAttribute('data-x', 'new');
+            el.setAttribute('data-y', 'fresh');
+            el.setAttribute('id', 'newid');
+            el.setAttribute('class', 'k');
+            document.getElementById('out').setText(
+                // attr list: bind-time, NO cobweb
+                'attrOld=' + (document.querySelector('[data-x="old"]') !== null) +
+                ' attrNew=' + (document.querySelector('[data-x="new"]') !== null) +
+                ' attrAdded=' + (document.querySelector('[data-y]') !== null) +
+                // dedicated snapshot fields: cobweb-fresh
+                ' fastOld=' + (document.querySelector('#h') !== null) +
+                ' fastNew=' + (document.querySelector('#newid') !== null) +
+                ' clsNew=' + (document.querySelector('.k') !== null) +
+                ' compId=' + (document.querySelector('div#newid') !== null) +
+                ' compCls=' + (document.querySelector('div.k') !== null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "attrOld=true attrNew=false attrAdded=false fastOld=false fastNew=true clsNew=true compId=true compCls=true",
+            "attribute selectors read the bind-time attribute list while #id / .class see same-run writes"
+        );
+    }
+
+    /// (7) Negative controls: the id belongs to another TAG, the class
+    /// belongs to another TAG, the attribute VALUE is wrong, the presence
+    /// test names an attribute no div carries, and the descendant order is
+    /// wrong.
+    #[test]
+    fn negative_controls_stay_empty() {
+        let out = run(r#"
+            document.getElementById('out').setText(
+                'wrongTag=' + (document.querySelector('div#p1') === null) +
+                ' wrongClassTag=' + (document.querySelector('span.cls') === null) +
+                ' wrongOrder=' + document.querySelectorAll('div span').length +
+                ' reversed=' + document.querySelectorAll('p div').length +
+                ' wrongValue=' + (document.querySelector('div[id="nope"]') === null) +
+                ' attrMiss=' + document.querySelectorAll('div[class="nope"]').length);
+            "#);
+        assert_eq!(
+            out,
+            "wrongTag=true wrongClassTag=true wrongOrder=0 reversed=0 wrongValue=true attrMiss=0",
+            "a compound must not bend to the id/class owner's tag, an attribute must compare its VALUE, and a chain must keep its ancestor order"
+        );
+    }
+
+    /// (8) `querySelectorAll` counts, and `element.querySelectorAll`
+    /// scoping: candidates are limited to the scope's descendants, while
+    /// ancestors ABOVE the scope still satisfy the chain (DOM: the scope is
+    /// a matching-context root, not a tree boundary).
+    #[test]
+    fn scoped_query_selector_all_limits_candidates_but_keeps_ancestors() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body>
+            <div id="host"><p id="kid" class="cls">k</p></div>
+            <p id="outside" class="cls">o</p>
+            <span id="out">i</span>
+            </body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var host = document.getElementById('host');
+            var outside = document.getElementById('outside');
+            var q = host.querySelector('div p');
+            document.getElementById('out').setText(
+                'doc=' + document.querySelectorAll('.cls').length +
+                ' scoped=' + host.querySelectorAll('.cls').length +
+                ' above=' + host.querySelectorAll('body p').length +
+                ' self=' + outside.querySelectorAll('.cls').length +
+                ' qs=' + (q === document.getElementById('kid')) +
+                ' aboveSpan=' + host.querySelectorAll('span p').length +
+                ' noDivInDiv=' + host.querySelectorAll('div div').length);
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "doc=2 scoped=1 above=1 self=0 qs=true aboveSpan=0 noDivInDiv=0",
+            "element-scoped queries must limit candidates to the subtree while the chain may still name ancestors above the scope"
+        );
+    }
+
+    /// (9) Regression pin: the four single-selector forms keep the results
+    /// they had before the compound path existed — including
+    /// `document.querySelector('*')`, which stays null on the document
+    /// surface (that surface's fast path is untouched; only the compound
+    /// branch in front of it is new).
+    #[test]
+    fn the_single_simple_selector_forms_are_unchanged() {
+        let out = run(r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                '#h=' + document.querySelectorAll('#h').length +
+                ' #hId=' + (document.querySelector('#h') === h) +
+                ' .cls=' + document.querySelectorAll('.cls').length +
+                ' .clsFirst=' + document.querySelector('.cls').id +
+                ' div=' + document.querySelectorAll('div').length +
+                ' divFirst=' + document.querySelector('div').id +
+                ' divUp=' + document.querySelector('DIV').id +
+                ' *=' + document.querySelectorAll('*').length +
+                ' starNull=' + (document.querySelector('*') === null) +
+                ' emptyKey=' + (document.querySelector('#') === null) +
+                ' emptyDot=' + (document.querySelector('.') === null));
+            "#);
+        assert_eq!(
+            out,
+            "#h=1 #hId=true .cls=2 .clsFirst=h div=3 divFirst=h divUp=h *=9 starNull=true emptyKey=true emptyDot=true",
+            "the four fast paths (and their empty-key / case rules) must be untouched"
         );
     }
 }
