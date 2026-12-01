@@ -515,18 +515,23 @@ impl App {
         // enabled. This is SSR-style: scripts run once at load time, and any
         // `document.write` output is spliced into the HTML before parsing.
         // Full interactive DOM↔JS binding (onclick etc.) is a larger project.
-        let html_to_parse: String = if cfg!(feature = "js") {
-            #[cfg(feature = "js")]
-            {
-                run_scripts_ssr(&self.active_tab().current_html)
-            }
-            #[cfg(not(feature = "js"))]
-            {
-                self.active_tab().current_html.clone()
-            }
-        } else {
-            self.active_tab().current_html.clone()
-        };
+        // SECURITY (round-4 S1 of #208): vet the RAW html FIRST. The SSR pass
+        // below executes page scripts, so it must not run for a document the
+        // depth guard will reject — measured before this fix: an untrusted
+        // marker printed ~50 ms ahead of the rejection warning.
+        // The decision lives in `depth_guard::vet_before_scripts` so it is
+        // testable without a window (round-6 S2 of #208: this logic used to be
+        // inline here and had no coverage at all).
+        #[cfg(feature = "js")]
+        let (_raw_rejected, html_to_parse) = crate::depth_guard::vet_before_scripts(
+            &self.active_tab().current_html,
+            run_scripts_ssr,
+        );
+        #[cfg(not(feature = "js"))]
+        let (_raw_rejected, html_to_parse) =
+            crate::depth_guard::vet_before_scripts(&self.active_tab().current_html, |raw| {
+                raw.to_owned()
+            });
 
         let mut doc = HtmlDocument::from_html(&html_to_parse, doc_config);
         // Clamp the root to the viewport so wide content can't force the page
@@ -535,6 +540,38 @@ impl App {
         doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(
             "html,body{max-width:100vw;overflow-x:hidden;}",
         ));
+        // Depth guard BEFORE resolve/bind: past the bound the taffy
+        // block-layout recursion inside `resolve` overflows the stack and
+        // kills the whole browser process (see `crate::depth_guard` for the
+        // measured thresholds). Swap in a shallow error page instead; the
+        // rejected document's drop is a flat arena walk and stays safe.
+        let rejected_depth = crate::depth_guard::over_depth_bound(&doc);
+        if let Some(depth) = rejected_depth {
+            tracing::warn!(
+                "[winit] page rejected: nesting depth {depth} exceeds the supported maximum {}",
+                crate::depth_guard::max_dom_depth()
+            );
+            let err_config = blitz_dom::DocumentConfig {
+                font_ctx: Some(crate::new_embedded_font_context()),
+                ..Default::default()
+            };
+            doc = HtmlDocument::from_html(
+                &format!(
+                    "<!DOCTYPE html><html><head><style>\
+                     body {{ margin: 2rem; font-family: sans-serif; }}\
+                     h1 {{ font-size: 1.4rem; }}\
+                     </style></head><body>\
+                     <h1>Page not rendered: too deeply nested</h1>\
+                     <p>This document nests elements {depth} levels deep; the \
+                     supported maximum is {}. Rendering deeper trees overflows \
+                     the layout engine's stack, so the document was rejected \
+                     before layout.</p>\
+                     </body></html>",
+                    crate::depth_guard::max_dom_depth()
+                ),
+                err_config,
+            );
+        }
         doc.resolve(0.0);
 
         // With the `js` feature, run inline <script> blocks through the
@@ -543,7 +580,17 @@ impl App {
         // injection above.)
         #[cfg(feature = "js")]
         {
-            let scripts = aris_js::extract_scripts(&self.active_tab().current_html);
+            // SECURITY (round-3 S1 of #208): a REJECTED page's scripts must
+            // not run. `current_html` is the untrusted original; binding its
+            // scripts to the substitute error page would execute arbitrary
+            // input on a page that never laid out. This is the funnel the
+            // round-2 probe measured — the fix has to land HERE, not only in
+            // the EngineDocument path.
+            let scripts = if rejected_depth.is_some() {
+                Vec::new()
+            } else {
+                aris_js::extract_scripts(&self.active_tab().current_html)
+            };
             let url = self
                 .active_tab()
                 .current_url
@@ -3571,6 +3618,143 @@ mod key_mapping_tests {
         assert_eq!(
             winit_key_to_kbd(&named(NamedKey::F1)),
             kbd_named(keyboard_types::NamedKey::Unidentified)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "js"))]
+mod build_doc_depth_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn app_with(html: &str) -> App {
+        let state = Arc::new(BrowserState::new());
+        let tab = Tab {
+            state,
+            doc: None,
+            current_html: html.to_string(),
+            current_url: None,
+            base_xrgb: Vec::new(),
+            needs_rerender: false,
+            js: None,
+            find: None,
+            zoom: 1.0,
+            title: "t".to_string(),
+            favicon: None,
+        };
+        App {
+            config: RenderConfig {
+                width: 800,
+                height: 600,
+                scale: 1.0,
+            },
+            window: None,
+            context: None,
+            surface: None,
+            tabs: vec![tab],
+            active: 0,
+            phys_size: (800, 600),
+            scale_factor: 1.0,
+            last_caret: Instant::now(),
+            prev_cursor: WinitCursorIcon::Default,
+            chrome: ChromeState::new(),
+            last_mouse: (0.0, 0.0),
+            modifiers: ModifiersState::default(),
+            context_menu: None,
+            should_quit: false,
+            scrollbar_drag: None,
+            favicon_inbox: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn deep_html(depth: usize, extra: &str) -> String {
+        let mut h = String::from("<html><body>");
+        for _ in 0..depth {
+            h.push_str("<div>");
+        }
+        h.push_str("leaf");
+        for _ in 0..depth {
+            h.push_str("</div>");
+        }
+        h.push_str(extra);
+        h.push_str("</body></html>");
+        h
+    }
+
+    /// CALLER-SIDE pin for the winit funnel (round-8 S2 of #208): deleting
+    /// `build_doc`'s `vet_before_scripts` call left the whole lane green while
+    /// a rejected document's script ran. `build_doc` is driveable without a
+    /// window (`window: None`), and the observable is the same one the engine
+    /// pin uses: the SSR closure logs a warning per script error.
+    #[test]
+    fn the_winit_funnel_does_not_run_a_rejected_documents_scripts() {
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let mut app = app_with(&deep_html(
+            4000,
+            "<script>throw new Error('PWNED')</script>",
+        ));
+        let _ = with_default(subscriber, || app.build_doc());
+        let logged = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains("PWNED"),
+            "the winit funnel must not run a rejected document's scripts; \
+             logged tail: {logged}"
+        );
+    }
+
+    /// The crash property on the same funnel: a document that only becomes deep
+    /// through `document.write()` is still rejected (the post-parse re-vet).
+    #[test]
+    fn the_winit_funnel_rejects_a_document_that_document_write_deepens() {
+        let mut html = String::from("<html><body><script>document.write('");
+        for _ in 0..3000 {
+            html.push_str("<div>");
+        }
+        html.push('x');
+        for _ in 0..3000 {
+            html.push_str("</div>");
+        }
+        html.push_str("')</script></body></html>");
+        let mut app = app_with(&html);
+        app.build_doc();
+        let depth = app.active_tab().doc.as_ref().map(|_| ());
+        assert!(
+            depth.is_some(),
+            "an error page (or a doc) must be installed"
+        );
+        // The observable: the installed document is the shallow error page.
+        assert!(
+            app.active_tab()
+                .doc
+                .as_ref()
+                .map(|d| d.tree().iter().count())
+                .unwrap_or(0)
+                < 100,
+            "a write-deepened document must be replaced by the shallow error page"
         );
     }
 }

@@ -24,6 +24,11 @@ pub mod js_runtime;
 #[cfg(feature = "render")]
 pub mod engine;
 
+/// Load-time DOM-depth guard (see module docs for the measured crash
+/// thresholds it exists for).
+#[cfg(feature = "render")]
+pub mod depth_guard;
+
 #[cfg(feature = "js")]
 pub mod canvas;
 
@@ -247,6 +252,19 @@ pub fn render_html(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
     }))
     .unwrap_or(None);
 
+    // Depth guard BEFORE resolve: past the bound the layout pass overflows
+    // the stack, which is a process kill — catch_unwind below cannot catch
+    // it (see depth_guard module docs for the measured thresholds).
+    if let Some(doc) = doc.as_ref()
+        && let Some(depth) = depth_guard::over_depth_bound(doc)
+    {
+        let max = depth_guard::max_dom_depth();
+        anyhow::bail!(
+            "document rejected: nesting depth {depth} exceeds the supported maximum {max} \
+             (deeper trees overflow the stack during layout; adjust with ARIS_MAX_DOM_DEPTH)"
+        );
+    }
+
     // Resolve styles (Stylo CSS cascade) and compute layout (Taffy).
     // On kei, this triggers fontique/skrifa font metrics init which NULL-derefs.
     // Skip resolve and paint with raw DOM (no CSS cascade, no font metrics).
@@ -350,6 +368,16 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
     };
 
     let mut doc = HtmlDocument::from_html(html, doc_config);
+    // Depth guard BEFORE resolve: past the bound the taffy block-layout
+    // recursion inside resolve overflows the stack (process kill; see
+    // depth_guard module docs). Refuse with an explicit error instead.
+    if let Some(depth) = depth_guard::over_depth_bound(&doc) {
+        let max = depth_guard::max_dom_depth();
+        anyhow::bail!(
+            "document rejected: nesting depth {depth} exceeds the supported maximum {max} \
+             (deeper trees overflow the stack during layout; adjust with ARIS_MAX_DOM_DEPTH)"
+        );
+    }
     doc.resolve(0.0);
 
     let mut frame = Frame::new(width, height);
@@ -376,7 +404,19 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
 #[cfg(feature = "js")]
 #[cfg(feature = "render")]
 pub fn render_html_with_js(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
-    let result = aris_js::execute_scripts(html);
+    // Vet the RAW html FIRST: this funnel executes the page's scripts through
+    // `execute_scripts` before delegating to `render_html` (which would bail on
+    // the depth guard), so without this pre-check a to-be-rejected document's
+    // scripts run — round-8 S2 of #208. The seam shares the exact decision the
+    // other funnels use.
+    let (rejected, html) = crate::depth_guard::vet_before_scripts(html, |raw| raw.to_owned());
+    if let Some(depth) = rejected {
+        anyhow::bail!(
+            "document nesting depth {depth} exceeds the supported maximum {}",
+            crate::depth_guard::max_dom_depth()
+        );
+    }
+    let result = aris_js::execute_scripts(&html);
     if !result.errors.is_empty() {
         for e in &result.errors {
             tracing::warn!("[js] {}", e);
@@ -395,4 +435,137 @@ pub fn render_html_with_js(html: &str, config: &RenderConfig) -> anyhow::Result<
         html.to_string()
     };
     render_html(&final_html, config)
+}
+
+/// CALLER-SIDE pins for the three direct load funnels (round-9 S2 of #208).
+///
+/// The shared seam is pinned on its own, and the `EngineDocument` / winit
+/// funnels each have a caller pin — but `lib.rs` had NO test module at all, so
+/// deleting any of these guards left the whole lane green (measured: 371
+/// passed) while `spike_depthprobe guarded 4000` aborted with a stack overflow.
+/// These pins close that: each calls the real funnel and requires the depth
+/// error, so removing the guard makes the call either succeed (red) or abort
+/// (red).
+#[cfg(all(test, feature = "render"))]
+mod depth_guard_caller_pins {
+    use super::*;
+
+    fn deep_html(depth: usize, extra: &str) -> String {
+        let mut h = String::from("<html><body>");
+        for _ in 0..depth {
+            h.push_str("<div>");
+        }
+        h.push_str("leaf");
+        for _ in 0..depth {
+            h.push_str("</div>");
+        }
+        h.push_str(extra);
+        h.push_str("</body></html>");
+        h
+    }
+
+    fn config() -> RenderConfig {
+        RenderConfig {
+            width: 200,
+            height: 200,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn render_html_rejects_a_too_deep_document() {
+        let err = render_html(&deep_html(4000, ""), &config())
+            .expect_err("render_html must refuse a document past the depth bound");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("nesting depth"),
+            "the error must name the depth bound, got: {msg}"
+        );
+        // Control: a shallow document still renders (the guard must not refuse
+        // legitimate content).
+        assert!(
+            render_html("<html><body><p>x</p></body></html>", &config()).is_ok(),
+            "a shallow document must still render"
+        );
+    }
+
+    #[test]
+    fn render_html_with_font_rejects_a_too_deep_document() {
+        let err = render_html_with_font(&deep_html(4000, ""), &config())
+            .expect_err("render_html_with_font must refuse a document past the depth bound");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("nesting depth"),
+            "the error must name the depth bound, got: {msg}"
+        );
+        assert!(
+            render_html_with_font("<html><body><p>x</p></body></html>", &config()).is_ok(),
+            "a shallow document must still render"
+        );
+    }
+
+    /// `render_html_with_js` runs the page's scripts through
+    /// `aris_js::execute_scripts` BEFORE delegating to `render_html`, so its own
+    /// pre-vet is the only thing stopping an untrusted script from running on a
+    /// document that will be rejected. The observable is the script-error
+    /// warning: with the pre-vet present none is logged; with it deleted the
+    /// script throws `PWNED` and the warning appears.
+    #[cfg(feature = "js")]
+    #[test]
+    fn render_html_with_js_vets_before_it_runs_scripts() {
+        use std::sync::{Arc, Mutex};
+        use tracing::subscriber::with_default;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let html = deep_html(4000, "<script>throw new Error('PWNED')</script>");
+        let _ = with_default(subscriber, || render_html_with_js(&html, &config()));
+        let logged = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains("PWNED"),
+            "render_html_with_js must vet the depth BEFORE it runs scripts; \
+             logged tail: {logged}"
+        );
+        // Known-positive control: the same script DOES log when the document is
+        // shallow (proves the capture is not blind).
+        let cap2 = Capture::default();
+        let sub2 = tracing_subscriber::fmt()
+            .with_writer(cap2.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _ = with_default(sub2, || {
+            render_html_with_js(
+                "<html><body><p>x</p><script>throw new Error('PWNED')</script></body></html>",
+                &config(),
+            )
+        });
+        let logged2 = String::from_utf8_lossy(&cap2.0.lock().unwrap()).to_string();
+        assert!(
+            logged2.contains("PWNED"),
+            "the capture must see a shallow document's script error (control); \
+             got: {logged2}"
+        );
+    }
 }

@@ -57,6 +57,9 @@ pub struct EngineDocument {
     doc: HtmlDocument,
     viewport: Viewport,
     needs_redraw: bool,
+    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
+    /// and an error page was substituted for it (see [`crate::depth_guard`]).
+    too_deep: Option<usize>,
     #[cfg(feature = "js")]
     js: Option<JsRuntime>,
 }
@@ -89,22 +92,60 @@ impl EngineDocument {
         };
         doc_config.base_url = base_url;
 
-        // SSR-style pre-pass under `js`: page scripts run once at load time,
-        // and any `document.write` output is spliced in before parsing.
+        // Parse the RAW html first so the depth guard can vet it BEFORE any
+        // page script runs. (Round-3 S1 of #208: the SSR pre-pass used to run
+        // here, ahead of the guard, so a rejected document's scripts executed
+        // anyway — measured with a console.log marker.)
+        // The shared seam (see `depth_guard::vet_before_scripts`): vet the RAW
+        // html first, and only apply the SSR pre-pass to a document that
+        // passes — untrusted input must not run while we decide.
         #[cfg(feature = "js")]
-        let html = ssr_pre_pass(html);
+        let (rejected, html) = crate::depth_guard::vet_before_scripts(html, ssr_pre_pass);
         #[cfg(not(feature = "js"))]
-        let html = html.to_owned();
+        let (rejected, html) = crate::depth_guard::vet_before_scripts(html, |raw| raw.to_owned());
 
         let mut doc = HtmlDocument::from_html(&html, doc_config);
         if let Some(sheet) = ua_stylesheet {
             doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(&sheet));
         }
+        // Depth guard BEFORE resolve/bind: past the bound the taffy
+        // block-layout recursion inside `resolve` overflows the stack — a
+        // process kill, not a recoverable failure (see `crate::depth_guard`
+        // for the measured thresholds). Substitute an error page; the
+        // rejected document's drop is a flat arena walk and stays safe.
+        let mut too_deep: Option<usize> = None;
+        // TWO checks, each guarding a different property:
+        //
+        //  * `rejected` (the raw pre-vet, above) guards the SECURITY property:
+        //    a document we are about to reject must not run its scripts.
+        //  * `post_depth` (here) guards the CRASH property: a document that is
+        //    shallow when parsed but deep afterwards must still be rejected, or
+        //    `document.write()` walks past the guard into `resolve()` and kills
+        //    the process (round-5 S1: a 129-byte page built 3000 levels that
+        //    way and aborted with a stack overflow).
+        //
+        // Neither subsumes the other: skipping the post check lets a
+        // write-deepened page abort; skipping the pre check lets a rejected
+        // page's scripts run.
+        let post_depth = crate::depth_guard::over_depth_bound(&doc);
+        if let Some(depth) = rejected.or(post_depth) {
+            too_deep = Some(depth);
+            doc = too_deep_error_page(depth, crate::depth_guard::max_dom_depth());
+        }
         doc.resolve(0.0);
 
         #[cfg(feature = "js")]
         let js = {
-            let scripts = aris_js::extract_scripts(&html);
+            // SECURITY: a REJECTED document's scripts must not run. `html` is
+            // the untrusted original; executing its scripts against the
+            // substitute error page would run arbitrary input on a page that
+            // never laid out (round-2 S2 of #208: measured a script tag in a
+            // too-deep document still executed). The page gets no JS at all.
+            let scripts = if too_deep.is_some() {
+                Vec::new()
+            } else {
+                aris_js::extract_scripts(&html)
+            };
             let mut rt = JsRuntime::new();
             rt.bind_page_scripts(&mut doc, &scripts, "", true);
             Some(rt)
@@ -116,9 +157,23 @@ impl EngineDocument {
             doc,
             viewport,
             needs_redraw: true,
+            too_deep,
             #[cfg(feature = "js")]
             js,
         }
+    }
+
+    /// Total node count of the loaded document (probe observability for the
+    /// depth-guard funnels; the rejected path installs a fixed-shape error
+    /// page).
+    pub fn node_count(&self) -> usize {
+        self.doc.tree().iter().count()
+    }
+
+    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
+    /// and an error page was substituted (see [`crate::depth_guard`]).
+    pub fn too_deep(&self) -> Option<usize> {
+        self.too_deep
     }
 
     /// Report a pointer event at CSS-pixel coordinates. `Down` dispatches
@@ -311,4 +366,196 @@ fn ssr_pre_pass(html: &str) -> String {
         return html.replace("</body>", &format!("{}\n</body>", body));
     }
     html.to_string()
+}
+
+/// The substitute document shown when a load breaches the nesting-depth bound
+/// (`crate::depth_guard`). Deliberately shallow — it must pass the same guard.
+#[cfg(feature = "render")]
+fn too_deep_error_page(depth: usize, max: usize) -> HtmlDocument {
+    let config = DocumentConfig {
+        font_ctx: Some(crate::new_embedded_font_context()),
+        ..Default::default()
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>\
+         body {{ margin: 2rem; font-family: sans-serif; }}\
+         h1 {{ font-size: 1.4rem; }}\
+         </style></head><body>\
+         <h1>Page not rendered: too deeply nested</h1>\
+         <p>This document nests elements {depth} levels deep; the supported \
+         maximum is {max}. Rendering deeper trees overflows the layout \
+         engine's stack, so the document was rejected before layout.</p>\
+         </body></html>"
+    );
+    HtmlDocument::from_html(&html, config)
+}
+
+#[cfg(all(test, feature = "js"))]
+mod depth_guard_funnel_tests {
+    use super::*;
+
+    fn deep_html(depth: usize, extra: &str) -> String {
+        let mut h = String::from("<html><body>");
+        for _ in 0..depth {
+            h.push_str("<div>");
+        }
+        h.push_str("leaf");
+        for _ in 0..depth {
+            h.push_str("</div>");
+        }
+        h.push_str(extra);
+        h.push_str("</body></html>");
+        h
+    }
+
+    /// SECURITY pin (round-4 S1 of #208): a document the depth guard REJECTS
+    /// must not run its own scripts. The discriminator is a script that APPENDS
+    /// a node when executed — the substituted error page is a normal document
+    /// with a real `<body>`, so an executed script measurably grows the arena.
+    /// Measured: gate present → 10 nodes; bind gate removed → 11 (and five
+    /// appends → 15). The round-3 attempt used an attribute write and could not
+    /// discriminate; this one does.
+    #[test]
+    fn a_rejected_document_does_not_append_into_the_error_page_body() {
+        let without = EngineDocument::load(&deep_html(4000, ""), EngineOptions::default());
+        let with = EngineDocument::load(
+            &deep_html(
+                4000,
+                "<script>document.body.appendChild(document.createElement('div'))</script>",
+            ),
+            EngineOptions::default(),
+        );
+        assert!(without.too_deep().is_some(), "the fixture must be rejected");
+        assert!(
+            with.too_deep().is_some(),
+            "the scripted fixture must be rejected too"
+        );
+        assert_eq!(
+            without.node_count(),
+            with.node_count(),
+            "a rejected document's scripts must not run: the script appends a node, \
+             so an executed script makes the error page's node count differ"
+        );
+    }
+
+    /// SECURITY pin: several appends amplify the signal (guard against an
+    /// off-by-one that a single node would hide).
+    #[test]
+    fn a_rejected_document_does_not_run_repeated_appends() {
+        let without = EngineDocument::load(&deep_html(4000, ""), EngineOptions::default());
+        let with = EngineDocument::load(
+            &deep_html(
+                4000,
+                "<script>for(var i=0;i<5;i++){document.body.appendChild(document.createElement('div'))}</script>",
+            ),
+            EngineOptions::default(),
+        );
+        assert_eq!(
+            without.node_count(),
+            with.node_count(),
+            "five appends from a rejected document must not reach the error page"
+        );
+    }
+
+    /// Control: a SHALLOW document's script still runs. The comparison is
+    /// between TWO script-bearing documents (one no-op, one appending), so the
+    /// `<script>` element's own node cost cancels out — an earlier version
+    /// compared a script-less document against a script-bearing one and stayed
+    /// green even with page scripts disabled wholesale (round-5 F2c).
+    #[test]
+    fn a_shallow_document_still_runs_its_appends() {
+        let noop = EngineDocument::load(
+            "<html><body><p>x</p><script>var unused=1;</script></body></html>",
+            EngineOptions::default(),
+        );
+        let appending = EngineDocument::load(
+            "<html><body><p>x</p><script>document.body.appendChild(document.createElement('div'))</script></body></html>",
+            EngineOptions::default(),
+        );
+        assert!(
+            noop.too_deep().is_none(),
+            "the shallow fixture must pass the guard"
+        );
+        assert!(
+            appending.node_count() > noop.node_count(),
+            "a shallow page's own script must still run: with both documents \
+             carrying a script element, only a real append explains a count difference"
+        );
+    }
+
+    /// CALLER-SIDE pin (round-7 S2 of #208): the shared pin in
+    /// `depth_guard::tests` fixes the FUNCTION; this one fixes the FUNNEL, so
+    /// deleting the engine's call to `vet_before_scripts` cannot pass silently.
+    ///
+    /// Observable: the SSR closure logs a `tracing::warn!` per script error, so
+    /// a scoped subscriber sees whether it ran. Measured: pristine -> no such
+    /// warning for a rejected document; with the pre-vet call removed ->
+    /// `Script 0 error: Error: PWNED` appears.
+    #[test]
+    fn the_engine_funnel_does_not_run_a_rejected_documents_scripts() {
+        use std::sync::{Arc, Mutex};
+        use tracing::subscriber::with_default;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let _ = with_default(subscriber, || {
+            EngineDocument::load(
+                &deep_html(4000, "<script>throw new Error('PWNED')</script>"),
+                EngineOptions::default(),
+            )
+        });
+
+        let logged = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains("PWNED"),
+            "the engine funnel must not run a rejected document's scripts \
+             (a script error would be logged); logged tail: {logged}"
+        );
+    }
+
+    /// SECURITY pin (round-5 S1): a document that is SHALLOW when parsed but
+    /// becomes deep through `document.write()` must still be rejected — a
+    /// 129-byte page can otherwise build thousands of levels and walk past the
+    /// guard into `resolve()`, which aborts the process (measured rc=134).
+    #[test]
+    fn a_document_that_document_write_deepens_is_still_rejected() {
+        let mut doc_write = String::from("<html><body><script>document.write('");
+        for _ in 0..3000 {
+            doc_write.push_str("<div>");
+        }
+        doc_write.push('x');
+        for _ in 0..3000 {
+            doc_write.push_str("</div>");
+        }
+        doc_write.push_str("')</script></body></html>");
+        let doc = EngineDocument::load(&doc_write, EngineOptions::default());
+        assert!(
+            doc.too_deep().is_some(),
+            "a document that becomes deep after the SSR pass must be rejected \
+             (post-parse re-vet); without it the process aborts in resolve()"
+        );
+    }
 }
