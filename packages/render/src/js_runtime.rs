@@ -18272,7 +18272,7 @@ fn make_element_handle(
             // so the handler outlives the handle object it was registered on —
             // and record (node, type, name, handler) for harvest. Several
             // handlers may listen to one (node, type); each gets its own slot.
-            // A page script re-run (resize / zoom / reload) re-registers into
+            // A page script re-run (reload, or a fresh page in this tab) re-registers into
             // the SAME slot numbers, and the bind reconciles afterwards, so a
             // replay collapses instead of stacking (see `reconcile_slots`).
             if let Some(nid) = read_handle_id(this) {
@@ -22046,8 +22046,9 @@ mod fragment_and_eventtarget_tests {
 
 #[cfg(test)]
 mod replay_idempotence_tests {
-    //! The browser re-runs the page's `<script>` blocks on every resize /
-    //! zoom / reload (`build_doc`). Each run used to register the same
+    //! The browser re-runs the page's `<script>` blocks on every reload
+    //! (`build_doc`) — resize and zoom no longer rebuild the document.
+    //! Each run used to register the same
     //! listener AGAIN under a fresh global name, so one click fired N times
     //! after N re-runs. `bind_page_scripts(.., replay = true)` numbers slots
     //! per (node, type) from zero and reconciles after the run, so an
