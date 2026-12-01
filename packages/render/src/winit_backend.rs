@@ -324,23 +324,21 @@ struct FindState {
     caret_blink: bool,
 }
 
-/// Build a FontContext that registers the embedded DejaVu fonts as a
-/// guaranteed fallback, while still allowing blitz-dom's system_fonts
-/// discovery to add platform fonts (DirectWrite on Windows, fontconfig
-/// on Linux, CoreText on macOS).
-///
-/// The embedded faces are APPENDED to the generic-family and script-fallback
-/// maps (registered fonts are not added there automatically), so text still
-/// renders on machines where system font discovery finds nothing.
 /// Scroll the node under the cursor vertically by `dy` CSS pixels; a positive
 /// `dy` scrolls towards the top. Returns whether the document changed.
 ///
-/// Every scroll entry point (wheel, keys, scrollbar drag) goes through here so
-/// the axis order is stated once: blitz-dom's `scroll_node_by(node, x, y)`
-/// applies `x` horizontally, and the demo browser injects `overflow-x:hidden`,
-/// so a vertical delta passed as `x` moves nothing.
+/// The wheel and PageUp / PageDown / Space go through here so the axis order
+/// is stated once. blitz-dom's `scroll_node_by(node_id, x, y)` applies `x`
+/// horizontally and negates both components, and the demo browser injects
+/// `html,body{max-width:100vw;overflow-x:hidden}`, so a vertical delta passed
+/// as `x` moves nothing.
+///
+/// Two other vertical-scroll paths are deliberately left alone: a scrollbar
+/// drag reads an offset the viewport path never writes (it does not move the
+/// page), and Home / End scroll the viewport through `scroll_viewport_by`,
+/// which already passes both components in order.
 fn scroll_hovered(doc: &mut HtmlDocument, dy: f64) -> bool {
-    let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+    let hover = doc.get_hover_node_id().unwrap_or_default();
     doc.scroll_node_by_has_changed(hover, 0.0, dy)
 }
 
@@ -392,6 +390,14 @@ mod scroll_tests {
     }
 }
 
+/// Build a FontContext that registers the embedded DejaVu fonts as a
+/// guaranteed fallback, while still allowing blitz-dom's system_fonts
+/// discovery to add platform fonts (DirectWrite on Windows, fontconfig
+/// on Linux, CoreText on macOS).
+///
+/// The embedded faces are APPENDED to the generic-family and script-fallback
+/// maps (registered fonts are not added there automatically), so text still
+/// renders on machines where system font discovery finds nothing.
 fn new_font_context() -> parley::FontContext {
     use parley::fontique::{
         Blob, Collection, CollectionOptions, FallbackKey, GenericFamily, Script, SourceCache,
@@ -1217,7 +1223,8 @@ impl App {
         if delta.abs() > 0.5
             && let Some(doc) = self.active_tab_mut().doc.as_mut()
         {
-            scroll_hovered(doc, delta as f64);
+            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+            doc.scroll_node_by(hover, delta as f64, 0.0);
             self.active_tab_mut().needs_rerender = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
