@@ -1,6 +1,6 @@
 # Surface de capacités
 
-Quelles capacités web le moteur implémente aujourd'hui, lesquelles il ne fait que simuler, et lesquelles il ne portera jamais. Chaque ligne décrit le `master` actuel et peut être vérifiée dans le code source. La page est maintenue à la main et la passerelle de script change chaque jour : quand une ligne et le code se contredisent, c'est le code qui fait foi — merci d'ouvrir un ticket avec la commande qui le montre.
+Quelles capacités web le moteur implémente aujourd'hui, lesquelles il ne fait que simuler, et lesquelles il ne portera jamais. Chaque ligne décrit le `master` actuel et peut être vérifiée dans le code source. La page est maintenue à la main et la passerelle de script change chaque jour : quand une ligne et le code se contredisent, c'est le code qui fait foi — merci d'ouvrir un ticket avec la commande qui le montre. Les lignes de la passerelle de script ont été vérifiées pour la dernière fois contre `master` à `906798f` (2026-12-01), chaque lecture ayant lieu dans la même exécution de script.
 
 ## Politique
 
@@ -18,7 +18,7 @@ Quelles capacités web le moteur implémente aujourd'hui, lesquelles il ne fait 
 | Capacité | État | Notes |
 |---|---|---|
 | Analyse HTML | works | html5ever, via les crates Blitz. |
-| Cascade CSS, mise en page, texte, rastérisation | works | stylo, taffy, parley, Vello CPU — tout en Rust, tout atteint via Blitz. Rastérisation CPU uniquement ; il n'y a pas de chemin GPU. |
+| Cascade CSS, mise en page, texte, rastérisation | works | stylo, taffy, parley, Vello CPU — tout en Rust, tout atteint via Blitz (parley via `blitz-paint`). Rastérisation CPU uniquement ; il n'y a pas de chemin GPU. |
 | Mode quirks | never | Le moteur s'exécute toujours en mode no-quirks. |
 | Contenu SVG | works | Exercé par `offline_svg_test`. |
 | Images matricielles dans `<img>` | — | Couvert par aucun test de ce dépôt ; cette page ne se prononce ni dans un sens ni dans l'autre. |
@@ -35,18 +35,18 @@ Les scripts s'exécutent dans Boa face à une passerelle DOM écrite à la main 
 | Requêtes sur le document | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Comprend un seul `#id`, `.class`, nom de balise ou `*`. Les sélecteurs composés et les combinateurs ne correspondent à rien. |
 | Mutation de l'arbre | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Les changements atteignent l'arbre rendu. |
-| Attributs | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Sur un élément déjà dans le document, définir `class` fait que les lectures suivantes renvoient la nouvelle valeur, mais l'arbre rendu conserve l'ancien attribut et en gagne un second ; définir `id` de la même façon ajoute un second attribut `id` tandis que lectures et recherches gardent l'ancienne valeur ; `removeAttribute` laisse l'attribut en place. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | L'écriture est visible par les lectures ultérieures de la même exécution de script mais ne change jamais ce qui est rendu. Sur un élément fraîchement créé, un `className` défini avant `appendChild` est perdu. |
-| | `el.id = …` sur un élément déjà dans le document | broken | Lectures et recherches continuent de renvoyer l'ancienne valeur, dans la même exécution de script comme après une nouvelle liaison ; l'arbre rendu gagne un second attribut `id`. |
+| Attributs | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | Sur un élément déjà dans le document, définir `class` ou `id` ajoute un second attribut dans l'arbre rendu, à côté de l'ancien, au lieu de le remplacer ; la valeur que renvoie une lecture dépend de la lecture et de la question de savoir si le script s'est depuis lié à nouveau. `removeAttribute` laisse l'attribut en place. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | Sur un élément déjà dans le document, l'écriture est invisible même aux lectures ultérieures du script et ne change jamais ce qui est rendu. Sur un élément fraîchement créé, un `className` défini avant `appendChild` est perdu ; défini après `appendChild`, il atteint l'arbre. |
+| | `el.id = …` sur un élément déjà dans le document | broken | Pendant la même exécution de script, les recherches suivent la nouvelle valeur. Après une nouvelle liaison, l'index des id est reconstruit depuis l'arbre, où l'ancien attribut `id` arrive encore en premier : l'ancienne valeur redevient celle qui est trouvée ; l'arbre porte les deux attributs. |
 | Texte | `textContent` (lecture et écriture), méthodes `CharacterData` sur `Text` et `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Le côté lecture sérialise l'arbre ; **affecter `innerHTML` ne fait rien.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Les écritures par propriété comme `el.style.color` ne sont pas prises en charge. |
-| Événements | `Event`, `CustomEvent`, `EventTarget`, `addEventListener` (capture et bouillonnement, plusieurs gestionnaires par type), `dispatchEvent`, `stopPropagation`, `preventDefault` | works | Le navigateur de démonstration transmet au document les événements de pointeur et de clavier. |
+| Événements | `Event`, `CustomEvent`, `EventTarget`, `addEventListener` (capture et bouillonnement, plusieurs gestionnaires par type), `dispatchEvent`, `stopPropagation`, `preventDefault` | partial | `dispatchEvent` n'exécute que les écouteurs de la cible elle-même — il ne se propage pas vers les ancêtres, même avec `bubbles: true` ; seul le chemin de clic du navigateur parcourt la chaîne. Le navigateur de démonstration transmet les événements de pointeur et de clavier au document. |
 | Minuteurs | `setTimeout`, `setInterval` | partial | Les callbacks s'exécutent quand l'hôte pompe le runtime. Il n'y a **ni `clearTimeout` ni `clearInterval`**. |
 | | `requestAnimationFrame` | stub | Appelle son callback de façon synchrone avec l'horodatage `0`. Un callback qui demande une autre frame récurse sans fin. |
 | | `performance.now()` | stub | Toujours `0`. |
 | Console | `console.log` / `info` / `warn` / `error` | works | Redirigé vers le journal. |
-| Réseau | `fetch`, `WebSocket` | stub | `fetch` renvoie un objet résolu de façon synchrone avec `status: 0` et des corps vides, et n'envoie rien ; `new WebSocket(…)` s'évalue à `undefined`. |
+| Réseau | `fetch`, `WebSocket` | stub | `fetch` renvoie un objet résolu de façon synchrone avec `status: 0` et des corps vides, et n'envoie rien ; `new WebSocket(…)` renvoie un objet vide sans méthodes ; rien n'est envoyé. |
 | Stockage | `localStorage`, `sessionStorage`, `indexedDB` | stub | Chaque méthode de stockage renvoie `null` ; rien n'est stocké. |
 | Périphériques et médias | `navigator.mediaDevices.getUserMedia`, `navigator.serviceWorker` | stub | Sans effet. |
 | Observateurs | `ResizeObserver`, `IntersectionObserver`, `MutationObserver` | stub | Les callbacks ne se déclenchent jamais (`MutationObserver` ne compare que des chaînes de noms de classe). |

@@ -3,7 +3,7 @@
 엔진이 오늘 구현하는 웹 기능, 흉내만 내는 기능, 그리고 결코 담지 않을 기능을 정리합니다.
 모든 행은 현재 `master`를 서술하며 소스와 대조해 확인할 수 있습니다. 이 문서는 손으로
 유지되며 스크립트 브리지는 매일 바뀝니다. 행과 코드가 어긋날 때는 코드가 이깁니다 —
-해당 문제를 보여 주는 명령과 함께 이슈를 열어 주세요.
+해당 문제를 보여 주는 명령과 함께 이슈를 열어 주세요. 스크립트 브리지 행들은 마지막으로 `master`의 `906798f`(2026-12-01)에서 확인했으며, 모든 읽기는 같은 스크립트 실행 안에서 이루어졌습니다.
 
 ## 정책
 
@@ -21,7 +21,7 @@
 | 기능 | 상태 | 비고 |
 |---|---|---|
 | HTML 파싱 | works | html5ever, Blitz 크레이트를 통해. |
-| CSS 캐스케이드, 레이아웃, 텍스트, 래스터화 | works | stylo, taffy, parley, Vello CPU — 모두 Rust이며 모두 Blitz를 통해 접근합니다. CPU 래스터화만 있으며 GPU 경로는 없습니다. |
+| CSS 캐스케이드, 레이아웃, 텍스트, 래스터화 | works | stylo, taffy, parley, Vello CPU — 모두 Rust이며 모두 Blitz（parley는 `blitz-paint`를 거침）를 통해 접근합니다. CPU 래스터화만 있으며 GPU 경로는 없습니다. |
 | quirks 모드 | never | 엔진은 언제나 no-quirks 모드로 동작합니다. |
 | SVG 콘텐츠 | works | `offline_svg_test`로 검증합니다. |
 | `<img>`의 래스터 이미지 | — | 이 저장소의 어떤 테스트도 다루지 않으며, 이 문서는 어느 쪽으로도 주장하지 않습니다. |
@@ -39,18 +39,18 @@
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
-| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `class`를 설정하면 이후 읽기는 새 값을 반환하지만 렌더링되는 트리는 이전 속성을 남긴 채 두 번째 속성을 추가합니다. 같은 방식으로 `id`를 설정하면 두 번째 `id` 속성이 추가되는 반면 읽기와 조회는 이전 값을 유지합니다. `removeAttribute`는 아무 효과가 없습니다. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 그 쓰기는 같은 스크립트 실행 내의 이후 읽기에는 보이지만 렌더링되는 내용을 결코 바꾸지 않습니다. 방금 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라집니다. |
-| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 읽기와 조회는 같은 스크립트 실행 안에서든 다시 바인딩한 뒤에서든 계속 이전 값을 반환합니다. 렌더링되는 트리에는 두 번째 `id` 속성이 추가됩니다. |
+| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `class`나 `id`를 설정하면 교체하는 대신 렌더링되는 트리의 이전 속성 옆에 두 번째 속성이 추가됩니다. 읽기가 어느 값을 반환하는지는 읽는 방법과 그 뒤에 스크립트가 다시 바인딩했는지에 따라 달라집니다. `removeAttribute`는 아무 효과가 없습니다. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이미 문서에 있는 요소에 대한 쓰기는 스크립트 자신의 이후 읽기에도 보이지 않으며 렌더링 결과를 바꾸지 않습니다. 새로 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라지고, `appendChild` 후에 설정하면 트리에 반영됩니다. |
+| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 다시 바인딩한 뒤에는 id 인덱스가 트리에서 다시 만들어지는데 이전 `id` 속성이 여전히 앞에 있어 이전 값이 다시 조회됩니다. 트리에는 두 속성이 모두 남습니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
 | 스타일 | `el.style.cssText`, `setAttribute('style', …)` | works | `el.style.color` 같은 속성 단위 쓰기는 지원되지 않습니다. |
-| 이벤트 | `Event`, `CustomEvent`, `EventTarget`, `addEventListener`(캡처와 버블, 유형마다 여러 핸들러), `dispatchEvent`, `stopPropagation`, `preventDefault` | works | 데모 브라우저가 포인터와 키보드 이벤트를 문서로 흘려보냅니다. |
+| 이벤트 | `Event`, `CustomEvent`, `EventTarget`, `addEventListener`(캡처와 버블, 유형마다 여러 핸들러), `dispatchEvent`, `stopPropagation`, `preventDefault` | partial | `dispatchEvent`는 대상 자신의 리스너만 실행합니다. `bubbles: true`여도 조상으로 전파되지 않으며, 체인을 따라가는 것은 브라우저 자체의 클릭 경로뿐입니다. 데모 브라우저는 포인터와 키보드 이벤트를 문서에 전달합니다. |
 | 타이머 | `setTimeout`, `setInterval` | partial | 콜백은 호스트가 런타임을 펌프할 때 실행됩니다. **`clearTimeout`도 `clearInterval`도 없습니다**. |
 | | `requestAnimationFrame` | stub | 타임스탬프 `0`으로 콜백을 동기적으로 호출합니다. 다음 프레임을 요청하는 콜백은 끝없이 재귀합니다. |
 | | `performance.now()` | stub | 언제나 `0`입니다. |
 | 콘솔 | `console.log` / `info` / `warn` / `error` | works | 로그로 전달됩니다. |
-| 네트워킹 | `fetch`, `WebSocket` | stub | `fetch`는 동기적으로 해결된 객체를 반환하며, 그 `status: 0`에 본문은 비어 있고 아무것도 보내지 않습니다. `new WebSocket(…)`은 `undefined`로 평가됩니다. |
+| 네트워킹 | `fetch`, `WebSocket` | stub | `fetch`는 동기적으로 해결된 객체를 반환하며, 그 `status: 0`에 본문은 비어 있고 아무것도 보내지 않습니다. `new WebSocket(…)`는 메서드 없는 빈 객체를 반환합니다. 아무것도 전송되지 않습니다. |
 | 스토리지 | `localStorage`, `sessionStorage`, `indexedDB` | stub | 모든 스토리지 메서드가 `null`을 반환하며 아무것도 저장되지 않습니다. |
 | 기기와 미디어 | `navigator.mediaDevices.getUserMedia`, `navigator.serviceWorker` | stub | 아무것도 하지 않습니다. |
 | 옵저버 | `ResizeObserver`, `IntersectionObserver`, `MutationObserver` | stub | 콜백이 결코 발생하지 않습니다(`MutationObserver`는 클래스 이름 문자열만 비교합니다). |

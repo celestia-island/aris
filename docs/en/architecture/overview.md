@@ -73,8 +73,7 @@ is delivered back to the component.
 
 ## Known limitations
 
-- **Resizing rebuilds the document.** The demo browser recreates the document and re-runs page
-  scripts instead of updating the viewport, so script state is lost on resize and zoom.
+- **Resizing rebuilds the document.** The demo browser recreates the document from its HTML and re-runs the page scripts on the same runtime instead of updating the viewport: page globals and registered listeners survive, but every change the scripts made to the tree is lost on resize and zoom.
 - **The script bridge mirrors the tree.** JS objects stand in for real nodes and changes are
   replayed onto the tree afterwards; most defects live in that mirror. The concrete gaps are
   listed in the [capability surface](./capabilities.md).

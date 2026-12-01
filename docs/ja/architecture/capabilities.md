@@ -3,7 +3,7 @@
 エンジンが今日実装している Web 機能、偽装しているだけの機能、そしていつになっても担わない機能を
 示します。各行は現在の `master` を記述しており、ソースと突き合わせて確認できます。このページは
 手作業で維持されており、スクリプトブリッジは日々変化します。行とコードが食い違う場合にはコードが
-優先されます——そのことを示すコマンドを添えて issue を開いてください。
+優先されます——そのことを示すコマンドを添えて issue を開いてください。 スクリプトブリッジの行は最後に `master` の `906798f`（2026-12-01）で確認したもので、読み取りはすべて同じスクリプト実行内で行っています。
 
 ## ポリシー
 
@@ -21,7 +21,7 @@
 | 機能 | 状態 | 備考 |
 |---|---|---|
 | HTML パース | works | html5ever を、Blitz のクレート経由で。 |
-| CSS カスケード、レイアウト、テキスト、ラスタライズ | works | stylo、taffy、parley、Vello CPU —— すべて Rust 製で、すべて Blitz を経由して到達する。CPU ラスタライズのみで、GPU パスはない。 |
+| CSS カスケード、レイアウト、テキスト、ラスタライズ | works | stylo、taffy、parley、Vello CPU —— すべて Rust 製で、すべて Blitz（parley は `blitz-paint` 経由） を経由して到達する。CPU ラスタライズのみで、GPU パスはない。 |
 | quirks モード | never | エンジンは常に no-quirks モードで動作する。 |
 | SVG コンテンツ | works | `offline_svg_test` で検証している。 |
 | `<img>` 内のラスタ画像 | — | このリポジトリのどのテストでも対象外であり、このページはどちらとも主張しない。 |
@@ -39,18 +39,18 @@
 | ドキュメントクエリ | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、または `*` を理解する。複合セレクタと結合子は何にもマッチしない。 |
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に `class` を設定すると、その後の読み取りは新しい値を返しますが、描画されるツリーは古い属性を残したまま 2 つ目を加えます。同じ方法で `id` を設定すると 2 つ目の `id` 属性が加わる一方、読み取りと検索は古い値のままです。`removeAttribute` は何もしません。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | その書き込みは同じスクリプト実行内の後続の読み取りには見えるが、レンダリングされる内容は決して変わらない。作成直後の要素では、`appendChild` より前に設定した `className` は失われる。 |
-| | すでにドキュメントにある要素に対する `el.id = …` | broken | 読み取りも検索も古い値を返し続けます（同じスクリプト実行内でも、再バインド後も同じ）。描画されるツリーには 2 つ目の `id` 属性が加わります。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に `class` や `id` を設定すると、置き換えるのではなく描画されるツリーの古い属性の隣に 2 つ目が追加されます。読み取りがどちらの値を返すかは、読み取りの方法と、その後にスクリプトが再バインドしたかどうかで決まります。`removeAttribute` は何もしません。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | すでにドキュメントにある要素への書き込みは、スクリプト自身のその後の読み取りからも見えず、描画結果を変えることもありません。新しく作成した要素では、`appendChild` の前に設定した `className` は失われ、`appendChild` の後に設定するとツリーに届きます。 |
+| | すでにドキュメントにある要素に対する `el.id = …` | broken | 同じスクリプト実行の中では検索は新しい値に従います。再バインドの後は id インデックスがツリーから再構築され、古い `id` 属性がまだ先頭にあるため、古い値が再び見つかります。ツリーには両方の属性が残ります。 |
 | テキスト | `textContent`（読み取りと書き込み）、`Text` と `Comment` 上の `CharacterData` メソッド | works | |
 | | `innerHTML`、`outerHTML` | partial | 読み取り側はツリーをシリアライズする。**`innerHTML` への代入は何もしない。** |
 | スタイル | `el.style.cssText`、`setAttribute('style', …)` | works | `el.style.color` のようなプロパティ単位の書き込みはサポートされていない。 |
-| イベント | `Event`、`CustomEvent`、`EventTarget`、`addEventListener`（キャプチャとバブル、型ごとに複数のハンドラ）、`dispatchEvent`、`stopPropagation`、`preventDefault` | works | デモブラウザはポインタとキーボードのイベントをドキュメントに流し込む。 |
+| イベント | `Event`、`CustomEvent`、`EventTarget`、`addEventListener`（キャプチャとバブル、型ごとに複数のハンドラ）、`dispatchEvent`、`stopPropagation`、`preventDefault` | partial | `dispatchEvent` はターゲット自身のリスナーしか実行しません。`bubbles: true` でも祖先には伝播せず、チェーンをたどるのはブラウザ自身のクリック経路だけです。デモブラウザはポインタとキーボードのイベントをドキュメントに渡します。 |
 | タイマー | `setTimeout`、`setInterval` | partial | コールバックはホストがランタイムをポンプすると実行される。**`clearTimeout` も `clearInterval` も存在しない**。 |
 | | `requestAnimationFrame` | stub | タイムスタンプ `0` でコールバックを同期的に呼び出す。次のフレームを要求するコールバックは終わりなく再帰する。 |
 | | `performance.now()` | stub | 常に `0`。 |
 | コンソール | `console.log` / `info` / `warn` / `error` | works | ログに転送される。 |
-| ネットワーク | `fetch`、`WebSocket` | stub | `fetch` は同期的に解決されたオブジェクトを返し、その `status: 0`、本文は空で、何も送信しない。`new WebSocket(…)` は `undefined` に評価される。 |
+| ネットワーク | `fetch`、`WebSocket` | stub | `fetch` は同期的に解決されたオブジェクトを返し、その `status: 0`、本文は空で、何も送信しない。 `new WebSocket(…)` はメソッドを持たない空のオブジェクトを返します。何も送信されません。 |
 | ストレージ | `localStorage`、`sessionStorage`、`indexedDB` | stub | すべてのストレージメソッドが `null` を返し、何も保存されない。 |
 | デバイスとメディア | `navigator.mediaDevices.getUserMedia`、`navigator.serviceWorker` | stub | 何もしない。 |
 | オブザーバ | `ResizeObserver`、`IntersectionObserver`、`MutationObserver` | stub | コールバックは決して発火しない（`MutationObserver` はクラス名文字列を比較するだけである）。 |

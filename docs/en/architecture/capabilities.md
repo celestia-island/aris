@@ -3,7 +3,7 @@
 Which web capabilities the engine implements today, which ones it only fakes, and which ones it
 will never carry. Every row describes the current `master` and can be checked against the source.
 The page is maintained by hand and the script bridge changes daily: when a row and the code
-disagree, the code wins — please open an issue with the command that shows it.
+disagree, the code wins — please open an issue with the command that shows it. The script-bridge rows were last checked against `master` at `906798f` (2026-12-01), with every read inside the same script run.
 
 ## Policy
 
@@ -21,7 +21,7 @@ disagree, the code wins — please open an issue with the command that shows it.
 | Capability | State | Notes |
 |---|---|---|
 | HTML parsing | works | html5ever, through the Blitz crates. |
-| CSS cascade, layout, text, rasterization | works | stylo, taffy, parley, Vello CPU — all in Rust, all reached through Blitz. CPU rasterization only; there is no GPU path. |
+| CSS cascade, layout, text, rasterization | works | stylo, taffy, parley, Vello CPU — all in Rust, all reached through Blitz (parley through `blitz-paint`). CPU rasterization only; there is no GPU path. |
 | Quirks mode | never | The engine always runs in no-quirks mode. |
 | SVG content | works | Exercised by `offline_svg_test`. |
 | Raster images in `<img>` | — | Not covered by any test in this repository; this page makes no claim either way. |
@@ -39,18 +39,18 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 | Document queries | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Understands a single `#id`, `.class`, tag name or `*`. Compound selectors and combinators match nothing. |
 | Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
-| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | On an element already in the document, setting `class` makes later reads return the new value, but the rendered tree keeps the old attribute and gains a second one; setting `id` the same way adds a second `id` attribute while reads and lookups keep the old value; `removeAttribute` leaves the attribute in place. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write is visible to later reads in the same script run but never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost. |
-| | `el.id = …` on an element already in the document | broken | Reads and lookups keep returning the old value, in the same script run and after a re-bind alike; the rendered tree gains a second `id` attribute. |
+| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | On an element already in the document, setting `class` or `id` appends a second attribute in the rendered tree next to the old one instead of replacing it; which value a read returns depends on the read and on whether the script has re-bound since. `removeAttribute` leaves the attribute in place. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | On an element already in the document the write is invisible even to the script's own later reads and never changes what is rendered. On a freshly created element, a `className` set before `appendChild` is lost; set after `appendChild` it reaches the tree. |
+| | `el.id = …` on an element already in the document | broken | Within the same script run lookups follow the new value. After a re-bind the id index is rebuilt from the tree, where the old `id` attribute still comes first, so the old value resolves again; the tree carries both attributes. |
 | Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
 | Style | `el.style.cssText`, `setAttribute('style', …)` | works | Per-property writes such as `el.style.color` are not supported. |
-| Events | `Event`, `CustomEvent`, `EventTarget`, `addEventListener` (capture and bubble, several handlers per type), `dispatchEvent`, `stopPropagation`, `preventDefault` | works | The demo browser feeds pointer and keyboard events into the document. |
+| Events | `Event`, `CustomEvent`, `EventTarget`, `addEventListener` (capture and bubble, several handlers per type), `dispatchEvent`, `stopPropagation`, `preventDefault` | partial | `dispatchEvent` runs only the target's own listeners — it does not propagate to ancestors even with `bubbles: true`; the browser's own click path does walk the chain. The demo browser feeds pointer and keyboard events into the document. |
 | Timers | `setTimeout`, `setInterval` | partial | Callbacks run when the host pumps the runtime. There is **no `clearTimeout` or `clearInterval`**. |
 | | `requestAnimationFrame` | stub | Calls its callback synchronously with the timestamp `0`. A callback that requests another frame recurses without end. |
 | | `performance.now()` | stub | Always `0`. |
 | Console | `console.log` / `info` / `warn` / `error` | works | Forwarded to the log. |
-| Networking | `fetch`, `WebSocket` | stub | `fetch` returns a synchronously resolved object with `status: 0` and empty bodies and sends nothing; `new WebSocket(…)` evaluates to `undefined`. |
+| Networking | `fetch`, `WebSocket` | stub | `fetch` returns a synchronously resolved object with `status: 0` and empty bodies and sends nothing; `new WebSocket(…)` returns an empty object with no methods; nothing is sent. |
 | Storage | `localStorage`, `sessionStorage`, `indexedDB` | stub | Every storage method returns `null`; nothing is stored. |
 | Device and media | `navigator.mediaDevices.getUserMedia`, `navigator.serviceWorker` | stub | No-ops. |
 | Observers | `ResizeObserver`, `IntersectionObserver`, `MutationObserver` | stub | Callbacks never fire (`MutationObserver` only compares class-name strings). |

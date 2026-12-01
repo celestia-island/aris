@@ -2,7 +2,7 @@
 
 引擎如今實作了哪些 Web 能力、哪些只是偽造的、哪些則永遠不會承載。每一列都描述當前的
 `master`，並且可以對著原始碼核對。本頁由人工維護，而腳本橋接每天都在變化：當某一列與程式碼
-不一致時，以程式碼為準——請開一個 issue，附上能顯示該問題的指令。
+不一致時，以程式碼為準——請開一個 issue，附上能顯示該問題的指令。 腳本橋各行最近一次核對的是 `master` 的 `906798f`（2026-12-01），所有讀取都在同一段腳本執行內完成。
 
 ## 策略
 
@@ -20,7 +20,7 @@
 | 能力 | 狀態 | 備註 |
 |---|---|---|
 | HTML 解析 | works | html5ever，經由 Blitz 的 crate。 |
-| CSS 級聯、佈局、文字、光柵化 | works | stylo、taffy、parley、Vello CPU —— 全部為 Rust，全部經由 Blitz 接入。僅限 CPU 光柵化；沒有 GPU 路徑。 |
+| CSS 級聯、佈局、文字、光柵化 | works | stylo、taffy、parley、Vello CPU —— 全部為 Rust，全部經由 Blitz（parley 經 `blitz-paint`） 接入。僅限 CPU 光柵化；沒有 GPU 路徑。 |
 | 怪異模式 | never | 引擎始終執行在無怪異模式（no-quirks mode）下。 |
 | SVG 內容 | works | 由 `offline_svg_test` 演練。 |
 | `<img>` 中的光柵影像 | — | 本儲存庫的任何測試都未涵蓋；本頁不作任何斷言。 |
@@ -38,18 +38,18 @@
 | 文件查詢 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`。複合選擇器與組合器匹配不到任何東西。 |
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
-| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對已在文件中的元素設定 `class` 後，後續讀取回傳新值，但渲染樹保留舊屬性並多出第二個；以同樣方式設定 `id` 會多出第二個 `id` 屬性，而讀取與查詢仍是舊值；`removeAttribute` 不起作用。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 該寫入在同一次腳本執行的後續讀取中可見，但從不改變渲染結果。在剛建立的元素上，`appendChild` 之前設定的 `className` 會遺失。 |
-| | 對已在文件中的元素執行 `el.id = …` | broken | 讀取與查詢一直回傳舊值——同一段腳本執行內和重綁後都一樣；渲染樹上多出第二個 `id` 屬性。 |
+| 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對已在文件中的元素設定 `class` 或 `id`，渲染樹上會在舊屬性旁附加第二個屬性而不是取代；讀取回傳哪個值取決於讀取方式以及腳本此後是否重綁過。`removeAttribute` 不起作用。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 對已在文件中的元素，這次寫入連腳本自己的後續讀取都看不見，也從不改變渲染結果。對新建元素，在 `appendChild` 之前設定的 `className` 會丟失；在 `appendChild` 之後設定則能到達樹。 |
+| | 對已在文件中的元素執行 `el.id = …` | broken | 同一段腳本執行內，查詢跟隨新值。重綁之後，id 索引從樹重建，而舊的 `id` 屬性仍排在前面，於是舊值重新生效；樹上兩個屬性並存。 |
 | 文字 | `textContent`（讀與寫）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 讀取側會把樹序列化；**給 `innerHTML` 賦值什麼也不作。** |
 | 樣式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支援 `el.style.color` 這類逐項屬性寫入。 |
-| 事件 | `Event`、`CustomEvent`、`EventTarget`、`addEventListener`（捕獲與冒泡，每種類型可多個處理器）、`dispatchEvent`、`stopPropagation`、`preventDefault` | works | 示範瀏覽器把指標和鍵盤事件送入文件。 |
+| 事件 | `Event`、`CustomEvent`、`EventTarget`、`addEventListener`（捕獲與冒泡，每種類型可多個處理器）、`dispatchEvent`、`stopPropagation`、`preventDefault` | partial | `dispatchEvent` 只執行目標自己的監聽器——即使 `bubbles: true` 也不會向祖先傳播；瀏覽器自己的點擊路徑會沿鏈傳播。演示瀏覽器把指標與鍵盤事件送入文件。 |
 | 計時器 | `setTimeout`、`setInterval` | partial | 回呼在宿主泵動執行時時執行。**沒有 `clearTimeout` 或 `clearInterval`**。 |
 | | `requestAnimationFrame` | stub | 以時間戳 `0` 同步呼叫其回呼。請求下一帧的回呼會無休止地遞迴。 |
 | | `performance.now()` | stub | 恆為 `0`。 |
 | 主控台 | `console.log` / `info` / `warn` / `error` | works | 轉發到日誌。 |
-| 網路 | `fetch`、`WebSocket` | stub | `fetch` 回傳一個同步解析的物件，其 `status: 0`、內文為空，且什麼也沒送出；`new WebSocket(…)` 求值為 `undefined`。 |
+| 網路 | `fetch`、`WebSocket` | stub | `fetch` 回傳一個同步解析的物件，其 `status: 0`、內文為空，且什麼也沒送出； `new WebSocket(…)` 回傳一個沒有任何方法的空物件；什麼也不會傳送。 |
 | 儲存 | `localStorage`、`sessionStorage`、`indexedDB` | stub | 每個儲存方法都回傳 `null`；什麼也不會被儲存。 |
 | 裝置與媒體 | `navigator.mediaDevices.getUserMedia`、`navigator.serviceWorker` | stub | 空操作。 |
 | 觀察器 | `ResizeObserver`、`IntersectionObserver`、`MutationObserver` | stub | 回呼從不觸發（`MutationObserver` 只比較類別名字串）。 |
