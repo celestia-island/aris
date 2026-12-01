@@ -32,8 +32,9 @@ jobs:
           sudo apt-get install -y qemu-user-static genimage mtools
 
       - name: Build firmware
-        # Entry points are the Python scripts (the former setup-cross.sh /
-        # build.sh were replaced by them). build.py builds aris-core from the
+        # Entry points are the Python scripts; the setup-cross.sh / build.sh
+        # this job used to call never existed in this repository.
+        # build.py builds aris-core from the
         # firmware workspace; scripts/build_image.py (called by it) writes
         # output/<board>/sdcard.img.
         run: |

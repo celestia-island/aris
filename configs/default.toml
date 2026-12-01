@@ -66,7 +66,8 @@ usb_net_dhcp_end = "10.0.99.200"
 # its own dashboard on an attached screen). STATUS: no board image built from
 # this repository renders a dashboard today. The `blitz-vello` engine only builds a
 # fixed-pattern framebuffer smoke test; `webkitgtk` and `servo` have real but
-# legacy builders that nothing in this repository exercises; `cef` is a stub.
+# legacy builders that no shipped config selects; `cef` is a stub (its builder
+# prints instructions and returns False on every architecture).
 #
 # `engine` selects the display binary builder to run:
 #   "blitz-vello" — cross-compiles the `kei_fbtest` framebuffer smoke test

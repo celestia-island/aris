@@ -200,12 +200,13 @@ def build_kei_fbtest(arch: str, rootfs: Path) -> bool:
     """Cross-compile the aris framebuffer binary `kei_fbtest` via cargo zigbuild.
 
     Builds ``aris-render`` **without default features** and keeps only the
-    ``kei_fbtest`` binary. That binary links the crate but uses none of the
-    renderer: it writes a fixed browser-style pixel pattern to /dev/fb0 with
-    plain file writes (a display-path smoke test, not an HTML
-    kiosk), and it ignores the ``--url`` argument the generated init script
-    passes. No feature has to be requested for it (an earlier ``fbdev``
-    feature name here was empty and has been removed).
+    ``kei_fbtest`` binary. That binary uses none of the renderer — it
+    references no ``aris_render`` item: it writes a fixed browser-style pixel
+    pattern to /dev/fb0 with plain file writes (a display-path smoke test,
+    not an HTML kiosk), and it ignores the ``--url`` argument the generated
+    init script passes. No feature has to be requested for it (an earlier
+    revision of this docstring named an ``fbdev`` feature that was empty;
+    the feature has been removed).
 
     Prerequisites:
       - cargo-zigbuild installed (cargo install cargo-zigbuild)
