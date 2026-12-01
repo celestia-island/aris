@@ -37,7 +37,7 @@
 | 领域 | API | 状态 | 备注 |
 |---|---|---|---|
 | 文档查询 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
-| | `querySelector`、`querySelectorAll` | partial | 能识别单个 `#id`、`.class`、标签名或 `*`，也能识别它们与 `[attr]` / `[attr="v"]` 拼成的复合选择器（`div#h.cls`），以及用空白写的后代组合器（`body div`）。`>` `+` `~` 组合器、逗号分隔的选择器列表与伪类匹配不到任何东西。 |
+| | `querySelector`、`querySelectorAll` | partial | 能识别单个 `#id`、`.class`、标签名或 `*`，也能识别它们与 `[attr]` / `[attr="v"]` 拼成的复合选择器（`div#h.cls`），以及用空白写的后代组合器（`body div`）。`>` `+` `~` 组合器、逗号分隔的选择器列表与伪类匹配不到任何东西。属性选择器读的是脚本开始执行时取得的属性列表：在调用 `setAttribute` 的脚本里，`[attr]` 仍看到旧值、找不到新值，而 `#id` 与 `.class` 能看到同一次执行里的写入。 |
 | 树变更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改动会到达渲染后的树。 |
 | 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对已在文档中的元素，`setAttribute('class', …)` 会让渲染树保留旧属性并在旁边加上第二个；不同的读取对「当前值」给出不同答案，重绑后答案还会改变。`removeAttribute` 不会从树里删掉任何东西——调用它的那个句柄会报告属性已删，其余读取仍能找到它。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 这次写入只落在脚本的句柄对象上：经同一个句柄读回新值，经新的查找或重绑后读回旧值，渲染树毫无变化。对新建元素，不论在 `appendChild` 之前还是之后设置，`className` 都会丢失；`appendChild` 之后的 `setAttribute('class', …)` 则能到达树。 |

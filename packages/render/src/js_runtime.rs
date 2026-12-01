@@ -11928,14 +11928,21 @@ struct CompoundPart<'a> {
 ///
 /// The `None` cases are deliberate, and each one keeps master's behaviour
 /// (no match): an empty component (`#`, `.`, `div#`), an unterminated `[`,
-/// an empty attribute name, and a leading character that is neither a tag
-/// character nor one of `.` `#` `[`. The last case is also how the
-/// UNSUPPORTED combinators end up matching nothing: `div > p` splits into
-/// three compounds whose middle one names the tag `>`, which no element
-/// carries.
+/// an empty attribute name, and junk after an attribute bracket (`[a]x` —
+/// the one way the `_` arm below is reachable, since the leading tag scan
+/// consumes everything up to the first `.` `#` `[`).
+///
+/// The UNSUPPORTED combinators are NOT a `None` case: the tag scan takes its
+/// head VERBATIM, so `>` parses successfully as `CompoundPart { tag: Some(">") }`.
+/// It matches nothing because `compound_matches` compares that against
+/// `tag_name`, which no element carries — the same "no match" outcome as
+/// master, reached through a successful parse rather than a rejected one.
+/// The same holds for `+`, `~` and a comma list (`a,b` parses as the single
+/// tag `a,b`). Only the whitespace split keeps them apart: `div > p` is
+/// three compounds whose middle one is the tag `>`.
 ///
 /// A selector is split on WHITESPACE by the caller, so an attribute value
-/// containing a space (`[id="a b"]`) is not parseable here and matches
+/// containing a space (`[id="a b"]`) cannot be expressed and matches
 /// nothing — the same outcome as before this path existed.
 fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
     const DELIM: [char; 3] = ['#', '.', '['];
@@ -12001,13 +12008,24 @@ fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
     })
 }
 
-/// Does node `nid` satisfy ONE compound, read from the bind-time snapshot?
+/// Does node `nid` satisfy ONE compound, read from the snapshot?
 ///
-/// `node_props` is the source the set_attr / removeAttribute cobwebs keep in
-/// step, so this sees a same-run attribute write exactly as the fast paths
-/// do. Tag comparison is ASCII-case-insensitive (the fast paths lowercase
-/// the tag too); id, class and attribute VALUE comparison is exact;
-/// attribute NAMES are ASCII-case-insensitive, as in HTML.
+/// The id and class fields read `snap.id` / `snap.class_name`, which the
+/// `setAttribute` cobwebs keep in step, so a same-run `setAttribute('id'|'class', …)`
+/// IS visible here — `div#newid` and `div.k` resolve in the run that wrote
+/// them.
+///
+/// `snap.attrs` is the opposite: it is the bind-time attribute list and has
+/// NO cobweb (only `id`, `class` and `style` have one), so `[attr]` and
+/// `[attr="v"]` read the bind-time state. In the run that writes an
+/// attribute, a selector on it therefore sees the OLD value and misses a
+/// newly added one — while `#id` / `.class` see the write. That asymmetry is
+/// measured and pinned in `compound_selector_tests::attribute_selectors_see_the_bind_time_attribute_list`;
+/// it is a pre-existing property of the snapshot, not of this matcher.
+///
+/// Tag comparison is ASCII-case-insensitive (the fast paths lowercase the
+/// tag too); id, class and attribute VALUE comparison is exact; attribute
+/// NAMES are ASCII-case-insensitive, as in HTML.
 fn compound_matches(bb: &Bridge, nid: u64, c: &CompoundPart<'_>) -> bool {
     let Some(snap) = bb.node_props.get(&nid) else {
         return false;
@@ -32610,10 +32628,17 @@ mod compound_selector_tests {
     //! The snapshot matcher added for this (`parse_compound` /
     //! `compound_matches` / `compound_chain_matches`) covers the compound,
     //! attribute and DESCENDANT forms. `>`, `+` and `~` are NOT implemented:
-    //! those selectors keep master's behaviour and match nothing (their
-    //! marker characters can never name a real tag, so they fall through the
-    //! same way). The four single-selector fast paths are untouched, and the
-    //! last test here pins them.
+    //! those selectors keep master's outcome and match nothing, because the
+    //! combinator character is parsed as a TAG NAME no element carries (see
+    //! `parse_compound` — the parse SUCCEEDS, the comparison fails). The four
+    //! single-selector fast paths are untouched, and the last test here pins
+    //! them.
+    //!
+    //! Attribute selectors read the BIND-TIME attribute list: `node_props.attrs`
+    //! has no cobweb, so a same-run `setAttribute` on anything other than
+    //! `id` / `class` / `style` is invisible to `[attr]` while `#id` and
+    //! `.class` do see their own writes. Pinned below, and stated in the
+    //! capability docs.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
@@ -32630,12 +32655,18 @@ mod compound_selector_tests {
 
     /// `div#h` is the id-carrying div, `p#p1` the id-carrying p, `div#d2` a
     /// div with NO class (so `div.cls` can be discriminated from `div`) that
-    /// sits inside the only `section` — so a POSITIVE descendant query has an
-    /// ancestor the "only check the last compound" mutation cannot ignore —
-    /// and `#out` is a span so it never counts as a `div`.
+    /// sits inside the only `section`, and `#out` is a span so it never
+    /// counts as a `div`.
+    ///
+    /// `div#loose` is the div that makes a MIDDLE compound observable: it is
+    /// a `div` under `body` but NOT under `section`, so `body section div`
+    /// (1) and `body div` (3) differ. Without it every middle compound in
+    /// the fixture (`body`, `html`) held for every candidate, and the
+    /// mutation that collapses a three-link chain to one hop survived the
+    /// whole lane (R3 of PR #198, mutation `h`).
     fn fixture() -> HtmlDocument {
         HtmlDocument::from_html(
-            r#"<html><body><div id="h" class="cls">D</div><p id="p1" class="cls">P</p><section id="sec"><div id="d2">E</div></section><span id="out">i</span></body></html>"#,
+            r#"<html><body><div id="h" class="cls">D</div><p id="p1" class="cls">P</p><div id="loose">L</div><section id="sec"><div id="d2">E</div></section><span id="out">i</span></body></html>"#,
             DocumentConfig::default(),
         )
     }
@@ -32673,9 +32704,9 @@ mod compound_selector_tests {
         assert_eq!(
             out,
             "div#h=true  p.cls=true  div.cls=true  div#h.cls=true | \
-             tagId=h(div#h)  desc=true(body div, n=2)  attr=true(div[id=\"h\"]) | \
+             tagId=h(div#h)  desc=true(body div, n=3)  attr=true(div[id=\"h\"]) | \
              idOnly=true(#h)  tagOnly=true(div) | \
-             single: #h=1 .cls=2 div=2 *=8 qs(*)=null",
+             single: #h=1 .cls=2 div=3 *=9 qs(*)=null",
             "the nine-selector probe table must read as the after-state"
         );
     }
@@ -32746,20 +32777,38 @@ mod compound_selector_tests {
                 ' secId=' + document.querySelector('section div').id);
             "#);
         assert_eq!(
-            out, "n=2 ids=h,d2 sec=1 secId=d2",
-            "body div must resolve both divs in document order, and section div only the wrapped one"
+            out, "n=3 ids=h,loose,d2 sec=1 secId=d2",
+            "body div must resolve every div in document order, and section div only the wrapped one"
         );
     }
 
     /// (4b) A three-compound chain, so the ancestor walk is exercised for
-    /// more than one hop.
+    /// more than one hop — and specifically so a MIDDLE compound can be the
+    /// thing that rejects a candidate.
+    ///
+    /// `body section div` is the discriminator: `#d2` is under a `section`
+    /// and `#loose` is not, so the count is 1 and `#loose` is absent. Every
+    /// mutation that DROPS or COLLAPSES a middle compound (`want =
+    /// ancestors.len().min(1)`, or "only the last compound") turns this
+    /// reading into 2, because a one-hop check only ever consults `body`.
     #[test]
     fn a_three_link_chain_walks_every_ancestor() {
         let out = run(r#"
             var all = document.querySelectorAll('html body div');
-            document.getElementById('out').setText('n=' + all.length);
+            var underSection = document.querySelectorAll('body section div');
+            var ids = [];
+            for (var i = 0; i < underSection.length; i++) { ids.push(underSection[i].id); }
+            document.getElementById('out').setText(
+                'n=' + all.length +
+                ' subsectionOnly=' + underSection.length +
+                ' ids=' + ids.join(',') +
+                ' loose=' + (document.querySelector('body section div#loose') === null) +
+                ' looseAny=' + (document.querySelector('div#loose') !== null));
             "#);
-        assert_eq!(out, "n=2", "html body div must walk both hops");
+        assert_eq!(
+            out, "n=3 subsectionOnly=1 ids=d2 loose=true looseAny=true",
+            "html body div must walk both hops, and body section div must reject the div that is not under the section"
+        );
     }
 
     /// (5) Attribute selectors: value equality in both quote styles, and the
@@ -32778,7 +32827,7 @@ mod compound_selector_tests {
                 ' cls=' + cls.length);
             "#);
         assert_eq!(
-            out, "dq=true sq=true any=2 cls=1",
+            out, "dq=true sq=true any=3 cls=1",
             "div[id=\"h\"] / div[id='h'] must resolve #h, [id] must be presence-only and [class] must exclude the class-less div"
         );
     }
@@ -32798,6 +32847,54 @@ mod compound_selector_tests {
         assert_eq!(
             out, "isH=true n=1 miss=true",
             "the three-part compound must resolve #h and its wrong-class twin must not"
+        );
+    }
+
+    /// The attribute surface reads the BIND-TIME attribute list, and this
+    /// pins the asymmetry that comes with it (measured on the branch):
+    /// `node_props.attrs` has no cobweb, so in the run that writes an
+    /// attribute, `[data-x="old"]` still matches and `[data-x="new"]` does
+    /// not — while `#newid` / `.k` DO see their own writes, because `id` and
+    /// `class` each have a dedicated snapshot field the cobweb updates.
+    ///
+    /// This is a pre-existing property of the snapshot (it is why the
+    /// capability docs carry a caveat), not a claim that the matcher is
+    /// wrong: the same staleness applies to `getElementsByClassName` and
+    /// every other snapshot reader. The assertion exists so a future cobweb
+    /// for `attrs` must come with a deliberate update of this expectation
+    /// rather than silently changing which surface answers.
+    #[test]
+    fn attribute_selectors_see_the_bind_time_attribute_list() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h" data-x="old">D</div><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var el = document.getElementById('h');
+            el.setAttribute('data-x', 'new');
+            el.setAttribute('data-y', 'fresh');
+            el.setAttribute('id', 'newid');
+            el.setAttribute('class', 'k');
+            document.getElementById('out').setText(
+                // attr list: bind-time, NO cobweb
+                'attrOld=' + (document.querySelector('[data-x="old"]') !== null) +
+                ' attrNew=' + (document.querySelector('[data-x="new"]') !== null) +
+                ' attrAdded=' + (document.querySelector('[data-y]') !== null) +
+                // dedicated snapshot fields: cobweb-fresh
+                ' fastOld=' + (document.querySelector('#h') !== null) +
+                ' fastNew=' + (document.querySelector('#newid') !== null) +
+                ' clsNew=' + (document.querySelector('.k') !== null) +
+                ' compId=' + (document.querySelector('div#newid') !== null) +
+                ' compCls=' + (document.querySelector('div.k') !== null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "attrOld=true attrNew=false attrAdded=false fastOld=false fastNew=true clsNew=true compId=true compCls=true",
+            "attribute selectors read the bind-time attribute list while #id / .class see same-run writes"
         );
     }
 
@@ -32885,7 +32982,7 @@ mod compound_selector_tests {
             "#);
         assert_eq!(
             out,
-            "#h=1 #hId=true .cls=2 .clsFirst=h div=2 divFirst=h divUp=h *=8 starNull=true emptyKey=true emptyDot=true",
+            "#h=1 #hId=true .cls=2 .clsFirst=h div=3 divFirst=h divUp=h *=9 starNull=true emptyKey=true emptyDot=true",
             "the four fast paths (and their empty-key / case rules) must be untouched"
         );
     }
