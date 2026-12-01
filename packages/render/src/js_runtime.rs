@@ -3607,14 +3607,24 @@ fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge
         let mut rows: Vec<(u32, u64, JsObject)> = Vec::new();
         for &(pid, nid) in &landed {
             // Gate 1: a completion belongs to the run that made the node it
-            // targets. It is NOT "only the current run": the bind clears
-            // `element_handle_cache` on every window (the per-window isolation
-            // rule), so a handle completed in an earlier window loses its
-            // cache slot — and with it the identity the page's own object is
-            // supposed to have. Re-asserting the SAME (pid -> nid) completion
-            // once per window is what keeps `querySelector('i') === m` true
-            // across binds. A handle whose pending no longer maps to a LIVE
-            // node is rejected below by the cache/anchor gates.
+            // targets. It is NOT "only the current run": a handle completed in
+            // an earlier window keeps `_arisId` and no `_pending`, and this
+            // pass re-runs for it on every bind (see `retired_pids`) so the
+            // promotion stays in place. A handle whose pending no longer maps
+            // to a LIVE node is rejected below by the cache/anchor gates.
+            //
+            // WHAT THIS DOES **NOT** BUY (measured, and previously claimed
+            // here in error): after the first window, `querySelector('i') ===
+            // m` is FALSE on every subsequent bind, for the completed handle
+            // AND for a plain `createElement` handle alike. The reason is not
+            // this pass — it is that the bind clears `element_handle_cache`
+            // and `populate_doc_elements` mints a TWIN for the node from
+            // `node_props` before `apply_ops` runs. Re-promoting here puts the
+            // page's object back into the cache, but lookups that ran earlier
+            // in the SAME script (and every `_children` / `children` mirror
+            // seeded in that window) still hold the twin. Closing that needs
+            // the mirror and the completion pass to coordinate the re-point;
+            // it is tracked as a follow-up, not claimed as working.
             if bb.pending_run.get(&pid).copied() != Some(bb.run_epoch) {
                 // Same node, earlier window: allowed — but only for a pending
                 // whose handle is still the one this runtime minted.
@@ -3758,37 +3768,56 @@ fn read_handle_id(v: &JsValue) -> Option<u64> {
 fn pending_pid_is_live(bb: &Gc<GcRefCell<Bridge>>, pid: u32) -> bool {
     let bb = bb.borrow();
     // A retired pid is spent even though `materialized_pending` no longer
-    // carries it: `retire_pids_below_watermark` moves the entry to
-    // `retired_pids` so a live handle from an earlier window keeps taking the
-    // node path instead of falling through to a tuple that cannot exist.
+    // carries it: `retire_pids_below_watermark` moves the entry here so a
+    // handle from an earlier window keeps taking the node path instead of
+    // falling through to a tuple that cannot exist.
+    //
+    // HONEST STATUS (S4, measured): the `retired_pids` half is BELT AND
+    // BRACES, not load-bearing. Removing it leaves the whole lane green
+    // (mutation (f), 322 passing), because a completed handle already carries
+    // `_arisId`, so `read_handle_id(this)` answers and every caller's
+    // `.filter(|_| !stale_completed_write(...))` branch is taken BEFORE this
+    // function is ever reached — the `pending_pid_is_live` call only runs on
+    // the `else if let Some(pid) = read_pending(this)` arm, which a completed
+    // handle cannot enter. It is kept because it states the same invariant as
+    // the rest of the retirement in one place; it is NOT covered by a test
+    // that would catch its removal.
     !bb.materialized_pending.contains_key(&pid) && !bb.retired_pids.contains_key(&pid)
 }
 
-/// True when `v` is a handle whose pending was completed in this run — i.e.
-/// the write arrives through a STALE object, not the one the completion
-/// promoted. Guard for every node-writing branch: such a write must keep
-/// dropping (no op, no snapshot edit), because the page no longer reaches the
-/// node through this object.
+/// True when `v` is a handle that carries a node id AND still answers
+/// `_pending` — i.e. an object the page kept from a PREVIOUS window that the
+/// completion demoted, so writing through it must not reach the promoted node.
 ///
-/// Note what this does NOT catch: the PROMOTED handle has no `_pending` at
-/// all, so it takes the node path unguarded — that is the whole point of the
-/// completion.
+/// Guard for every node-writing branch. Note what it does NOT catch: the
+/// object the completion promoted has no `_pending` at all, so it takes the
+/// node path unguarded — that is the whole point of the completion. On the
+/// `a_stale_handle_write_after_rebind_does_not_misroute` shape the promoted
+/// object IS the script's `stale` (promoted in place), so `stale`'s write is
+/// deliberately NOT caught here and lands on its own node.
 fn stale_completed_write(v: &JsValue, bb: &Gc<GcRefCell<Bridge>>) -> bool {
     let (Some(obj), Some(nid)) = (v.as_object(), read_handle_id(v)) else {
         return false;
     };
-    // The PROMOTED handle is the one `element_handle_cache` serves for `nid`;
-    // it carries a node id and no `_pending`, and it is the object the page
-    // reaches the node through. Any OTHER object that claims the same node id
-    // also carries `_pending` — the completion demotes exactly those — so
-    // "has a node id AND still answers `_pending`" is the stale signature.
+    // The PROMOTED handle carries a node id and no `_pending`. Any OTHER
+    // object claiming the same node id that still answers `_pending` is the
+    // stale signature — the completion demotes exactly those.
     //
-    // MEASURED (`a_stale_handle_write_after_rebind_does_not_misroute`): after
-    // completion the script's `stale` variable IS the promoted object
-    // (`_pending` removed, `_arisId` installed), so the `_pending` bit alone
-    // cannot separate them. The identity check below is what does — and it is
-    // why the pin stays meaningful: the object the page created in run 1 is
-    // not the one this run promoted, so its write must not reach a node.
+    // MEASURED (2026-12-01, this branch): in the pin's shape the script's
+    // `stale` variable IS the object `complete_materialised_handles` promoted
+    // IN PLACE at the end of run 1 — `_pending` is `undefined` and `_arisId`
+    // is set. It is NOT a demoted twin. What differs across windows is the
+    // LOOKUP side: `querySelector(...) === stale` is FALSE (the bind cleared
+    // `element_handle_cache` and `populate_doc_elements` minted a twin), so a
+    // stale `setAttribute` never goes through the cache at all.
+    //
+    // Which means the `JsObject::equals` check below is a NEGATIVE control on
+    // this shape, not the live mechanism: `read_pending` already answered
+    // `None` for `stale`, so this function returns false before it gets here,
+    // and `stale`'s write takes the node path — routed by `_arisId` straight
+    // to its own node (that is the pinned behaviour). The check still earns
+    // its place for the shape it was written for (an object that carries BOTH
+    // a node id and `_pending`); it is simply not what separates `stale`.
     if read_pending(v).is_none() {
         return false;
     }
@@ -32233,6 +32262,120 @@ mod handle_completion_tests {
             out_of(&doc),
             "cnGet=cc cnHas=true",
             "completion must not change how the classList mirror is read"
+        );
+    }
+}
+
+#[cfg(test)]
+mod per_window_map_retirement_tests {
+    //! The per-window pending bookkeeping must be BOUNDED by the elements a
+    //! run creates, not by how many times the page binds.
+    //!
+    //! `materialized_pending` / `pending_run` / `pending_element_handles` had
+    //! no removal path before the watermark retirement: a page that re-ran its
+    //! script per window grew each map by one entry per created element, for
+    //! the lifetime of the runtime. 30 binds x 5 elements reached 150 entries
+    //! each (measured on the round-2 probe), and the three-bind shape read
+    //! `[15,15,15]`.
+    //!
+    //! This is the pin for that fix. It is deliberately shaped like the probe
+    //! R2/R3 used, because the fix's whole claim is about size over time:
+    //! silently dropping the retirement call restores the unbounded growth and
+    //! must turn this test red — no other test in the lane watches the maps.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    /// `(materialized_pending, pending_run, pending_element_handles, retired_pids)`
+    fn sizes(rt: &JsRuntime) -> (usize, usize, usize, usize) {
+        let b = rt.bridge();
+        let bb = b.borrow();
+        (
+            bb.materialized_pending.len(),
+            bb.pending_run.len(),
+            bb.pending_element_handles.len(),
+            bb.retired_pids.len(),
+        )
+    }
+
+    /// Each bind creates 5 elements and appends them, then the runtime rebinds.
+    fn bind_five(rt: &mut JsRuntime, doc: &mut HtmlDocument, bind: usize) {
+        rt.bind_and_run(
+            doc,
+            &format!(
+                r#"
+                var h = document.getElementById('h');
+                for (var k = 0; k < 5; k++) {{
+                    var m = document.createElement('i');
+                    m.setAttribute('id', 'x{bind}_' + k);
+                    h.appendChild(m);
+                }}
+                "#
+            ),
+        );
+    }
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    /// Three binds x five elements: the three per-window maps stay at ONE
+    /// run's worth (5), never 15. `retired_pids` accumulates the retired
+    /// pids across windows (10 after three binds) and is bounded by the
+    /// elements CREATED, not by the binds.
+    #[test]
+    fn three_binds_of_five_elements_do_not_grow_the_per_window_maps() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        for bind in 1..=3 {
+            bind_five(&mut rt, &mut doc, bind);
+            let (mat, run, peh, retired) = sizes(&rt);
+            assert!(
+                mat <= 5 && run <= 5 && peh <= 5,
+                "bind {bind}: per-window maps must hold at most the current run's 5 entries, \
+                 got materialized_pending={mat} pending_run={run} pending_element_handles={peh}"
+            );
+            assert!(
+                retired <= 15,
+                "bind {bind}: retired_pids must stay within the elements created so far (<=15), \
+                 got {retired}"
+            );
+        }
+        let (mat, run, peh, retired) = sizes(&rt);
+        assert_eq!(
+            (mat, run, peh),
+            (5, 5, 5),
+            "after 3 binds x 5 elements each map holds exactly the LAST run's entries"
+        );
+        assert_eq!(
+            retired, 10,
+            "retired_pids holds the two earlier windows' pids (2 x 5), not one per bind"
+        );
+    }
+
+    /// The long shape the round-2 probe measured (30 binds x 5 elements =
+    /// 150 entries each before the fix): the three maps must stay at 5.
+    #[test]
+    fn thirty_binds_of_five_elements_stay_bounded() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        for bind in 1..=30 {
+            bind_five(&mut rt, &mut doc, bind);
+        }
+        let (mat, run, peh, retired) = sizes(&rt);
+        assert_eq!(
+            (mat, run, peh),
+            (5, 5, 5),
+            "30 binds must NOT accumulate: each per-window map holds one run's 5 entries \
+             (the pre-fix measurement was 150 each)"
+        );
+        assert!(
+            retired <= 150,
+            "retired_pids may hold one entry per element created (<=150 here), got {retired}"
         );
     }
 }
