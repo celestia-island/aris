@@ -37,7 +37,7 @@
 | 領域 | API | 狀態 | 備註 |
 |---|---|---|---|
 | 文件查詢 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
-| | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`，也能辨識它們與 `[attr]` / `[attr="v"]` 拼成的複合選擇器（`div#h.cls`），以及用空白寫的後代組合器（`body div`）。`>` `+` `~` 組合器、逗號分隔的選擇器列表與偽類匹配不到任何東西。屬性選擇器讀的是腳本開始執行時取得的屬性列表：在呼叫 `setAttribute` 的腳本裡，`[attr]` 仍看到舊值、找不到新值，而 `#id` 與 `.class` 能看到同一次執行裡的寫入。 |
+| | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`，也能辨識它們與 `[attr]` / `[attr="v"]` 拼成的複合選擇器（`div#h.cls`），以及用空白寫的後代組合器（`body div`）。`>` `+` `~` 組合器、逗號分隔的選擇器列表與偽類匹配不到任何東西。屬性選擇器同樣能看到同一次執行裡的寫入：`setAttribute` 與 `removeAttribute` 會讓選擇器的屬性列表保持同步，`[attr]` 能看到同一次執行裡寫入、變更或刪除的值，與 `#id`、`.class` 一致。 |
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
 | 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對已在文件中的元素，`setAttribute('class', …)` 會讓渲染樹保留舊屬性並在旁邊加上第二個；不同的讀取對「目前值」給出不同答案，重綁後答案還會改變。`removeAttribute` 不會從樹裡刪掉任何東西——呼叫它的那個控制代碼會回報屬性已刪，其餘讀取仍能找到它。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 這次寫入只落在腳本的句柄物件上：經同一個句柄讀回新值，經新的查詢或重綁後讀回舊值，渲染樹毫無變化。對新建元素，不論在 `appendChild` 之前還是之後設定，`className` 都會丟失；`appendChild` 之後的 `setAttribute('class', …)` 則能到達樹。 |

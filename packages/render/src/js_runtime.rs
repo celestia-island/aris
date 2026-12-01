@@ -3356,6 +3356,14 @@ fn install_id_accessor(
                     .unwrap_or_default();
                 if let Some(snap) = bb.node_props.get_mut(&nid) {
                     snap.id = value.clone();
+                    // Attribute-list parity: `el.id = x` and
+                    // `setAttribute('id', x)` are the same DOM operation, so
+                    // both must retire `[id="old"]` / install `[id="x"]` in
+                    // the snapshot list the setter's cobweb keeps in step.
+                    match snap.attrs.iter().position(|(n, _)| n == "id") {
+                        Some(i) => snap.attrs[i] = ("id".to_string(), value.clone()),
+                        None => snap.attrs.push(("id".to_string(), value.clone())),
+                    }
                 }
                 move_id_index(&mut bb, nid, &old_id, &value);
                 bb.ops.push(Op::SetAttr {
@@ -12314,13 +12322,11 @@ fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
 /// IS visible here — `div#newid` and `div.k` resolve in the run that wrote
 /// them.
 ///
-/// `snap.attrs` is the opposite: it is the bind-time attribute list and has
-/// NO cobweb (only `id`, `class` and `style` have one), so `[attr]` and
-/// `[attr="v"]` read the bind-time state. In the run that writes an
-/// attribute, a selector on it therefore sees the OLD value and misses a
-/// newly added one — while `#id` / `.class` see the write. That asymmetry is
-/// measured and pinned in `compound_selector_tests::attribute_selectors_see_the_bind_time_attribute_list`;
-/// it is a pre-existing property of the snapshot, not of this matcher.
+/// `snap.attrs` follows the same rule: the setAttribute / removeAttribute /
+/// `el.id` cobwebs keep the snapshot's attribute LIST in step (replace-by-name
+/// on write, drop on remove), so `[attr]` and `[attr="v"]` see same-run
+/// writes exactly the way `#id` / `.class` see theirs — pinned in
+/// `compound_selector_tests::attribute_selectors_see_same_run_writes`.
 ///
 /// Tag comparison is ASCII-case-insensitive (the fast paths lowercase the
 /// tag too); id, class and attribute VALUE comparison is exact; attribute
@@ -16770,6 +16776,34 @@ fn make_element_handle(
                         });
                     }
                 }
+                // The attrs cobweb: keep the snapshot's attribute LIST in step
+                // with the write this op lands. `[attr]` / `[attr="v"]` selectors
+                // read `snap.attrs`, which before this cobweb stayed frozen at
+                // bind — a same-run `setAttribute('data-k', 'v')` was invisible
+                // to `[data-k="v"]` while `#id` / `.class` saw their own writes
+                // through their dedicated fields (measured on master, PR #198
+                // R3: `attrNew=null`). Replace-by-name (getAttribute is
+                // last-wins; stacking duplicates would make the list disagree
+                // with the tree). Names are lowercased at the JS boundary, and
+                // the comparison stays case-insensitive like the matcher's.
+                // Runs for every name INCLUDING `id` / `class` / `style` —
+                // `setAttribute('id', …)` must retire `[id="old"]` the way it
+                // retires `#old`, and the cssText path already keeps `style`
+                // in the list, so both spellings now agree.
+                if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                {
+                    let mut bb = b.borrow_mut();
+                    if let Some(snap) = bb.node_props.get_mut(&nid) {
+                        match snap
+                            .attrs
+                            .iter()
+                            .position(|(n, _)| n.eq_ignore_ascii_case(&name))
+                        {
+                            Some(i) => snap.attrs[i] = (name.clone(), value.clone()),
+                            None => snap.attrs.push((name.clone(), value.clone())),
+                        }
+                    }
+                }
                 // `style` is special: the handle carries a style OBJECT
                 // (installed by `make_element_handle`) whose `cssText` the
                 // page reads back. Inserting a string data property here
@@ -17150,10 +17184,20 @@ fn make_element_handle(
                 // and there was nothing to address).
                 if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b))
                 {
-                    b.borrow_mut().ops.push(Op::RemoveAttr {
+                    let mut bb = b.borrow_mut();
+                    bb.ops.push(Op::RemoveAttr {
                         node_id: nid,
                         name: name.clone(),
                     });
+                    // The remove-side cobweb: drop the entry from the snapshot's
+                    // attribute list too, or `[attr]` keeps matching the
+                    // removed name for the rest of the run — the mirror image
+                    // of the setAttribute cobweb above (`#id` / `.class`
+                    // retire through their dedicated fields; every other
+                    // attribute retires here).
+                    if let Some(snap) = bb.node_props.get_mut(&nid) {
+                        snap.attrs.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                    }
                 }
                 // Clear direct property and special properties.
                 let pd_clear = |v: JsValue| {
@@ -32933,11 +32977,10 @@ mod compound_selector_tests {
     //! single-selector fast paths are untouched, and the last test here pins
     //! them.
     //!
-    //! Attribute selectors read the BIND-TIME attribute list: `node_props.attrs`
-    //! has no cobweb, so a same-run `setAttribute` on anything other than
-    //! `id` / `class` / `style` is invisible to `[attr]` while `#id` and
-    //! `.class` do see their own writes. Pinned below, and stated in the
-    //! capability docs.
+    //! Attribute selectors read `node_props.attrs`, and the setAttribute /
+    //! removeAttribute / `el.id` cobwebs keep that list in step, so a same-run
+    //! write is visible to `[attr]` exactly the way `#id` and `.class` see
+    //! their own writes. Pinned below, and stated in the capability docs.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
@@ -33149,21 +33192,18 @@ mod compound_selector_tests {
         );
     }
 
-    /// The attribute surface reads the BIND-TIME attribute list, and this
-    /// pins the asymmetry that comes with it (measured on the branch):
-    /// `node_props.attrs` has no cobweb, so in the run that writes an
-    /// attribute, `[data-x="old"]` still matches and `[data-x="new"]` does
-    /// not — while `#newid` / `.k` DO see their own writes, because `id` and
-    /// `class` each have a dedicated snapshot field the cobweb updates.
+    /// The same-run attribute cobweb: the setAttribute cobweb now keeps
+    /// `node_props.attrs` in step, so `[attr]` / `[attr="v"]` selectors see
+    /// the run's writes exactly the way `#id` / `.class` see theirs through
+    /// their dedicated snapshot fields.
     ///
-    /// This is a pre-existing property of the snapshot (it is why the
-    /// capability docs carry a caveat), not a claim that the matcher is
-    /// wrong: the same staleness applies to `getElementsByClassName` and
-    /// every other snapshot reader. The assertion exists so a future cobweb
-    /// for `attrs` must come with a deliberate update of this expectation
-    /// rather than silently changing which surface answers.
+    /// This is the deliberate successor of this module's old bind-time pin
+    /// (the measured master gap was `attrNew=null` while `fastNew=true`,
+    /// PR #198 R3): the write retires the old value's selector, the added
+    /// attribute resolves, and a same-run id / class write retires
+    /// `[id="h"]` the way it retires `#h`.
     #[test]
-    fn attribute_selectors_see_the_bind_time_attribute_list() {
+    fn attribute_selectors_see_same_run_writes() {
         let mut doc = HtmlDocument::from_html(
             r#"<html><body><div id="h" data-x="old">D</div><span id="out">i</span></body></html>"#,
             DocumentConfig::default(),
@@ -33178,11 +33218,12 @@ mod compound_selector_tests {
             el.setAttribute('id', 'newid');
             el.setAttribute('class', 'k');
             document.getElementById('out').setText(
-                // attr list: bind-time, NO cobweb
                 'attrOld=' + (document.querySelector('[data-x="old"]') !== null) +
                 ' attrNew=' + (document.querySelector('[data-x="new"]') !== null) +
                 ' attrAdded=' + (document.querySelector('[data-y]') !== null) +
-                // dedicated snapshot fields: cobweb-fresh
+                ' idOld=' + (document.querySelector('[id="h"]') !== null) +
+                ' idNew=' + (document.querySelector('[id="newid"]') !== null) +
+                // dedicated snapshot fields: the parity this cobweb matches
                 ' fastOld=' + (document.querySelector('#h') !== null) +
                 ' fastNew=' + (document.querySelector('#newid') !== null) +
                 ' clsNew=' + (document.querySelector('.k') !== null) +
@@ -33192,8 +33233,82 @@ mod compound_selector_tests {
         );
         assert_eq!(
             out_of(&doc),
-            "attrOld=true attrNew=false attrAdded=false fastOld=false fastNew=true clsNew=true compId=true compCls=true",
-            "attribute selectors read the bind-time attribute list while #id / .class see same-run writes"
+            "attrOld=false attrNew=true attrAdded=true idOld=false idNew=true \
+             fastOld=false fastNew=true clsNew=true compId=true compCls=true",
+            "attribute selectors must see same-run writes with the same parity #id / .class have"
+        );
+    }
+
+    /// (6b) Same-run REMOVAL: `setAttribute` then `removeAttribute` in one
+    /// run — after the removal neither the presence selector nor the value
+    /// selector may resolve anything.
+    #[test]
+    fn same_run_remove_is_visible_to_attribute_selectors() {
+        let out = run(r#"
+            var el = document.getElementById('h');
+            el.setAttribute('data-k', 'v');
+            var afterSet = document.querySelector('[data-k="v"]') !== null;
+            el.removeAttribute('data-k');
+            document.getElementById('out').setText(
+                'afterSet=' + afterSet +
+                ' afterRemoveBare=' + (document.querySelector('[data-k]') !== null) +
+                ' afterRemoveValue=' + (document.querySelector('[data-k="v"]') !== null));
+            "#);
+        assert_eq!(
+            out, "afterSet=true afterRemoveBare=false afterRemoveValue=false",
+            "a same-run removeAttribute must retire the attribute from the selector surface"
+        );
+    }
+
+    /// (6c) Same-run VALUE CHANGE: v1 then v2 — the replace-by-name cobweb
+    /// must retire v1. An insert-only sync would stack a second entry and
+    /// leave BOTH value selectors resolving.
+    #[test]
+    fn same_run_value_change_replaces_not_stacks() {
+        let out = run(r#"
+            var el = document.getElementById('h');
+            el.setAttribute('data-k', 'v1');
+            var v1First = document.querySelector('[data-k="v1"]') !== null;
+            el.setAttribute('data-k', 'v2');
+            document.getElementById('out').setText(
+                'v1First=' + v1First +
+                ' v1After=' + (document.querySelector('[data-k="v1"]') !== null) +
+                ' v2After=' + (document.querySelector('[data-k="v2"]') !== null));
+            "#);
+        assert_eq!(
+            out, "v1First=true v1After=false v2After=true",
+            "a same-run value change must REPLACE the list entry, not stack a second one"
+        );
+    }
+
+    /// (6d) Bind parity: the cobweb updates entries, it must not disturb the
+    /// content the snapshot started with. A bind-time attribute keeps
+    /// matching after unrelated same-run writes — including a removal of a
+    /// DIFFERENT bind-time attribute on the same element.
+    #[test]
+    fn bind_time_attributes_still_match_after_the_run() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h" data-keep="orig" data-x="old">D</div><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var el = document.getElementById('h');
+            el.setAttribute('data-k', 'v');
+            el.removeAttribute('data-x');
+            document.getElementById('out').setText(
+                'keep=' + (document.querySelector('[data-keep="orig"]') !== null) +
+                ' keepBare=' + (document.querySelector('[data-keep]') !== null) +
+                ' added=' + (document.querySelector('[data-k="v"]') !== null) +
+                ' removedGone=' + (document.querySelector('[data-x]') === null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "keep=true keepBare=true added=true removedGone=true",
+            "the cobweb must keep the snapshot's original bind-time entries matching"
         );
     }
 
