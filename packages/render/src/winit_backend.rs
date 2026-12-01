@@ -515,7 +515,22 @@ impl App {
         // enabled. This is SSR-style: scripts run once at load time, and any
         // `document.write` output is spliced into the HTML before parsing.
         // Full interactive DOM↔JS binding (onclick etc.) is a larger project.
-        let html_to_parse: String = if cfg!(feature = "js") {
+        // SECURITY (round-4 S1 of #208): vet the RAW html FIRST. The SSR pass
+        // below executes page scripts, so it must not run for a document the
+        // depth guard will reject — measured before this fix: an untrusted
+        // marker printed ~50 ms ahead of the rejection warning.
+        let raw_rejected = {
+            let config = blitz_dom::DocumentConfig {
+                font_ctx: Some(crate::new_embedded_font_context()),
+                ..Default::default()
+            };
+            let raw = HtmlDocument::from_html(&self.active_tab().current_html, config);
+            crate::depth_guard::over_depth_bound(&raw)
+        };
+
+        let html_to_parse: String = if raw_rejected.is_some() {
+            self.active_tab().current_html.clone()
+        } else if cfg!(feature = "js") {
             #[cfg(feature = "js")]
             {
                 run_scripts_ssr(&self.active_tab().current_html)

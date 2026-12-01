@@ -383,3 +383,94 @@ fn too_deep_error_page(depth: usize, max: usize) -> HtmlDocument {
     );
     HtmlDocument::from_html(&html, config)
 }
+
+#[cfg(test)]
+mod depth_guard_funnel_tests {
+    use super::*;
+
+    fn deep_html(depth: usize, extra: &str) -> String {
+        let mut h = String::from("<html><body>");
+        for _ in 0..depth {
+            h.push_str("<div>");
+        }
+        h.push_str("leaf");
+        for _ in 0..depth {
+            h.push_str("</div>");
+        }
+        h.push_str(extra);
+        h.push_str("</body></html>");
+        h
+    }
+
+    /// SECURITY pin (round-4 S1 of #208): a document the depth guard REJECTS
+    /// must not run its own scripts. The discriminator is a script that APPENDS
+    /// a node when executed — the substituted error page is a normal document
+    /// with a real `<body>`, so an executed script measurably grows the arena.
+    /// Measured: gate present → 10 nodes; bind gate removed → 11 (and five
+    /// appends → 15). The round-3 attempt used an attribute write and could not
+    /// discriminate; this one does.
+    #[test]
+    fn a_rejected_document_does_not_append_into_the_error_page_body() {
+        let without = EngineDocument::load(&deep_html(4000, ""), EngineOptions::default());
+        let with = EngineDocument::load(
+            &deep_html(
+                4000,
+                "<script>document.body.appendChild(document.createElement('div'))</script>",
+            ),
+            EngineOptions::default(),
+        );
+        assert!(without.too_deep().is_some(), "the fixture must be rejected");
+        assert!(
+            with.too_deep().is_some(),
+            "the scripted fixture must be rejected too"
+        );
+        assert_eq!(
+            without.node_count(),
+            with.node_count(),
+            "a rejected document's scripts must not run: the script appends a node, \
+             so an executed script makes the error page's node count differ"
+        );
+    }
+
+    /// SECURITY pin: several appends amplify the signal (guard against an
+    /// off-by-one that a single node would hide).
+    #[test]
+    fn a_rejected_document_does_not_run_repeated_appends() {
+        let without = EngineDocument::load(&deep_html(4000, ""), EngineOptions::default());
+        let with = EngineDocument::load(
+            &deep_html(
+                4000,
+                "<script>for(var i=0;i<5;i++){document.body.appendChild(document.createElement('div'))}</script>",
+            ),
+            EngineOptions::default(),
+        );
+        assert_eq!(
+            without.node_count(),
+            with.node_count(),
+            "five appends from a rejected document must not reach the error page"
+        );
+    }
+
+    /// Control: a SHALLOW document's script still runs. Without this the pin
+    /// above could be satisfied by disabling page scripts entirely.
+    #[test]
+    fn a_shallow_document_still_runs_its_appends() {
+        let plain = EngineDocument::load(
+            "<html><body><p>x</p></body></html>",
+            EngineOptions::default(),
+        );
+        let scripted = EngineDocument::load(
+            "<html><body><p>x</p><script>document.body.appendChild(document.createElement('div'))</script></body></html>",
+            EngineOptions::default(),
+        );
+        assert!(
+            plain.too_deep().is_none(),
+            "the shallow fixture must pass the guard"
+        );
+        assert!(
+            scripted.node_count() > plain.node_count(),
+            "a shallow page's own script must still run (control: the gate must not \
+             disable page scripts wholesale)"
+        );
+    }
+}
