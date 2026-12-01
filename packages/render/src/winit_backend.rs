@@ -383,7 +383,7 @@ mod scroll_tests {
         );
         // The same magnitudes on the horizontal axis never move this page.
         let mut doc = tall_page();
-        let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+        let hover = doc.get_hover_node_id().unwrap_or_default();
         assert!(
             !doc.scroll_node_by_has_changed(hover, -120.0, 0.0),
             "a horizontal delta moves nothing here"
@@ -1193,7 +1193,7 @@ impl App {
     /// Scroll the document to an absolute y position (`0.0` = top).
     fn scroll_to(&mut self, _y: f64) {
         if let Some(doc) = self.active_tab_mut().doc.as_mut() {
-            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+            let hover = doc.get_hover_node_id().unwrap_or_default();
             // scroll_node_by is relative; for absolute we'd need the current
             // offset. As a pragmatic approximation, scroll by a large negative
             // delta to reach the bottom, or scroll to top via the viewport API.
@@ -1221,7 +1221,7 @@ impl App {
         if delta.abs() > 0.5
             && let Some(doc) = self.active_tab_mut().doc.as_mut()
         {
-            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+            let hover = doc.get_hover_node_id().unwrap_or_default();
             doc.scroll_node_by(hover, delta as f64, 0.0);
             self.active_tab_mut().needs_rerender = true;
             if let Some(w) = &self.window {
@@ -3074,13 +3074,14 @@ fn draw_line(
     }
 }
 
-/// Draw a stroked circle (or arc) centered at (cx, cy) in physical px.
-///
-/// `start_rad` is the angle (radians, 0 = +x axis, increasing clockwise in
-/// screen coords) where the arc begins; `sweep_rad` is how far it sweeps
-/// (positive = clockwise/increasing angle). Pass `TAU` for a full circle.
 #[cfg(test)]
 mod draw_circle_tests {
+    //! `draw_circle` draws a stroked circle (or arc) centered at `(cx, cy)`
+    //! in physical px. `start_rad` is the angle (radians, 0 = +x axis,
+    //! increasing clockwise in screen coords) where the arc begins;
+    //! `sweep_rad` is how far it sweeps (positive = clockwise/increasing
+    //! angle). Pass `TAU` for a full circle.
+    //!
     //! A circle centred near the top-left corner puts negative `px`/`py` in
     //! play; those used to wrap as `usize` and overflow the add (PR #147).
 

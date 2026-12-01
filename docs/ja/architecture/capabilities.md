@@ -10,7 +10,7 @@
 | 状態 | 意味 | 例 |
 |---|---|---|
 | **works** | 実装済みで、エンジンが扱うケースにおいて標準の規定どおりに振る舞う。 | HTML パース、CSS カスケードとレイアウト、ツリー変更 |
-| **partial** | 実装済みだが、標準より狭い範囲に限られる。 | `>` `+` `~` の結合子を扱わない `querySelector` |
+| **partial** | 実装済みだが、標準より狭い範囲に限られる。 | `:first-child` / `:last-child` 以外の擬似クラスを扱わない `querySelector` |
 | **stub** | ページが例外を投げないようスクリプト上に存在するが、標準の規定どおりには動作しない。これらは削除が予定されている。目標は「ホスト provider が登録されていない限り欠落」である。 | `fetch`、`WebSocket`、`localStorage` |
 | **broken** | スクリプト上に存在するが、その行が述べるとおりに誤って動作するもの。標準 API のスタブではなく、削除も予定されていません。 | すでにドキュメントにある要素への `className` / `classList` の書き込み、`el.id = …` |
 | **absent** | まったく定義されていない。スクリプトは `ReferenceError` を受け取る。 | `XMLHttpRequest`、`Worker`、`URL` |
@@ -38,7 +38,7 @@
 | 領域 | API | 状態 | 備考 |
 |---|---|---|---|
 | ドキュメントクエリ | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
-| | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、`*` に加え、それらと `[attr]` / `[attr="v"]` を組み合わせた複合セレクタ（`div#h.cls`）と、空白による子孫結合子（`body div`）を理解する。`>` `+` `~` の結合子、カンマ区切りのセレクタリスト、擬似クラスは何にもマッチしない。属性セレクタも同じ実行内の書き込みに追従します。`setAttribute` と `removeAttribute` がセレクタの属性リストを同期するため、`[attr]` は同じ実行内で書かれた・変更された・削除された値を見ることができます。`id` / `class` の削除は専用スナップショットフィールドも退避させるため、`#id` / `.class` も同じ実行内で解決しなくなります。 |
+| | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、`*` に加え、それらと `[attr]` / `[attr="v"]` を組み合わせた複合セレクタ（`div#h.cls`）、空白による子孫結合子（`body div`）、子結合子（`div > p`、空白なしの `div>p` も同様）、隣接兄弟結合子（`h1 + p`）、一般兄弟結合子（`h1 ~ p`）、カンマ区切りのセレクタリスト（`div, p` — 各分岐の和集合を文書順・重複なしで返す）、構造擬似クラス `:first-child` / `:last-child` を理解する。引用符で囲まれた属性値の中の空白とカンマは値の一部として扱う（`[title="a b"]`、`[title="a,b"]`）。それ以外の擬似クラス（`:nth-child(2)`、`:hover`、`:not(…)`）は何にもマッチしない。要素側の `matches()` / `closest()` は独自のより単純なパーサを保持しており、カンマリストと `:not()` は動作するが、結合子と構造擬似クラスは動作しない。属性セレクタも同じ実行内の書き込みに追従します。`setAttribute` と `removeAttribute` がセレクタの属性リストを同期するため、`[attr]` は同じ実行内で書かれた・変更された・削除された値を見ることができます。`id` / `class` の削除は専用スナップショットフィールドも退避させるため、`#id` / `.class` も同じ実行内で解決しなくなります。 |
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
 | 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に対する `setAttribute('class', …)` は、描画されるツリーに古い属性を残したまま隣に 2 つ目を加えます。読み取りどうしで「現在の値」の答えが食い違い、再バインドの後には答えが変わります。`removeAttribute` はツリーから何も削除しません。呼び出したハンドルは削除されたと報告しますが、他の読み取りではまだ見つかります。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | この書き込みはスクリプトのハンドルオブジェクトにとどまります。同じハンドルから読むと新しい値、新しく検索したハンドルや再バインドの後から読むと古い値が返り、描画されるツリーには何も届きません。新しく作成した要素では、`className` は `appendChild` の前でも後でも失われ、`appendChild` の後の `setAttribute('class', …)` はツリーに届きます。 |

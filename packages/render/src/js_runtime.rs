@@ -12297,6 +12297,11 @@ struct CompoundPart<'a> {
     id: Option<&'a str>,
     classes: Vec<&'a str>,
     attrs: Vec<(&'a str, Option<&'a str>)>,
+    /// `:first-child` — the compound demands the node be its parent's first
+    /// ELEMENT child.
+    pseudo_first_child: bool,
+    /// `:last-child` — the same against the last element child.
+    pseudo_last_child: bool,
 }
 
 /// Parse ONE compound selector into its parts, or `None` when the string is
@@ -12304,28 +12309,34 @@ struct CompoundPart<'a> {
 ///
 /// The `None` cases are deliberate, and each one keeps master's behaviour
 /// (no match): an empty component (`#`, `.`, `div#`), an unterminated `[`,
-/// an empty attribute name, and junk after an attribute bracket (`[a]x` —
+/// an empty attribute name, junk after an attribute bracket (`[a]x` —
 /// the one way the `_` arm below is reachable, since the leading tag scan
-/// consumes everything up to the first `.` `#` `[`).
+/// consumes everything up to the first delimiter), and any pseudo-class
+/// other than `:first-child` / `:last-child` (`:hover`, `:not(…)`,
+/// `:nth-child(2)` — see the `':'` arm).
 ///
-/// The UNSUPPORTED combinators are NOT a `None` case: the tag scan takes its
-/// head VERBATIM, so `>` parses successfully as `CompoundPart { tag: Some(">") }`.
-/// It matches nothing because `compound_matches` compares that against
-/// `tag_name`, which no element carries — the same "no match" outcome as
-/// master, reached through a successful parse rather than a rejected one.
-/// The same holds for `+`, `~` and a comma list (`a,b` parses as the single
-/// tag `a,b`). Only the whitespace split keeps them apart: `div > p` is
-/// three compounds whose middle one is the tag `>`.
+/// Combinators NEVER reach this parser: the caller's tokenizer
+/// ([`split_selector_branches`] + [`parse_selector_segments`]) splits them
+/// off before compounds are carved. A combinator character that still
+/// arrives here (a future caller misusing this parser) falls into the head
+/// scan verbatim — `>` parses as a tag no element carries, the same
+/// "no match" outcome as master, reached through a successful parse.
 ///
-/// A selector is split on WHITESPACE by the caller, so an attribute value
-/// containing a space (`[id="a b"]`) cannot be expressed and matches
-/// nothing — the same outcome as before this path existed.
+/// Pseudo-class names compare ASCII-case-insensitively (`:FIRST-CHILD`
+/// works, as in CSS); a `(` right after a supported name (`:first-child(`)
+/// still fails in the `_` arm below.
 fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
-    const DELIM: [char; 3] = ['#', '.', '['];
+    // `:` joins the delimiter set so a pseudo suffix terminates the tag /
+    // id / class scans in front of it. Inside `[…]` bodies the scans never
+    // consult this set (the bracket case reads to `]`), so an attribute
+    // VALUE holding `:` (`[title="a:b"]`) stays intact.
+    const DELIM: [char; 4] = ['#', '.', '[', ':'];
     let mut tag: Option<&str> = None;
     let mut id: Option<&str> = None;
     let mut classes: Vec<&str> = Vec::new();
     let mut attrs: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut pseudo_first_child = false;
+    let mut pseudo_last_child = false;
     let mut rest = part;
     // Optional leading tag name. `*` names no tag, so it leaves `tag` empty
     // (the "any" spelling) instead of asking for an element called `*`.
@@ -12348,6 +12359,25 @@ fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
                     id = Some(name);
                 } else {
                     classes.push(name);
+                }
+                rest = &tail[len..];
+            }
+            ':' => {
+                // Pseudo-CLASS suffix (pseudo-ELEMENTS like `::before` read
+                // an empty name here and reject). Only the two structural
+                // pseudo-classes are implemented; every other name keeps the
+                // no-match outcome every unsupported form had before.
+                let tail = &rest[1..];
+                let len = tail
+                    .find(['#', '.', '[', ']', ':', '('])
+                    .unwrap_or(tail.len());
+                let name = &tail[..len];
+                if name.eq_ignore_ascii_case("first-child") {
+                    pseudo_first_child = true;
+                } else if name.eq_ignore_ascii_case("last-child") {
+                    pseudo_last_child = true;
+                } else {
+                    return None;
                 }
                 rest = &tail[len..];
             }
@@ -12381,6 +12411,8 @@ fn parse_compound(part: &str) -> Option<CompoundPart<'_>> {
         id,
         classes,
         attrs,
+        pseudo_first_child,
+        pseudo_last_child,
     })
 }
 
@@ -12427,6 +12459,12 @@ fn compound_matches(bb: &Bridge, nid: u64, c: &CompoundPart<'_>) -> bool {
     {
         return false;
     }
+    if c.pseudo_first_child && !is_edge_element_child(bb, nid, true) {
+        return false;
+    }
+    if c.pseudo_last_child && !is_edge_element_child(bb, nid, false) {
+        return false;
+    }
     c.attrs.iter().all(|(name, want)| {
         snap.attrs
             .iter()
@@ -12434,31 +12472,332 @@ fn compound_matches(bb: &Bridge, nid: u64, c: &CompoundPart<'_>) -> bool {
     })
 }
 
-/// Match a DESCENDANT chain right-to-left.
-///
-/// `nid` must satisfy the LAST compound; each earlier compound must then name
-/// an ANCESTOR of the one already matched, walking up `parent_id` so the
-/// order the selector spells is preserved. The walk stops at the 0 sentinel,
-/// which bounds it by the tree depth; `budget` (the node count) cannot cut a
-/// real chain, and only keeps a corrupt parent cycle from spinning.
-fn compound_chain_matches(bb: &Bridge, nid: u64, chain: &[CompoundPart<'_>]) -> bool {
-    let Some((last, ancestors)) = chain.split_last() else {
+/// Is `nid` its parent's FIRST (or LAST) element child, per the snapshot's
+/// `element_child_ids` (the element subset of `child_ids`, in document
+/// order)? The snapshot parent chain includes the document-level node
+/// (`collect_node_props` snapshots every tree node), so the ROOT element
+/// answers both edges `true` — the same answer a browser gives (measured:
+/// `html:first-child` / `html:last-child` resolve, `body:first-child` does
+/// not, the implicit `head` precedes it).
+fn is_edge_element_child(bb: &Bridge, nid: u64, first: bool) -> bool {
+    let parent = snapshot_parent(bb, nid);
+    if parent == 0 {
+        return false;
+    }
+    let Some(siblings) = bb.node_props.get(&parent).map(|s| &s.element_child_ids) else {
         return false;
     };
-    if !compound_matches(bb, nid, last) {
+    if first {
+        siblings.first() == Some(&nid)
+    } else {
+        siblings.last() == Some(&nid)
+    }
+}
+
+/// The snapshot parent id of `nid` (0 = no parent / root sentinel).
+fn snapshot_parent(bb: &Bridge, nid: u64) -> u64 {
+    bb.node_props.get(&nid).map(|s| s.parent_id).unwrap_or(0)
+}
+
+/// How a compound attaches to the one BEFORE it in its branch.
+///
+/// The discriminator between `+` and `~` is immediacy: `NextSibling` demands
+/// the previous entry of the parent's `element_child_ids`;
+/// `SubsequentSibling` accepts any entry before the candidate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Combinator {
+    /// ` ` — the previous compound names an ANCESTOR (any level).
+    Descendant,
+    /// `>` — the previous compound names the DIRECT parent.
+    Child,
+    /// `+` — the previous compound names the immediately preceding
+    /// element sibling.
+    NextSibling,
+    /// `~` — the previous compound names SOME preceding element sibling.
+    SubsequentSibling,
+}
+
+/// One parsed comma branch: `compounds[i]` is linked to
+/// `compounds[i - 1]` by `combinators[i - 1]`, so `div > p span` parses as
+/// compounds `[div, p, span]` with combinators `[Child, Descendant]`.
+struct ParsedBranch<'a> {
+    compounds: Vec<CompoundPart<'a>>,
+    combinators: Vec<Combinator>,
+}
+
+/// Split a selector into its top-level comma BRANCHES, ignoring commas
+/// inside quoted attribute values (`[title="a,b"]` stays one branch).
+///
+/// Bracket depth is deliberately NOT tracked here: an unquoted comma inside
+/// `[…]` is not valid CSS, and splitting it yields branches that fail to
+/// parse — the same no-match outcome an invalid selector always had.
+fn split_selector_branches(sel: &str) -> Vec<&str> {
+    let mut branches = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut start = 0;
+    for (i, c) in sel.char_indices() {
+        match in_quote {
+            Some(q) => {
+                if c == q {
+                    in_quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    in_quote = Some(c);
+                } else if c == ',' {
+                    branches.push(&sel[start..i]);
+                    start = i + 1;
+                }
+            }
+        }
+    }
+    branches.push(&sel[start..]);
+    branches
+}
+
+/// Tokenize ONE comma branch into `(compound text, combinator-to-previous)`
+/// segments, or `None` when the branch is malformed.
+///
+/// The scanner tracks QUOTED spans and BRACKET depth, so a space or a
+/// combinator character inside an attribute value (`[title="a b"]`,
+/// `[title~="x"]`) stays inside its compound. Outside both:
+///
+/// * whitespace becomes a pending [`Combinator::Descendant`];
+/// * `>` / `+` / `~` become the strict combinators, overriding a pending
+///   descendant (`div > p` and `div>p` parse identically — the classic
+///   whitespace-around-combinator spelling is optional);
+/// * two combinators with no compound between them (`div >> p`, `> p`,
+///   `div >`) are malformed and reject the branch.
+///
+/// `None` keeps master's whole-selector outcome: nothing matches.
+fn parse_selector_segments(branch: &str) -> Option<Vec<(&str, Option<Combinator>)>> {
+    let mut segs: Vec<(&str, Option<Combinator>)> = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut bracket = 0usize;
+    // Span of the compound currently being scanned; `None` between compounds.
+    let mut compound_start: Option<usize> = None;
+    let mut pending: Option<Combinator> = None;
+    for (i, c) in branch.char_indices() {
+        if let Some(q) = in_quote {
+            if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_quote = Some(c);
+                if compound_start.is_none() {
+                    compound_start = Some(i);
+                }
+            }
+            '[' | ']' => {
+                if c == '[' {
+                    bracket += 1;
+                } else {
+                    bracket = bracket.saturating_sub(1);
+                }
+                if compound_start.is_none() {
+                    compound_start = Some(i);
+                }
+            }
+            _ if bracket > 0 => {
+                if compound_start.is_none() {
+                    compound_start = Some(i);
+                }
+            }
+            _ if c.is_whitespace() => {
+                if let Some(s) = compound_start.take() {
+                    segs.push((&branch[s..i], pending.take()));
+                }
+                if pending.is_none() {
+                    pending = Some(Combinator::Descendant);
+                }
+            }
+            '>' | '+' | '~' => {
+                if let Some(s) = compound_start.take() {
+                    segs.push((&branch[s..i], pending.take()));
+                } else {
+                    match pending {
+                        // No compound between two strict combinators, or a
+                        // combinator at the very start of the branch.
+                        Some(Combinator::Child)
+                        | Some(Combinator::NextSibling)
+                        | Some(Combinator::SubsequentSibling) => return None,
+                        // A branch may not OPEN with a combinator even after
+                        // leading whitespace that minted a pending descendant.
+                        Some(Combinator::Descendant) if segs.is_empty() => return None,
+                        _ => {}
+                    }
+                }
+                pending = Some(match c {
+                    '>' => Combinator::Child,
+                    '+' => Combinator::NextSibling,
+                    _ => Combinator::SubsequentSibling,
+                });
+            }
+            _ => {
+                if compound_start.is_none() {
+                    compound_start = Some(i);
+                }
+            }
+        }
+    }
+    match compound_start {
+        Some(s) => segs.push((&branch[s..], pending)),
+        // A branch ENDING on a strict combinator (`div >`) is malformed; a
+        // trailing pending DESCENDANT is just trailing whitespace.
+        None if matches!(
+            pending,
+            Some(Combinator::Child | Combinator::NextSibling | Combinator::SubsequentSibling)
+        ) =>
+        {
+            return None;
+        }
+        None => {}
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    // The FIRST segment must carry no combinator (nothing precedes it); a
+    // leading `>` `+` `~` was rejected above, so only a malformed leading
+    // descendant can linger here.
+    if segs[0].1.is_some() {
+        return None;
+    }
+    Some(segs)
+}
+
+/// Parse a WHOLE selector (possibly a comma list) into independently matched
+/// branches. Any malformed branch rejects the whole selector — the same
+/// no-match outcome an unparseable compound always produced.
+fn parse_selector(sel: &str) -> Option<Vec<ParsedBranch<'_>>> {
+    let mut branches = Vec::new();
+    for branch in split_selector_branches(sel) {
+        let branch = branch.trim();
+        let segs = parse_selector_segments(branch)?;
+        let mut compounds = Vec::with_capacity(segs.len());
+        let mut combinators = Vec::with_capacity(segs.len() - 1);
+        for (text, comb) in segs {
+            compounds.push(parse_compound(text)?);
+            if let Some(c) = comb {
+                combinators.push(c);
+            }
+        }
+        debug_assert_eq!(compounds.len(), combinators.len() + 1);
+        branches.push(ParsedBranch {
+            compounds,
+            combinators,
+        });
+    }
+    Some(branches)
+}
+
+/// Match one parsed branch right-to-left from `nid`, generalising the old
+/// descendant-only walk.
+///
+/// `nid` must satisfy the LAST compound; each earlier compound is then
+/// sought through the combinator that links it to the compound already
+/// matched: `Descendant` walks `parent_id` upward (backtracking across
+/// EVERY ancestor, so a descendant step may sit above a sibling step —
+/// `x ~ div p` still resolves a `p` whose NEAREST `div` ancestor has no
+/// preceding sibling), `Child` checks only the direct parent, and the two
+/// sibling forms read the parent's `element_child_ids` (`+` takes exactly
+/// the previous entry, `~` tries every preceding entry, nearest first).
+///
+/// `budget` (node visits, shared across the whole branch attempt) only
+/// keeps a pathological selector on a hostile tree from spinning — real
+/// HMI trees finish far inside it, and a real chain can only exhaust it by
+/// re-walking deep subtrees many times. Exhaustion reads as "no match",
+/// never as a hang.
+fn compounds_match_right_to_left(
+    bb: &Bridge,
+    nid: u64,
+    compounds: &[CompoundPart<'_>],
+    combinators: &[Combinator],
+    budget: &mut u32,
+) -> bool {
+    if *budget == 0 {
         return false;
     }
-    let mut cur = bb.node_props.get(&nid).map(|s| s.parent_id).unwrap_or(0);
-    let mut want = ancestors.len();
-    let mut budget = bb.node_props.len() + 1;
-    while want > 0 && cur != 0 && budget > 0 {
-        budget -= 1;
-        if compound_matches(bb, cur, &ancestors[want - 1]) {
-            want -= 1;
-        }
-        cur = bb.node_props.get(&cur).map(|s| s.parent_id).unwrap_or(0);
+    *budget -= 1;
+    let last = compounds.len() - 1;
+    if !compound_matches(bb, nid, &compounds[last]) {
+        return false;
     }
-    want == 0
+    if last == 0 {
+        return true;
+    }
+    let rest_compounds = &compounds[..last];
+    let rest_combinators = &combinators[..last - 1];
+    match combinators[last - 1] {
+        Combinator::Descendant => {
+            let mut cur = snapshot_parent(bb, nid);
+            while cur != 0 {
+                if compounds_match_right_to_left(bb, cur, rest_compounds, rest_combinators, budget)
+                {
+                    return true;
+                }
+                cur = snapshot_parent(bb, cur);
+            }
+            false
+        }
+        Combinator::Child => {
+            let parent = snapshot_parent(bb, nid);
+            parent != 0
+                && compounds_match_right_to_left(
+                    bb,
+                    parent,
+                    rest_compounds,
+                    rest_combinators,
+                    budget,
+                )
+        }
+        Combinator::NextSibling => match previous_element_sibling(bb, nid) {
+            Some(prev) => {
+                compounds_match_right_to_left(bb, prev, rest_compounds, rest_combinators, budget)
+            }
+            None => false,
+        },
+        Combinator::SubsequentSibling => {
+            let parent = snapshot_parent(bb, nid);
+            if parent == 0 {
+                return false;
+            }
+            let Some(siblings) = bb.node_props.get(&parent).map(|s| &s.element_child_ids) else {
+                return false;
+            };
+            let Some(pos) = siblings.iter().position(|&k| k == nid) else {
+                return false;
+            };
+            siblings[..pos].iter().rev().any(|&sib| {
+                compounds_match_right_to_left(bb, sib, rest_compounds, rest_combinators, budget)
+            })
+        }
+    }
+}
+
+/// [`compounds_match_right_to_left`] against a parsed branch.
+fn branch_matches(bb: &Bridge, nid: u64, branch: &ParsedBranch<'_>, budget: &mut u32) -> bool {
+    compounds_match_right_to_left(bb, nid, &branch.compounds, &branch.combinators, budget)
+}
+
+/// The element sibling immediately BEFORE `nid`, read from the parent
+/// snapshot's `element_child_ids` (the element subset of `child_ids`, so
+/// whitespace text nodes between the two elements do not break adjacency).
+fn previous_element_sibling(bb: &Bridge, nid: u64) -> Option<u64> {
+    let parent = snapshot_parent(bb, nid);
+    if parent == 0 {
+        return None;
+    }
+    let siblings = bb.node_props.get(&parent)?.element_child_ids.as_slice();
+    let pos = siblings.iter().position(|&k| k == nid)?;
+    if pos == 0 {
+        None
+    } else {
+        Some(siblings[pos - 1])
+    }
 }
 
 /// Is `sel` EXACTLY one simple selector the fast paths cover — `#id`,
@@ -12489,9 +12828,10 @@ fn is_plain_name(s: &str) -> bool {
 /// `scope = Some(nid)` restricts the result to that node's descendants (the
 /// `element.querySelectorAll` contract); `None` searches the document.
 /// Handles `#id`, `.class` and a bare tag name through the original fast
-/// paths, and every compound / attribute / descendant form through
-/// [`compound_chain_matches`] — one matcher, two entries, so the document and
-/// the element surfaces cannot drift apart again.
+/// paths, and every compound / attribute / combinator / comma-list /
+/// structural-pseudo form through [`parse_selector`] +
+/// [`compounds_match_right_to_left`] — one matcher, two entries, so the
+/// document and the element surfaces cannot drift apart again.
 fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u64> {
     let sel = selector.trim();
     if sel.is_empty() {
@@ -12501,24 +12841,14 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
         Some(root) => is_snapshot_descendant(bb, nid, root),
         None => true,
     };
-    // Compound (`div#h`), attribute (`[id="h"]`) and descendant (`body div`)
-    // selectors: candidates in tree order, matched right-to-left against the
-    // snapshot. An unparseable selector returns nothing, which is what every
-    // one of these forms returned before this path existed.
+    // Compound (`div#h`), attribute (`[id="h"]`), descendant (`body div`),
+    // strict-combinator (`div > p`, `h1 + p`, `h1 ~ p`), comma-list
+    // (`div, p`) and structural-pseudo (`p:first-child`) selectors:
+    // candidates in tree order, matched right-to-left against the snapshot.
+    // An unparseable selector returns nothing, which is what every one of
+    // these forms returned before this path existed.
     if !is_simple_selector(sel) {
-        let mut chain: Vec<CompoundPart<'_>> = Vec::new();
-        for part in sel.split_whitespace() {
-            match parse_compound(part) {
-                Some(c) => chain.push(c),
-                None => return Vec::new(),
-            }
-        }
-        return bb
-            .all_element_ids
-            .iter()
-            .copied()
-            .filter(|&nid| in_scope(nid) && compound_chain_matches(bb, nid, &chain))
-            .collect();
+        return query_compound_selector_ids(bb, sel, &in_scope);
     }
 
     // An EMPTY id key (`querySelector('#')`) means "no id" per the DOM — the
@@ -12568,6 +12898,47 @@ fn query_selector_ids(bb: &Bridge, selector: &str, scope: Option<u64>) -> Vec<u6
                             && (tag_lower == "*" || s.tag_name.to_lowercase() == tag_lower)
                     })
                     .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// The compound side of [`query_selector_ids`]: parse the selector into
+/// comma branches, then answer each snapshot candidate against ANY branch.
+///
+/// The single pass over `all_element_ids` (document order, per
+/// [`collect_query_index`]) is what makes the comma contract fall out
+/// without a sort or a dedup pass: a node that two branches both claim is
+/// visited once, and branches named LATER in the selector cannot push a
+/// node ahead of one the document places earlier (`p, div` still lists the
+/// document's first `p` before its first `div`). Scoping wraps every
+/// branch — the scope limits CANDIDATES only; a branch's chain may still
+/// name ancestors above the scope, the same DOM rule the descendant path
+/// pinned in `scoped_query_selector_all_limits_candidates_but_keeps_ancestors`.
+fn query_compound_selector_ids(
+    bb: &Bridge,
+    sel: &str,
+    in_scope: &impl Fn(u64) -> bool,
+) -> Vec<u64> {
+    let Some(branches) = parse_selector(sel) else {
+        return Vec::new();
+    };
+    let compounds = branches
+        .iter()
+        .map(|b| b.compounds.len())
+        .max()
+        .unwrap_or(1) as u32;
+    let per_candidate_budget = (bb.node_props.len() as u32)
+        .saturating_mul(compounds)
+        .saturating_add(64);
+    bb.all_element_ids
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            in_scope(nid)
+                && branches.iter().any(|b| {
+                    let mut budget = per_candidate_budget;
+                    branch_matches(bb, nid, b, &mut budget)
+                })
         })
         .collect()
 }
@@ -12807,7 +13178,17 @@ fn element_matches_selector(
     if selector.is_empty() {
         return false;
     }
-    // Handle comma-separated selector lists: match if ANY sub-selector matches.
+    // This parser serves `closest()` / `matches()` ONLY, and is deliberately
+    // the object-side one: those surfaces read the live handle (state a
+    // pending op has not reached the bind snapshot yet is still visible
+    // here), and they carry their own tests. It understands comma lists and
+    // `:not(…)` on its own; the combinator forms the snapshot matcher
+    // handles for document/element queries (`>`, `+`, `~`, descendant) and
+    // the structural pseudo-classes are NOT implemented here — a selector
+    // carrying one reads as a whole-string tag no element has, the long
+    // standing no-match outcome. Routing this through the snapshot matcher
+    // would silently switch these surfaces onto bind-time state; not done
+    // in this change.
     for sub in selector.split(',') {
         let sub = sub.trim();
         if element_matches_single_selector(obj, sub, ctx) {
@@ -21867,7 +22248,7 @@ mod replay_shape_change_tests {
         let mut rt = JsRuntime::new();
         rt.bind_page_scripts(
             &mut doc,
-            &vec![r#"
+            &[r#"
             var log = '';
             document.getElementById('btn').addEventListener('click', function () { log += 'ONCE'; });
             document.getElementById('btn').addEventListener('click', function () { log += 'TWICE'; });
@@ -21878,13 +22259,11 @@ mod replay_shape_change_tests {
         );
         rt.bind_page_scripts(
             &mut doc,
-            &vec![
-                r#"
+            &[r#"
             var log = '';
             document.getElementById('btn').addEventListener('click', function () { log += 'NEW'; });
             "#
-                .to_string(),
-            ],
+            .to_string()],
             "",
             true,
         );
@@ -21928,28 +22307,24 @@ mod replay_shape_change_tests {
         let mut rt = JsRuntime::new();
         rt.bind_page_scripts(
             &mut doc,
-            &vec![
-                r#"
+            &[r#"
             var log = '';
             document.getElementById('btn').addEventListener('click', function () { log += 'A'; });
             document.getElementById('btn').addEventListener('click', function () { log += 'B'; });
             "#
-                .to_string(),
-            ],
+            .to_string()],
             "",
             true,
         );
         // Same count, swapped order.
         rt.bind_page_scripts(
             &mut doc,
-            &vec![
-                r#"
+            &[r#"
             var log = '';
             document.getElementById('btn').addEventListener('click', function () { log += 'B'; });
             document.getElementById('btn').addEventListener('click', function () { log += 'A'; });
             "#
-                .to_string(),
-            ],
+            .to_string()],
             "",
             true,
         );
@@ -22593,15 +22968,13 @@ mod pending_write_shape_tests {
         // so with a pid reset the stale write poisons fresh's tuple.
         rt.bind_page_scripts(
             &mut doc,
-            &vec![
-                r#"
+            &[r#"
             var f = document.createElement('div');
             f.textContent = 'FRESH';
             document.getElementById('list').appendChild(f);
             stale.textContent = 'HIJACK';
             "#
-                .to_string(),
-            ],
+            .to_string()],
             "",
             true,
         );
@@ -22700,8 +23073,7 @@ mod stale_handle_gate_tests {
         );
         rt.bind_page_scripts(
             &mut doc,
-            &vec![
-                r#"
+            &[r#"
             var h = document.getElementById('h');
             var fresh = document.createElement('i');
             fresh.setAttribute('class', 'mark');
@@ -22716,8 +23088,7 @@ mod stale_handle_gate_tests {
                     ' staleIsFresh=' + (stale === fresh));
             }, 0);
             "#
-                .to_string(),
-            ],
+            .to_string()],
             "",
             true,
         );
@@ -23896,7 +24267,6 @@ mod insert_before_guard_tests {
         // Reaching the next bind alive is the assertion — the cycle used to
         // abort it with a stack overflow.
         rt.bind_and_run(&mut doc, r#"void 0;"#);
-        assert!(true, "no cycle abort");
     }
 
     #[test]
@@ -24024,7 +24394,6 @@ mod append_child_relocate_tests {
         // Reaching the next bind alive is the assertion — the cycle used to
         // abort it.
         rt.bind_and_run(&mut doc, r#"void 0;"#);
-        assert!(true, "no cycle abort");
     }
 }
 
@@ -24252,7 +24621,6 @@ mod append_prepend_dom_tests {
             "#,
         );
         rt.bind_and_run(&mut doc, r#"void 0;"#);
-        assert!(true, "no cycle abort");
     }
 }
 
@@ -25410,13 +25778,7 @@ mod listener_dedup_preserve_tests {
             .map(|(i, _)| i.as_u64())
             .expect("missing #b");
         rt.fire_click(&mut doc, nid);
-        let t = doc
-            .get_node(NodeId::from_u64(nid))
-            .and_then(|n| {
-                let _ = n;
-                Some(())
-            })
-            .is_some();
+        let t = doc.get_node(NodeId::from_u64(nid)).is_some();
         let _ = t;
         // Read through a sibling handle: the out div must say LIVE.
         let out = doc
@@ -32486,10 +32848,11 @@ mod materialised_node_index_tests {
     //! WINDOW, named honestly: `apply_ops` runs inside `bind_and_run`, and
     //! `poll_timers` fires the `setTimeout` callback in the SAME script turn
     //! the page scheduled it — nothing is applied between the two. So this is
-    //! the second half of ONE run, not a second binding: `setTimeout(fn, 0)`
-    //! + `poll_timers` observes exactly the post-`apply_ops`, pre-rebind state
-    //! (a real browser would put a task boundary there). The next-bind turn is
-    //! pinned separately below, and it was already green.
+    //! the second half of ONE run, not a second binding: a `setTimeout(fn, 0)`
+    //! schedule observed through `poll_timers` sees exactly the
+    //! post-`apply_ops`, pre-rebind state (a real browser would put a task
+    //! boundary there). The next-bind turn is pinned separately below, and it
+    //! was already green.
     //!
     //! Scope: the lookups read a snapshot entry plus membership of
     //! `all_element_ids` (`querySelector` / `getElementsByTagName` /
@@ -33057,13 +33420,13 @@ mod compound_selector_tests {
     //! tag name.
     //!
     //! The snapshot matcher added for this (`parse_compound` /
-    //! `compound_matches` / `compound_chain_matches`) covers the compound,
-    //! attribute and DESCENDANT forms. `>`, `+` and `~` are NOT implemented:
-    //! those selectors keep master's outcome and match nothing, because the
-    //! combinator character is parsed as a TAG NAME no element carries (see
-    //! `parse_compound` — the parse SUCCEEDS, the comparison fails). The four
-    //! single-selector fast paths are untouched, and the last test here pins
-    //! them.
+    //! `compound_matches`, with the branch machinery in
+    //! `parse_selector` / `compounds_match_right_to_left`) covers the
+    //! compound, attribute and DESCENDANT forms. The strict combinators
+    //! (`>`, `+`, `~`), comma lists and the structural pseudo-classes are
+    //! pinned in `selector_combinator_tests` (same file, below); the four
+    //! single-selector fast paths are untouched, and the last test here
+    //! pins them.
     //!
     //! Attribute selectors read `node_props.attrs`, and the setAttribute /
     //! removeAttribute / `el.id` cobwebs keep that list in step, so a same-run
@@ -33516,6 +33879,321 @@ mod compound_selector_tests {
             out,
             "#h=1 #hId=true .cls=2 .clsFirst=h div=3 divFirst=h divUp=h *=9 starNull=true emptyKey=true emptyDot=true",
             "the four fast paths (and their empty-key / case rules) must be untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selector_combinator_tests {
+    //! The selector capability extension on top of the compound path: comma
+    //! lists (union, document order, deduped), the strict combinators `>`
+    //! `+` `~` (with and without surrounding whitespace), and the structural
+    //! pseudo-classes `:first-child` / `:last-child`.
+    //!
+    //! Everything here runs through the SAME matcher the compound module's
+    //! descendant pins exercise — `parse_selector` (branch split + tokenizer)
+    //! and `compounds_match_right_to_left` — so the four single-selector fast
+    //! paths stay untouched. Pseudo-classes OTHER than the two structural
+    //! ones (`:nth-child(2)`, `:hover`, `:not(…)`, …) keep master's no-match
+    //! outcome. `closest()` / `matches()` keep their own object-side parser
+    //! (comma lists and `:not()` work there; combinators do not) — that
+    //! split is deliberate and stated in the capability docs.
+    //!
+    //! The fixture makes every combinator DISCRIMINABLE from its neighbours:
+    //! `#adj` sits immediately after `#h` (so `#h + p` and `#h ~ p` differ —
+    //! `#mid` sits between `#h` and `#gen`), `#firstp` / `#wrap` give
+    //! `section` a first and a last element child, `#inw` is the only `p`
+    //! with a `div` DIRECT parent, `#lastp` is its parent's only element
+    //! child, and `#sp` / `#cm` carry quoted attribute values holding a
+    //! space and a comma the tokenizer must not split on.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// Document order of the ids the probes list: h, adj, gen (body level),
+    /// then firstp, wrap inside `#sec`, then li1..3 inside `#list`, then
+    /// lastp inside `#tail`, then sp, cm, out.
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h" class="cls">D</div><p id="adj">A</p><span id="mid">M</span><p id="gen">G</p><section id="sec"><p id="firstp">F</p><div id="wrap"><p id="inw">I</p></div></section><ul id="list"><li id="li1">1</li><li id="li2">2</li><li id="li3">3</li></ul><div id="tail"><p id="lastp">L</p></div><div id="sp" title="a b">S</div><div id="cm" title="a,b">C</div><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn run(script: &str) -> String {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    /// (1) Comma list: `div, p` and its REVERSED spelling both yield the
+    /// DOCUMENT order (a `p` before a `div` in the tree must not be pushed
+    /// behind it by the branch order), and `div, #h` dedups `#h`.
+    #[test]
+    fn comma_list_unions_branches_in_document_order_deduped() {
+        let out = run(r#"
+            function ids(s) {
+                var all = document.querySelectorAll(s);
+                var r = [];
+                for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+                return r.join(',');
+            }
+            document.getElementById('out').setText(
+                'divp=' + ids('div, p') +
+                ' pdiv=' + ids('p, div') +
+                ' dedup=' + ids('div, #h') +
+                ' both=' + ids('#adj, #gen') +
+                ' first=' + document.querySelector('p, div').id +
+                ' qs1=' + (document.querySelector('#cm, #sp') === document.getElementById('sp')));
+            "#);
+        assert_eq!(
+            out,
+            "divp=h,adj,gen,firstp,wrap,inw,tail,lastp,sp,cm \
+             pdiv=h,adj,gen,firstp,wrap,inw,tail,lastp,sp,cm \
+             dedup=h,wrap,tail,sp,cm both=adj,gen first=h qs1=true",
+            "a comma list must union its branches in DOCUMENT order, deduplicated, whichever order the branches are spelled in"
+        );
+    }
+
+    /// (1b) Scoping wraps EVERY branch of a list: candidates are the host's
+    /// descendants only, all three branches applied, still in document
+    /// order (`firstp` the p, `wrap` the div, `inw` the p again).
+    #[test]
+    fn scoping_applies_to_every_branch_of_a_list() {
+        let out = run(r#"
+            var host = document.getElementById('sec');
+            var all = host.querySelectorAll('p, div, span');
+            var r = [];
+            for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+            document.getElementById('out').setText(
+                'scoped=' + r.join(',') +
+                ' docSpan=' + document.querySelectorAll('p, span').length);
+            "#);
+        assert_eq!(
+            out, "scoped=firstp,wrap,inw docSpan=7",
+            "element-scoped lists must apply the scope to every branch (the outside span and mid are not host descendants)"
+        );
+    }
+
+    /// (2) Child combinator: `div > p` matches ONLY the p with a div DIRECT
+    /// parent; `body > div` matches the body-level divs; `html > div` does
+    /// NOT match — the divs sit under `body`, so a mutant that treats `>`
+    /// as the descendant combinator reds on the skip-level negative.
+    #[test]
+    fn child_combinator_demands_the_direct_parent() {
+        let out = run(r#"
+            function ids(s) {
+                var all = document.querySelectorAll(s);
+                var r = [];
+                for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+                return r.join(',');
+            }
+            document.getElementById('out').setText(
+                'divp=' + ids('div > p') +
+                ' bodydiv=' + ids('body > div') +
+                ' htmldiv=' + ids('html > div') +
+                ' bodyp=' + ids('body > p') +
+                ' q=' + document.querySelector('section > div').id);
+            "#);
+        assert_eq!(
+            out, "divp=inw,lastp bodydiv=h,tail,sp,cm htmldiv= bodyp=adj,gen q=wrap",
+            "the child combinator must resolve only DIRECT parents — html > div must stay empty while body > div resolves"
+        );
+    }
+
+    /// (3) The no-space spelling `div>p` parses identically to `div > p`
+    /// (the tokenizer never required whitespace around a combinator); the
+    /// sibling forms too.
+    #[test]
+    fn combinators_work_without_surrounding_whitespace() {
+        let out = run(r#"
+            function ids(s) {
+                var all = document.querySelectorAll(s);
+                var r = [];
+                for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+                return r.join(',');
+            }
+            document.getElementById('out').setText(
+                'divp=' + ids('div>p') +
+                ' hp=' + ids('#h+p') +
+                ' hpTilde=' + ids('#h~p') +
+                ' htmldiv=' + ids('html>div'));
+            "#);
+        assert_eq!(
+            out, "divp=inw,lastp hp=adj hpTilde=adj,gen htmldiv=",
+            "div>p, #h+p and #h~p must parse exactly like their spaced spellings"
+        );
+    }
+
+    /// (4) Adjacent sibling: `#h + p` resolves ONLY the p that immediately
+    /// follows `#h` — `#gen` has `#mid` between, so a mutant treating `+`
+    /// as `~` reds here (that mutant's shape is pinned in (5)).
+    #[test]
+    fn adjacent_sibling_requires_immediacy() {
+        let out = run(r#"
+            var q = document.querySelector('#h + p');
+            var n = document.querySelectorAll('#h + p').length;
+            document.getElementById('out').setText(
+                'isAdj=' + (q === document.getElementById('adj')) +
+                ' isGen=' + (q === document.getElementById('gen')) +
+                ' n=' + n);
+            "#);
+        assert_eq!(
+            out, "isAdj=true isGen=false n=1",
+            "#h + p must resolve the immediately following p and never the one an intermediate element separates"
+        );
+    }
+
+    /// (5) General sibling: `#h ~ p` resolves BOTH ps after `#h` (one
+    /// adjacent, one behind `#mid`), while `span ~ p` resolves only `#gen`
+    /// — `#adj` sits BEFORE `#mid`, so "any preceding sibling" must not
+    /// reach backwards.
+    #[test]
+    fn subsequent_sibling_matches_any_preceding_but_never_following() {
+        let out = run(r#"
+            function ids(s) {
+                var all = document.querySelectorAll(s);
+                var r = [];
+                for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+                return r.join(',');
+            }
+            document.getElementById('out').setText(
+                'hp=' + ids('#h ~ p') +
+                ' spanp=' + ids('span ~ p') +
+                ' rev=' + ids('p ~ span'));
+            "#);
+        assert_eq!(
+            out, "hp=adj,gen spanp=gen rev=mid,out",
+            "the general sibling combinator must match any preceding sibling — and never one that follows the candidate"
+        );
+    }
+
+    /// (6) Structural pseudo-classes: `li:first-child` / `li:last-child`
+    /// pick the edge items, `#li2` is neither, and a compound may carry a
+    /// pseudo next to other parts (`span:last-child`, `p:first-child`).
+    #[test]
+    fn structural_pseudo_classes_resolve_edge_children() {
+        let out = run(r#"
+            document.getElementById('out').setText(
+                'first=' + document.querySelector('li:first-child').id +
+                ' last=' + document.querySelector('li:last-child').id +
+                ' midFirst=' + document.querySelectorAll('li:nth-child(2):first-child').length +
+                ' midNeither=' + (document.querySelector('#li2:first-child') === null &&
+                                  document.querySelector('#li2:last-child') === null) +
+                ' spanLast=' + document.querySelector('span:last-child').id +
+                ' pFirst=' + document.querySelector('p:first-child').id +
+                ' pLast=' + document.querySelector('p:last-child').id +
+                ' bodyFirst=' + document.querySelector('body > :first-child').id);
+            "#);
+        assert_eq!(
+            out,
+            "first=li1 last=li3 midFirst=0 midNeither=true spanLast=out pFirst=firstp pLast=inw bodyFirst=h",
+            "first-child / last-child must read the parent's ELEMENT child edges, and compose into compounds and chains (#inw is #wrap's only child, so it is both edges and precedes #lastp in document order)"
+        );
+    }
+
+    /// (7) Quoted attribute values survive the tokenizer: the space inside
+    /// `[title="a b"]` and the comma inside `[title="a,b"]` do not split
+    /// the compound / the branch list — even inside a `>` chain, where the
+    /// tokenizer is also splitting on whitespace and combinators.
+    #[test]
+    fn quoted_attribute_values_are_not_split() {
+        let out = run(r#"
+            document.getElementById('out').setText(
+                'space=' + document.querySelector('[title="a b"]').id +
+                ' comma=' + document.querySelector('[title="a,b"]').id +
+                ' childSpace=' + document.querySelector('body > div[title="a b"]').id +
+                ' childComma=' + document.querySelector('body > div[title="a,b"]').id);
+            "#);
+        assert_eq!(
+            out, "space=sp comma=cm childSpace=sp childComma=cm",
+            "a quoted attribute value must stay ONE compound through spaces, and one branch through commas"
+        );
+    }
+
+    /// (8) Negative controls: unsupported pseudo-classes keep master's
+    /// no-match outcome; malformed combinator shapes (leading, trailing,
+    /// doubled) parse to nothing; an empty branch in a list — and a valid
+    /// branch mixed with an unsupported one — reject the whole selector
+    /// (the DOM would throw SyntaxError; the established non-throwing
+    /// analog on this surface is "nothing").
+    #[test]
+    fn unsupported_pseudos_and_malformed_combinators_match_nothing() {
+        let out = run(r#"
+            function n(s) { return document.querySelectorAll(s).length; }
+            document.getElementById('out').setText(
+                'nth=' + n('li:nth-child(2)') +
+                ' hover=' + n('li:hover') +
+                ' not=' + n('li:not(#li1)') +
+                ' pelem=' + n('div::before') +
+                ' leading=' + n('> p') +
+                ' trailing=' + n('div >') +
+                ' doubled=' + n('body >> div') +
+                ' doubledWs=' + n('body > > div') +
+                ' emptyBranch=' + n('div,,p') +
+                ' mixedInvalid=' + n('li:nth-child(2), #li3') +
+                ' validList=' + n('#li3, #li2'));
+            "#);
+        assert_eq!(
+            out,
+            "nth=0 hover=0 not=0 pelem=0 leading=0 trailing=0 doubled=0 doubledWs=0 emptyBranch=0 mixedInvalid=0 validList=2",
+            "unsupported pseudo-classes and malformed combinator shapes must keep the no-match outcome (the last row proves the harness still resolves)"
+        );
+    }
+
+    /// (8b) A descendant step may sit ABOVE a sibling step:
+    /// `span ~ section p` — `#inw`'s NEAREST ancestors past `p` are `wrap`
+    /// (a div) and only then `section`; a greedy single-hop descendant walk
+    /// would give up at `wrap` and never consult the sibling hop against
+    /// `section`. Both section ps resolving is the backtracking guard
+    /// against that false negative.
+    #[test]
+    fn descendant_step_backtracks_above_sibling_steps() {
+        let out = run(r#"
+            var q = document.querySelector('span ~ section p');
+            var n = document.querySelectorAll('span ~ section p').length;
+            document.getElementById('out').setText(
+                'found=' + (q === document.getElementById('firstp')) +
+                ' n=' + n);
+            "#);
+        assert_eq!(
+            out, "found=true n=2",
+            "a descendant hop after a sibling hop must backtrack ancestors (span ~ section p resolves the section's ps)"
+        );
+    }
+
+    /// (9) Regression pin inside this module: the four fast paths and the
+    /// #198 compound / descendant shapes still answer through the SAME
+    /// entry the new forms use (`star` counts every element including the
+    /// implicit `head` and the root pair).
+    #[test]
+    fn fast_paths_and_compound_shapes_are_unchanged() {
+        let out = run(r#"
+            var h = document.getElementById('h');
+            document.getElementById('out').setText(
+                '#h=' + document.querySelectorAll('#h').length +
+                ' div=' + document.querySelectorAll('div').length +
+                ' cls=' + document.querySelectorAll('.cls').length +
+                ' star=' + document.querySelectorAll('*').length +
+                ' comp=' + document.querySelector('div#h.cls').id +
+                ' attr=' + document.querySelector('div[id="cm"]').id +
+                ' desc=' + document.querySelectorAll('body div').length +
+                ' scoped=' + document.getElementById('sec').querySelectorAll('body div').length);
+            "#);
+        assert_eq!(
+            out, "#h=1 div=5 cls=1 star=20 comp=h attr=cm desc=5 scoped=1",
+            "the fast paths and the compound/attribute/descendant forms must be unchanged behind the new tokenizer"
         );
     }
 }
