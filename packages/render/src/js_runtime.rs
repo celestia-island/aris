@@ -18,7 +18,7 @@
 
 #![cfg(feature = "js")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use boa_engine::property::Attribute;
 
@@ -156,6 +156,45 @@ pub(crate) struct Bridge {
     /// there is nothing for the tracer to visit.
     #[unsafe_ignore_trace]
     element_handle_cache: std::cell::RefCell<HashMap<u64, JsObject>>,
+    /// Run counter for the HANDLE-COMPLETION gate: `bind_and_run_with_url_mode`
+    /// bumps it and `pending_run` stamps the run that materialised each
+    /// pending. A `createElement` handle keeps its `_pending` across a rebind
+    /// (its tuple is gone), so without a stamp the completion would promote
+    /// that stale object onto whatever node now carries its old pending id —
+    /// the misroute the monotonic `next_pending` already prevents for TUPLE
+    /// writes, restated for handle identity.
+    run_epoch: u64,
+    /// pending_id -> the run that materialised it (see [`Self::run_epoch`]).
+    pending_run: HashMap<u32, u64>,
+    /// Node ids whose `element_handle_cache` entry was MINTED by the engine
+    /// (a parsed node, or a materialised node the bind re-snapshotted) rather
+    /// than being the object a page `createElement` returned. The completion
+    /// may always replace such an entry: nothing in the page can be holding
+    /// it, so replacing it is what makes the page's own handle the identity
+    /// its node answers with.
+    minted_handles: HashSet<u64>,
+    /// Node ids a page handle was completed onto by
+    /// [`complete_materialised_handles`]. Survives a rebind on purpose: the
+    /// completion is re-asserted once per window (the bind clears
+    /// `element_handle_cache`), and this set is what lets Gate 1 recognise a
+    /// pending it already completed rather than re-reject it as stale.
+    completed_nids: HashSet<u64>,
+    /// Pids retired by [`Self::retire_pids_below_watermark`], each mapped to
+    /// the node it materialised and (when it had one) the PAGE'S OWN handle.
+    ///
+    /// Why the handle has to survive here: a `createElement` handle is a live
+    /// object (contract decision A). The bind clears `element_handle_cache`
+    /// and `populate_doc_elements` then MINTS A TWIN for every node before
+    /// `apply_ops` runs, so after a rebind the cache holds the twin, not the
+    /// page's object. The completion pass must re-assert the PAGE'S object, so
+    /// it has to come from somewhere that outlives the window — this is that
+    /// somewhere.
+    ///
+    /// Bounded by the number of ELEMENTS the page created, not by the number
+    /// of binds: retiring `materialized_pending` / `pending_run` /
+    /// `pending_element_handles` moved their per-pid content here, collapsing
+    /// three maps (two of them holding a `JsObject`) into one.
+    retired_pids: HashMap<u32, (u64, Option<JsObject>)>,
     /// node_id -> reusable element handle for SIBLING WALKS. Round-2 S1 of
     /// PR #101: materialising a full handle (87 keys + a populate_props pass
     /// that seeds a `_children` array of every child) on EVERY sibling hop
@@ -269,6 +308,14 @@ enum Op {
         node_id: u64,
         name: String,
         value: String,
+    },
+    /// `removeAttribute(name)` on a tree node. `removeAttribute` used to be a
+    /// pure JS-mirror edit — it pushed no op at all — so the attribute stayed
+    /// on the node and the NEXT bind re-indexed it straight back from the
+    /// tree: a removed id kept resolving, and a removed class kept styling.
+    RemoveAttr {
+        node_id: u64,
+        name: String,
     },
     AppendChild {
         parent_id: u64,
@@ -401,6 +448,11 @@ impl JsRuntime {
     ) {
         // Drain pending ops from any prior run first (none expected here).
         self.apply_ops(doc);
+        // Retire the previous windows' bookkeeping BEFORE anything is rebuilt.
+        // `next_pending` is monotonic, so it is an exact watermark: every pid
+        // it has already handed out is below it, and every pid this run is
+        // about to hand out is at or above it.
+        self.retire_pids_below_watermark();
         // Refresh the id snapshot + query index by rebuilding the bridge.
         let (by_tag, by_class, by_id_q, all_elements) = collect_query_index(doc);
         let doc_snapshot = collect_node_props(doc);
@@ -421,7 +473,17 @@ impl JsRuntime {
             // no tuple and drop, exactly like master's dropped writes.
             b.pending.clear();
             b.pending_handles.clear();
-            b.pending_element_handles.clear();
+            // `pending_element_handles` is deliberately NOT cleared here: see
+            // the note below.
+            // `createElement` handle is a LIVE object, and after contract
+            // decision A it STAYS the handle of the node it materialised into
+            // for as long as that runtime lives. Dropping the map here made the
+            // page's object unreachable at the next bind, so the identity its
+            // node had just been given was silently lost and every lookup went
+            // back to minting a twin (measured: `querySelector('i') === m`
+            // flipped to false one window after the completion). The map is
+            // keyed by a monotonic pid, so keeping it cannot collide with a
+            // later run's pids.
             // Actions belong to the ticket that recorded them; a later
             // re-registration must not be killed by a stale record
             // (R3 S1: cross-ticket remove→re-add left the listener dead).
@@ -472,7 +534,18 @@ impl JsRuntime {
                 }
             }
         }
+        // ── DISPATCH WINDOW: this is where materialised nodes become real ──
+        // A new window gets a new `run_epoch`, so a handle that still carries
+        // `_pending` from an EARLIER window can never be completed onto a node
+        // this one materialises (see `complete_materialised_handles`).
+        self.bridge.borrow_mut().run_epoch += 1;
         self.apply_ops(doc);
+        // The page's own `createElement` handles take their node's identity
+        // IN PLACE, after every op has landed: one object per node, and every
+        // full-handle path (`read_handle_id`-gated) now applies to them.
+        {
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
+        }
         self.harvest_listeners();
         if replay {
             self.reconcile_slots();
@@ -482,6 +555,67 @@ impl JsRuntime {
         // relied on every entry point re-assigning it — made explicit here.
         self.bridge.borrow_mut().slots_active = false;
         self.harvest_timers();
+    }
+
+    /// Drop the previous windows' per-pending bookkeeping.
+    ///
+    /// Called at the START of every bind, before the new run allocates
+    /// anything: the watermark is the current `next_pending`, which is exactly
+    /// the first pid this run can hand out, so every key below it provably
+    /// belongs to an earlier window.
+    ///
+    /// The per-pending maps this covers had no removal path, so a page that
+    /// binds once per window grew them by the number of elements it creates
+    /// each time (measured before this fix: 30 binds x 5 elements ->
+    /// `materialized_pending` / `pending_run` / `pending_element_handles` 150
+    /// each, `[15,15,15]` over the three-bind shape). After it, each of the
+    /// three holds at most one run's worth (`[5,5,5]` on that shape).
+    ///
+    /// WHAT SURVIVES, and why it must: a handle the page created in an earlier
+    /// window is still LIVE (`createElement` returns a real object and, after
+    /// completion, that object carries its node's identity — contract decision
+    /// A). Its pid is below the watermark, so the two facts that decide what
+    /// happens to it must survive the retirement:
+    ///
+    ///  * "this pid is spent" — `pending_pid_is_live` reads ABSENCE from
+    ///    `materialized_pending` as STILL SPENDABLE, so a retired pid has to
+    ///    keep answering NO (otherwise the live handle's write falls through to
+    ///    a tuple that cannot exist and DROPS).
+    ///  * "this is the page's object" — the completion re-asserts it once per
+    ///    window, and after the bind's cache clear the only holder of that
+    ///    object is here.
+    ///
+    /// `retired_pids` carries both. The net effect is one map entry per created
+    /// element (node + handle) instead of three entries across three maps, two
+    /// of which held the `JsObject`.
+    fn retire_pids_below_watermark(&mut self) {
+        let watermark = self.bridge.borrow().next_pending;
+        if watermark == 0 {
+            // First bind: nothing has been handed out yet.
+            return;
+        }
+        let mut bb = self.bridge.borrow_mut();
+        let retired: Vec<(u32, u64)> = bb
+            .materialized_pending
+            .iter()
+            .filter(|(pid, _)| **pid < watermark)
+            .map(|(&pid, &nid)| (pid, nid))
+            .collect();
+        for (pid, nid) in retired {
+            // Keep the page's own handle when this runtime minted it; a pid
+            // with no element handle (text / comment) records the node only.
+            let handle = bb.pending_element_handles.get(&pid).cloned();
+            bb.retired_pids.insert(pid, (nid, handle));
+        }
+        bb.materialized_pending.retain(|pid, _| *pid >= watermark);
+        bb.pending_run.retain(|pid, _| *pid >= watermark);
+        bb.pending_element_handles
+            .retain(|pid, _| *pid >= watermark);
+        // NOT cleared here: keyed by NODE id, and a node keeps its identity
+        // across a rebind. `minted_handles` is the engine-vs-page distinction
+        // and stays true for the life of the runtime; `completed_nids` records
+        // which nodes a page handle owns. Both are bounded by the tree's node
+        // count, not by the number of binds.
     }
 
     /// Fire any click listeners attached to `node_id`. Each listener function
@@ -1041,6 +1175,14 @@ impl JsRuntime {
                 let mut bb = self.bridge.borrow_mut();
                 register_materialised_node(&mut bb, nid, snapshot);
                 bb.materialized_pending.insert(pid, nid);
+                // Stamp the run that materialised it. The HANDLE completion
+                // itself runs in `bind_and_run` / `poll_timers` (the two
+                // entry points that own a `&mut Context`), never here:
+                // `apply_ops` is also called from `fire_click` while a
+                // `&mut self.ctx` borrow is live, so it cannot take the
+                // context a completion needs.
+                let epoch = bb.run_epoch;
+                bb.pending_run.insert(pid, epoch);
             }
         }
     }
@@ -1253,7 +1395,11 @@ impl JsRuntime {
         self.timers.extend(reschedule);
         // Apply any ops the timer callbacks recorded.
         if fired {
+            // Same dispatch window as `bind_and_run`: a new epoch, then the
+            // drain, then the handle completion for whatever it landed.
+            self.bridge.borrow_mut().run_epoch += 1;
             self.apply_ops(doc);
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
             self.harvest_listeners();
             self.harvest_timers();
             // (A second `harvest_timers()` used to sit here — dead: the first
@@ -1489,6 +1635,7 @@ fn apply_op(
     let target = match &op {
         Op::SetText { node_id, .. }
         | Op::SetAttr { node_id, .. }
+        | Op::RemoveAttr { node_id, .. }
         | Op::AppendChild {
             parent_id: node_id, ..
         }
@@ -1520,6 +1667,7 @@ fn apply_op(
             name,
             value,
         } => set_attribute(doc, *node_id, name, value),
+        Op::RemoveAttr { node_id, name } => remove_attribute(doc, *node_id, name),
         Op::AppendChild {
             parent_id,
             pending_id,
@@ -2062,6 +2210,19 @@ fn set_attribute(doc: &mut BaseDocument, node_id: u64, name: &str, value: &str) 
     let qname = blitz_dom::QualName::new(None, blitz_dom::ns!(html), name.into());
     doc.mutate()
         .set_attribute(blitz_traits::NodeId::from_u64(node_id), qname, value);
+}
+
+/// Drop `name` from a tree node.
+///
+/// `blitz-dom` has no `remove_attribute`; `clear_attribute` is the removal the
+/// element surface uses (it also maintains the document id map, which
+/// `nodes[id]` lookups read). The `id` map entry matters here: leaving it would
+/// let the attribute come back through the tree side even though the JS index
+/// had retired it.
+fn remove_attribute(doc: &mut BaseDocument, node_id: u64, name: &str) {
+    let qname = blitz_dom::QualName::new(None, blitz_dom::ns!(html), name.into());
+    doc.mutate()
+        .clear_attribute(blitz_traits::NodeId::from_u64(node_id), qname);
 }
 
 fn create_and_append(
@@ -3105,7 +3266,9 @@ fn install_id_accessor(
                 }
                 return Ok(JsValue::undefined());
             }
-            if let Some(nid) = read_handle_id(&this_v) {
+            if let Some(nid) =
+                read_handle_id(&this_v).filter(|_| !stale_completed_write(&this_v, b))
+            {
                 let mut bb = b.borrow_mut();
                 let old_id = bb
                     .node_props
@@ -3185,6 +3348,13 @@ fn children_slot_of(
 /// the DOM and must never resolve (the accessor setter used to index it,
 /// leaving a ghost that `getElementById("")` resolved).
 fn move_id_index(bb: &mut Bridge, nid: u64, old_id: &str, new_id: &str) {
+    // The two maps are written and retired as a PAIR, so the `ids` guard below
+    // is also the `query_by_id` guard: every writer (this function and
+    // `register_materialised_node`) sets both, and nothing else touches either.
+    // An earlier iteration of this change widened the guard to
+    // `ids || query_by_id` on the theory that the pair could diverge; mutation
+    // (e) showed the widened form is unobservable, so it is not carried here
+    // rather than shipped with a test that cannot reach it.
     if !old_id.is_empty() && bb.ids.get(old_id) == Some(&nid) {
         bb.ids.remove(old_id);
         bb.query_by_id.remove(old_id);
@@ -3319,11 +3489,11 @@ fn cached_element_handle_inner(
             // ~279 suite tests fail with `GcCell already borrowed` — that
             // failure is loud but says nothing about WHY, so this note is the
             // why: the insert must stay first.
-            bridge
-                .borrow_mut()
-                .element_handle_cache
-                .borrow_mut()
-                .insert(nid, h.clone());
+            {
+                let mut bb = bridge.borrow_mut();
+                bb.element_handle_cache.borrow_mut().insert(nid, h.clone());
+                bb.minted_handles.insert(nid);
+            }
             h
         }
     };
@@ -3372,12 +3542,290 @@ fn cached_element_handle_inner(
     Ok(handle)
 }
 
+/// Complete the page's `createElement` handles for the pendings THIS drain
+/// just materialised: one object per node, and every full-handle path
+/// (`read_handle_id`-gated: the `id` / `class` cobwebs, `removeAttribute`'s
+/// index strip, the id accessor) now applies to the handle the page holds.
+///
+/// The defect this closes: a `createElement` handle was `_pending`-only, so
+/// `read_handle_id` answered `None` for it. Two consequences, both measured:
+///
+///  * every id/class cobweb and the index strip SKIPPED exactly those nodes —
+///    `removeAttribute('id')` after the append was a no-op on the index, so
+///    the deleted id kept resolving;
+///  * `element_handle_cache` had no entry for the node, so every lookup minted
+///    a SECOND object from `node_props` and `querySelector('i') === m` was
+///    false for a node the page itself had just appended.
+///
+/// Two gates, in this order:
+///
+///  1. RUN. `pending_run[pid]` must be the run that materialised `nid`. A
+///     handle held across a window keeps its `_pending` (the bind cleared its
+///     tuple), and promoting it would hand a node of THIS window to an object
+///     from a previous one. MEASURED: in production the gate is inert, because
+///     `next_pending` is monotonic and the bind clears `pending`, so a stale
+///     pending never materialises again — the stale write finds no tuple and
+///     drops (`pending_write_shape_tests`). It is kept because that
+///     monotonicity is a POLICY, not an invariant: the gate is what keeps this
+///     completion correct if the policy ever changes, and a promoted stale
+///     handle would answer every identity lookup for a node it never touched.
+///  2. ANCHOR. Only the FIRST handle carrying `pid` that surfaces this turn is
+///     promoted onto `nid`, and the cache entry is refused if `element_handle_
+///     cache` already holds a live handle for `nid` the page is still using
+///     (a parsed node whose id the pending merely stole). The anchor is
+///     `materialized_pending` — the same first-wins rule every pending write
+///     already follows (monotonic `next_pending`, round-2 S2) — carried here
+///     by dropping `_pending` off each demoted handle.
+///
+/// What completion deliberately does NOT touch: the classList `className`
+/// write. `classList.add` writes the handle's OWN data property and never the
+/// snapshot, so the mirror must keep winning on the read path
+/// (`get_attribute_absent_tests::absent_id_reads_null_and_real_ids_are_kept`
+/// pins `cnGet=cc`). The read path is therefore untouched; only the WRITE
+/// routing moves, because `read_handle_id` starts answering.
+fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
+    // The pass runs over THIS run's pids plus the link of every RETIRED pid.
+    // The retired half is what keeps a page-created handle the identity of its
+    // node after a rebind; a node whose page handle was already promoted is
+    // skipped by the cache-hit path below.
+    let landed: Vec<(u32, u64)> = {
+        let bb = bridge.borrow();
+        let mut rows: Vec<(u32, u64)> = bb
+            .materialized_pending
+            .iter()
+            .map(|(&pid, &nid)| (pid, nid))
+            .collect();
+        rows.extend(bb.retired_pids.iter().map(|(&pid, &(nid, _))| (pid, nid)));
+        rows.sort_unstable();
+        rows
+    };
+    if landed.is_empty() {
+        return;
+    }
+    let candidates = {
+        let bb = bridge.borrow();
+        let mut rows: Vec<(u32, u64, JsObject)> = Vec::new();
+        for &(pid, nid) in &landed {
+            // Gate 1: a completion belongs to the run that made the node it
+            // targets. It is NOT "only the current run": a handle completed in
+            // an earlier window keeps `_arisId` and no `_pending`, and this
+            // pass re-runs for it on every bind (see `retired_pids`) so the
+            // promotion stays in place. A handle whose pending no longer maps
+            // to a LIVE node is rejected below by the cache/anchor gates.
+            //
+            // WHAT THIS DOES **NOT** BUY (measured, and previously claimed
+            // here in error): after the first window, `querySelector('i') ===
+            // m` is FALSE on every subsequent bind, for the completed handle
+            // AND for a plain `createElement` handle alike. The reason is not
+            // this pass — it is that the bind clears `element_handle_cache`
+            // and `populate_doc_elements` mints a TWIN for the node from
+            // `node_props` before `apply_ops` runs. Re-promoting here puts the
+            // page's object back into the cache, but lookups that ran earlier
+            // in the SAME script (and every `_children` / `children` mirror
+            // seeded in that window) still hold the twin. Closing that needs
+            // the mirror and the completion pass to coordinate the re-point;
+            // it is tracked as a follow-up, not claimed as working.
+            if bb.pending_run.get(&pid).copied() != Some(bb.run_epoch) {
+                // Same node, earlier window: allowed — but only for a pending
+                // whose handle is still the one this runtime minted.
+                if !bb.minted_handles.contains(&nid) && !bb.completed_nids.contains(&nid) {
+                    continue;
+                }
+            }
+            if let Some(h) = bb.pending_element_handles.get(&pid) {
+                rows.push((pid, nid, h.clone()));
+            } else if let Some((_, Some(h))) = bb.retired_pids.get(&pid) {
+                // The pid was retired with its previous window: the handle lives
+                // in `retired_pids` now. Re-assert THIS object — never the cache
+                // entry, which is a twin the bind minted before `apply_ops`.
+                rows.push((pid, nid, h.clone()));
+            }
+        }
+        rows
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut completed: HashSet<u32> = HashSet::new();
+    let mut candidates_done: Vec<(u32, u64)> = Vec::new();
+    for (pid, nid, handle) in candidates {
+        // Gate 2: one completion per pending, and never over a live handle
+        // the page is already using for this node.
+        if completed.contains(&pid) {
+            demote_pending_handle(ctx, &handle);
+            continue;
+        }
+        // Gate 2b: refuse only when the cached entry is a handle the PAGE can
+        // already be holding for a node it did not create — i.e. the node was
+        // in the parsed tree, where `populate_doc_elements` / a lookup may have
+        // handed the page that object. Measured: a `createElement` node gets a
+        // cache entry MINTED at the next bind (`populate_doc_elements` walks
+        // the fresh tree before `apply_ops` runs), and that entry is engine
+        // bookkeeping, not page state — refusing to replace it left the page's
+        // own handle unmapped, so `querySelector('i') === m` stayed false for
+        // the node it belonged to. A minted entry is recognised by having NO
+        // pending id in its history: it is not the object `createElement`
+        // returned, and nothing in the page can equal it.
+        let steals_live_handle = bridge
+            .borrow()
+            .element_handle_cache
+            .borrow()
+            .get(&nid)
+            .is_some_and(|h| {
+                // The SAME object is not a theft: this is a RE-assertion of a
+                // completion that already landed (the node's cache entry IS
+                // the page handle, so object equality means "still mine").
+                !JsObject::equals(h, &handle)
+                    && read_handle_id(&JsValue::from(h.clone())).is_some()
+                    && !bridge.borrow().minted_handles.contains(&nid)
+            });
+        if steals_live_handle {
+            demote_pending_handle(ctx, &handle);
+            continue;
+        }
+        let pd = |v: JsValue| {
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(v)
+                .writable(true)
+                .enumerable(true)
+                .configurable(true)
+                .build()
+        };
+        // The identity swap, IN PLACE: the object the page holds becomes the
+        // node's handle. `_arisId` is written with the same enumerable
+        // descriptor `make_element_handle` uses, so `_arisId` reads the same
+        // from a completed handle as from a looked-up one.
+        let _ = handle.insert_property(boa_engine::js_string!("_arisId"), pd(JsValue::from(nid)));
+        // `_pending` goes AWAY rather than to 0: every pending-half branch is
+        // `read_pending(this)`-gated, and `read_pending` would still answer
+        // for a 0. Removal is what moves the handle onto the node paths.
+        let _ = handle.delete_property_or_throw(boa_engine::js_string!("_pending"), ctx);
+        candidates_done.push((pid, nid));
+        // `populate_props` refreshes the SNAPSHOT-backed members from the
+        // node (tag / attributes NamedNodeMap / text mirror). Same cycle guard
+        // as the cache path: a handle reached as somebody's parent must not
+        // re-enter its own populate pass.
+        let snap = bridge.borrow().node_props.get(&nid).cloned();
+        if let Some(snap) = snap
+            && !populating_active(bridge, nid)
+        {
+            set_populating(bridge, nid, true);
+            populate_props(&handle, &snap, Gc::clone(bridge), ctx);
+            set_populating(bridge, nid, false);
+        }
+        bridge
+            .borrow()
+            .element_handle_cache
+            .borrow_mut()
+            .insert(nid, handle);
+        completed.insert(pid);
+    }
+    if !completed.is_empty() {
+        let mut bb = bridge.borrow_mut();
+        for pid in &completed {
+            bb.pending.remove(pid);
+        }
+        for (_, nid) in &candidates_done {
+            bb.completed_nids.insert(*nid);
+        }
+    }
+}
+
+/// Drop `_pending` without moving the handle onto a node. Used for the
+/// handles the anchor rule above demoted: they must not answer a pending
+/// branch any more (their tuple is gone), and they must not be promoted onto
+/// the node the FIRST handle took.
+fn demote_pending_handle(ctx: &mut Context, handle: &JsObject) {
+    let _ = handle.delete_property_or_throw(boa_engine::js_string!("_pending"), ctx);
+}
+
 fn read_handle_id(v: &JsValue) -> Option<u64> {
     let obj = v.as_object()?;
     let id = obj
         .get(boa_engine::js_string!("_arisId"), &mut Context::default())
         .ok()?;
     id.as_number().map(|n| n as u64).filter(|&n| n != 0)
+}
+
+/// May a write through a `_pending`-carrying handle still ride `pid`'s tuple?
+///
+/// Only while that pending has NOT materialised a node. A handle that already
+/// has one has been completed by [`complete_materialised_handles`] (its
+/// `_pending` is gone), so this is the fallback for a handle whose completion
+/// was refused — and for a handle from an EARLIER window, whose tuple the bind
+/// already cleared. Either way there is nothing to write into: pushing the
+/// value onto a surviving tuple makes the next drain materialise a SECOND copy
+/// of the node.
+///
+/// MEASURED (the `a_stale_handle_write_after_rebind_does_not_misroute` pin):
+/// master leaves the previous window's tuple entry in `bridge.pending` (the
+/// bind clears it, `apply_ops`'s local drain does not), so a stale
+/// `textContent` write to a pid whose node is already in the tree re-appended
+/// that node as `#list`'s second child. The pin did not see it — its text
+/// count required a non-empty child and the stale node's text lives on a
+/// grandchild — but the tree did. This gate is what keeps the pin green once
+/// completion is on: the stale tuple can no longer be spent.
+fn pending_pid_is_live(bb: &Gc<GcRefCell<Bridge>>, pid: u32) -> bool {
+    let bb = bb.borrow();
+    // A retired pid is spent even though `materialized_pending` no longer
+    // carries it: `retire_pids_below_watermark` moves the entry here so a
+    // handle from an earlier window keeps taking the node path instead of
+    // falling through to a tuple that cannot exist.
+    //
+    // HONEST STATUS (S4, measured): the `retired_pids` half is BELT AND
+    // BRACES, not load-bearing. Removing it leaves the whole lane green
+    // (mutation (f), 322 passing), because a completed handle already carries
+    // `_arisId`, so `read_handle_id(this)` answers and every caller's
+    // `.filter(|_| !stale_completed_write(...))` branch is taken BEFORE this
+    // function is ever reached — the `pending_pid_is_live` call only runs on
+    // the `else if let Some(pid) = read_pending(this)` arm, which a completed
+    // handle cannot enter. It is kept because it states the same invariant as
+    // the rest of the retirement in one place; it is NOT covered by a test
+    // that would catch its removal.
+    !bb.materialized_pending.contains_key(&pid) && !bb.retired_pids.contains_key(&pid)
+}
+
+/// True when `v` is a handle that carries a node id AND still answers
+/// `_pending` — i.e. an object the page kept from a PREVIOUS window that the
+/// completion demoted, so writing through it must not reach the promoted node.
+///
+/// Guard for every node-writing branch. Note what it does NOT catch: the
+/// object the completion promoted has no `_pending` at all, so it takes the
+/// node path unguarded — that is the whole point of the completion. On the
+/// `a_stale_handle_write_after_rebind_does_not_misroute` shape the promoted
+/// object IS the script's `stale` (promoted in place), so `stale`'s write is
+/// deliberately NOT caught here and lands on its own node.
+fn stale_completed_write(v: &JsValue, bb: &Gc<GcRefCell<Bridge>>) -> bool {
+    let (Some(obj), Some(nid)) = (v.as_object(), read_handle_id(v)) else {
+        return false;
+    };
+    // The PROMOTED handle carries a node id and no `_pending`. Any OTHER
+    // object claiming the same node id that still answers `_pending` is the
+    // stale signature — the completion demotes exactly those.
+    //
+    // MEASURED (2026-12-01, this branch): in the pin's shape the script's
+    // `stale` variable IS the object `complete_materialised_handles` promoted
+    // IN PLACE at the end of run 1 — `_pending` is `undefined` and `_arisId`
+    // is set. It is NOT a demoted twin. What differs across windows is the
+    // LOOKUP side: `querySelector(...) === stale` is FALSE (the bind cleared
+    // `element_handle_cache` and `populate_doc_elements` minted a twin), so a
+    // stale `setAttribute` never goes through the cache at all.
+    //
+    // Which means the `JsObject::equals` check below is a NEGATIVE control on
+    // this shape, not the live mechanism: `read_pending` already answered
+    // `None` for `stale`, so this function returns false before it gets here,
+    // and `stale`'s write takes the node path — routed by `_arisId` straight
+    // to its own node (that is the pinned behaviour). The check still earns
+    // its place for the shape it was written for (an object that carries BOTH
+    // a node id and `_pending`); it is simply not what separates `stale`.
+    if read_pending(v).is_none() {
+        return false;
+    }
+    !bb.borrow()
+        .element_handle_cache
+        .borrow()
+        .get(&nid)
+        .is_some_and(|h| JsObject::equals(h, &obj))
 }
 
 fn read_pending(v: &JsValue) -> Option<u32> {
@@ -15636,7 +16084,7 @@ fn make_element_handle(
             if let Some(o) = this.as_object() {
                 rebuild_children_mirror(&o, &v, ctx);
             }
-            if let Some(nid) = read_handle_id(this) {
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
                 let mut bb = b.borrow_mut();
                 // Keep the node snapshot in step so a freshly-fetched handle
                 // reads the new text (round-4 S2: without this, `setText` left
@@ -15675,7 +16123,7 @@ fn make_element_handle(
             if let Some(o) = this.as_object() {
                 rebuild_children_mirror(&o, &text, ctx);
             }
-            if let Some(nid) = read_handle_id(this) {
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
                 let mut bb = b.borrow_mut();
                 // Keep the node snapshot in step so a freshly-fetched handle
                 // reads the new text (same reason as `setText`, round-4 S2).
@@ -15711,13 +16159,15 @@ fn make_element_handle(
             // HTML attribute names are case-insensitive → lowercase.
             let name = arg_string(args, 0).to_ascii_lowercase();
             let value = arg_string(args, 1);
-            if let Some(nid) = read_handle_id(this) {
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
                 b.borrow_mut().ops.push(Op::SetAttr {
                     node_id: nid,
                     name: name.clone(),
                     value: value.clone(),
                 });
-            } else if let Some(pid) = read_pending(this) {
+            } else if let Some(pid) = read_pending(this)
+                && pending_pid_is_live(b, pid)
+            {
                 // PENDING handle: carry the attribute in the pending tuple so
                 // it lands when the node is attached (same source-drop fix as
                 // the textContent branch above). Replace an existing entry of
@@ -15748,7 +16198,9 @@ fn make_element_handle(
                 // no shortcut write here — a data-property write would replace
                 // that accessor and silently disable `el.id = x` (L940).
                 if name == "id" {
-                    if let Some(nid) = read_handle_id(this) {
+                    if let Some(nid) =
+                        read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                    {
                         // MOVE the id mapping, not just the snapshot: the old
                         // id must STOP resolving (DOM: changing an id removes
                         // it from the old lookup), so drop the stale
@@ -15775,7 +16227,9 @@ fn make_element_handle(
                     // PR #107): the getElementsByClassName filters read
                     // `node_props.class_name`, so a setAttribute('class')
                     // that skipped this write was invisible to them.
-                    if let Some(nid) = read_handle_id(this) {
+                    if let Some(nid) =
+                        read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                    {
                         let _ = b.borrow_mut().node_props.get_mut(&nid).map(|snap| {
                             snap.class_name = value.clone();
                         });
@@ -16152,6 +16606,20 @@ fn make_element_handle(
                         entry.2.retain(|(n, _)| *n != name);
                     }
                 }
+                // TREE side. `removeAttribute` used to be a pure JS-mirror
+                // edit, so the attribute stayed on the node and the next bind
+                // re-indexed it straight back from the tree — the ghost the
+                // index retirement was meant to kill. Completion is what makes
+                // this reachable: the handle now carries the node id (before
+                // it, `read_handle_id` answered `None` for a created element
+                // and there was nothing to address).
+                if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                {
+                    b.borrow_mut().ops.push(Op::RemoveAttr {
+                        node_id: nid,
+                        name: name.clone(),
+                    });
+                }
                 // Clear direct property and special properties.
                 let pd_clear = |v: JsValue| {
                     boa_engine::property::PropertyDescriptor::builder()
@@ -16184,7 +16652,9 @@ fn make_element_handle(
                     // (get_by_id / querySelector, added with the #109 cobweb)
                     // find the node by its dead id again — the ghost would
                     // survive the map removal.
-                    if let Some(nid) = read_handle_id(this) {
+                    if let Some(nid) =
+                        read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                    {
                         let mut bb = b.borrow_mut();
                         let dead_id = bb
                             .node_props
@@ -18927,15 +19397,18 @@ fn make_element_handle(
                 // the source to `setText`).
                 if read_handle_id(this).is_none()
                     && let Some(pid) = read_pending(this)
+                    && pending_pid_is_live(b, pid)
                 {
                     // PENDING handle: the write must ride the pending tuple so
                     // `Op::AppendChild` carries it into the tree (create → set
                     // text → append previously produced an empty node).
-                    if let Some(entry) = b.borrow_mut().pending.get_mut(&pid) {
+                    let mut bb = b.borrow_mut();
+                    if let Some(entry) = bb.pending.get_mut(&pid) {
                         entry.1 = s_for_op.clone();
                     }
                 }
-                if let Some(nid) = read_handle_id(this) {
+                if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b))
+                {
                     {
                         let mut bb = b.borrow_mut();
                         // Keep the NODE snapshot in step with the write: the
@@ -21416,11 +21889,26 @@ mod pending_write_shape_tests {
         // handle captured in run 1 shared its pid with run 2's freshly-created
         // node — the stale write POISONED the new node's tuple before the
         // append applied, and the fresh node landed with the stale text.
-        // Monotonic ids mean the stale write finds no tuple and drops.
         //
         // Shape (round-3): the stale write must happen in the SAME bind as
         // fresh's create/append — before apply_ops runs — or the bind-entry
         // pending clear hides the collision entirely.
+        //
+        // RE-PINNED for handle completion (contract decision A, lead sign-off
+        // on 2026-12-01). What this test is about is MISROUTING: the stale
+        // handle must not reach, rename or shadow the FRESH node. It is NOT
+        // about the stale handle's own node: `createElement` returns a live
+        // object, its node is in the tree from run 1 on, and after completion
+        // that same object carries the node's identity — so writing through it
+        // must land on ITS OWN node, exactly like any other element handle.
+        //
+        // Before completion this assertion could only be expressed as
+        // `hijack == 0` because a stale write had no node to land on: it either
+        // dropped or, with a pid reset, poisoned a stranger's tuple. With the
+        // completion the write has a well-defined destination, so the pin now
+        // states that destination. The old `hijack == 0` shape is still
+        // rejected — see the `#list` assertion, which counts HIJACK as a third
+        // child.
         let mut doc = HtmlDocument::from_html(
             r#"<html><body><div id="list"></div></body></html>"#,
             DocumentConfig::default(),
@@ -21452,21 +21940,146 @@ mod pending_write_shape_tests {
         );
         // Count ELEMENT nodes only: a text child mirrors its parent's text,
         // so a naive text match counts the div and its text node as two.
-        let hijack = doc
-            .tree()
-            .iter()
-            .filter(|(_, n)| n.text_content() == "HIJACK" && !n.children.is_empty())
-            .count();
-        assert_eq!(
-            hijack, 0,
-            "a stale handle's write must not poison the fresh node"
-        );
         let fresh = doc
             .tree()
             .iter()
             .filter(|(_, n)| n.text_content() == "FRESH" && !n.children.is_empty())
             .count();
-        assert_eq!(fresh, 1, "the fresh node must be untouched");
+        assert_eq!(
+            fresh, 1,
+            "the fresh node must be untouched by the stale write"
+        );
+        let hijack_as_fresh = doc
+            .tree()
+            .iter()
+            .filter(|(_, n)| n.text_content() == "HIJACK" && !n.children.is_empty())
+            .count();
+        assert_eq!(
+            hijack_as_fresh, 1,
+            "the stale write lands on the stale handle's OWN node (one node, not zero: a drop, and not two: a duplicate)"
+        );
+        // The definitive shape: `#list` holds EXACTLY the two nodes the script
+        // made, in order, each carrying its own text. A pid reset would give
+        // three children (a second copy minted for the fresh pid), a misroute
+        // would give `HIJACK FRESH` on the fresh node, and a dropped write
+        // would still read `OLD`.
+        let list = doc
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("list"))
+            .and_then(|(id, _)| doc.get_node(id))
+            .expect("missing #list");
+        let kids: Vec<String> = list
+            .children
+            .iter()
+            .filter_map(|&c| doc.get_node(c))
+            .map(|n| n.text_content())
+            .collect();
+        assert_eq!(
+            kids,
+            vec!["HIJACK".to_string(), "FRESH".to_string()],
+            "the stale write must reach its own node and leave the fresh one intact"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_handle_gate_tests {
+    //! The IDENTITY half of handle completion, after contract decision A.
+    //!
+    //! A `createElement` handle is a LIVE object: once its node is in the tree
+    //! it is the node's handle, and writes through it land on that node. Both
+    //! of the behaviours below follow from that single rule, and together they
+    //! pin the rule from both sides — a stale write reaches its OWN node, and
+    //! it does not reach, shadow or rename the freshly created one.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// The stale handle and the fresh one must stay DISTINCT nodes with
+    /// DISTINCT attributes. This is the assertion the old `hijack == 0` shape
+    /// could not make once the stale handle became live: it now states where
+    /// each write goes and that neither node answers for the other.
+    #[test]
+    fn a_completed_handle_writes_its_own_node_and_not_the_fresh_one() {
+        let mut doc = HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var stale = document.createElement('i');
+            stale.setAttribute('class', 'old');
+            document.getElementById('h').appendChild(stale);
+            "#,
+        );
+        assert!(
+            doc.tree()
+                .iter()
+                .any(|(_, n)| n.attr(blitz_dom::local_name!("class")) == Some("old")),
+            "precondition: the stale node is in the tree"
+        );
+        rt.bind_page_scripts(
+            &mut doc,
+            &vec![
+                r#"
+            var h = document.getElementById('h');
+            var fresh = document.createElement('i');
+            fresh.setAttribute('class', 'mark');
+            h.appendChild(fresh);
+            // The handle the page captured in the PREVIOUS run still names
+            // its own node, so its write goes there.
+            stale.setAttribute('class', 'stolen');
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'qsIsStale=' + (document.querySelector('.stolen') === stale) +
+                    ' qsIsFresh=' + (document.querySelector('.mark') === fresh) +
+                    ' staleIsFresh=' + (stale === fresh));
+            }, 0);
+            "#
+                .to_string(),
+            ],
+            "",
+            true,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        // Two <i> nodes, one class each: the stale write went to the stale
+        // node and never touched the fresh one.
+        let i_classes: Vec<Option<String>> = doc
+            .tree()
+            .iter()
+            .filter(|(_, n)| {
+                n.element_data()
+                    .map(|e| e.name.local == blitz_dom::local_name!("i"))
+                    .unwrap_or(false)
+            })
+            .map(|(_, n)| {
+                n.attr(blitz_dom::local_name!("class"))
+                    .map(|v| v.to_string())
+            })
+            .collect();
+        assert_eq!(
+            i_classes,
+            vec![Some("stolen".to_string()), Some("mark".to_string())],
+            "the stale write must land on its own node and leave the fresh node's class alone"
+        );
+        assert_eq!(
+            out_of(&doc),
+            "qsIsStale=true qsIsFresh=true staleIsFresh=false",
+            "each handle must be the identity of its OWN node"
+        );
     }
 }
 
@@ -31395,6 +32008,374 @@ mod materialised_node_index_tests {
             out_of(&doc),
             "tag=1 qs=true byId=true",
             "the next bind must rebuild the index from the tree"
+        );
+    }
+}
+
+#[cfg(test)]
+mod handle_completion_tests {
+    //! A `createElement` handle is `_pending`-only until its node lands in
+    //! the tree. Every write surface is gated on `read_handle_id`, so for
+    //! exactly those handles the id/class cobwebs and the
+    //! `removeAttribute` index strip never ran — and every lookup minted a
+    //! SECOND object for the same node.
+    //!
+    //! Completion happens at the point `apply_ops` materialises a pending
+    //! (`bind_and_run` / `poll_timers`). The page's own handle takes the
+    //! node's identity IN PLACE (`_arisId`, `_pending` gone) and becomes the
+    //! entry `element_handle_cache` serves for that node, so there is one
+    //! object per node and every full-handle path applies to it.
+    //!
+    //! The write surfaces are read through a `setTimeout` callback: a
+    //! same-script read still sees the pre-apply mirror (everything the
+    //! script wrote is queued as an op), while the timer turn runs after
+    //! `apply_ops` — the first window in which a post-append write can be
+    //! observed against the tree.
+    //!
+    //! The two behaviours that must NOT change are pinned outside this
+    //! module and are the reason completion is gated twice:
+    //! `pending_write_shape_tests::a_stale_handle_write_after_rebind_does_not_misroute`
+    //! (a handle held across a rebind keeps `_pending` — the completion only
+    //! accepts a pending its own run materialised) and
+    //! `get_attribute_absent_tests::absent_id_reads_null_and_real_ids_are_kept`
+    //! (the `classList` own-property write still wins over the snapshot, so
+    //! completion never touches the READ path).
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    /// The twin-object split: a lookup for a node the page itself appended
+    /// must hand back THE object the page holds. Before completion the cache
+    /// minted a second handle per node from `node_props`, so every identity
+    /// assertion over a created node was false by construction.
+    #[test]
+    fn a_lookup_returns_the_scripts_own_handle_after_the_append() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'qs=' + (document.querySelector('i') === m) +
+                    ' byId=' + (document.getElementById('x') === m) +
+                    ' tag=' + (document.getElementsByTagName('i')[0] === m) +
+                    ' cls=' + (h.children[0] === m));
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(
+            out_of(&doc),
+            "qs=true byId=true tag=true cls=true",
+            "a completion must make the page's own handle the ONE object every lookup returns"
+        );
+    }
+
+    /// The deferred #190 pin, now green: `removeAttribute('id')` AFTER the
+    /// append must retire the id. Before completion `read_handle_id` was
+    /// `None` for a created handle, so the index strip never ran and the
+    /// lookup kept resolving a node whose id the page had deleted.
+    #[test]
+    fn an_id_removed_after_the_append_stops_resolving() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'before=' + (document.getElementById('x') !== null));
+                m.removeAttribute('id');
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(out_of(&doc), "before=true", "precondition");
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var q = document.querySelector('i');
+            document.getElementById('out').setText(
+                'after=' + (document.getElementById('x') === null) +
+                ' q=' + (document.querySelector('#x') === null) +
+                ' attr=' + String(q && q.getAttribute('id')));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "after=true q=true attr=null",
+            "an id removed after the append must leave the index and the mirror"
+        );
+    }
+
+    /// The TREE half of the same write: the id attribute must be GONE from
+    /// the node, read from the blitz tree (the render input), not from the
+    /// JS mirror. Before completion the strip cleared the mirror and the
+    /// snapshot and left the attribute on the node.
+    #[test]
+    fn an_id_removed_after_the_append_leaves_the_tree() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            "#,
+        );
+        assert!(
+            doc.tree()
+                .iter()
+                .any(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("x")),
+            "precondition: the appended node carries the id"
+        );
+        // A LATER turn writes through the SAME handle. `apply_ops` has run in
+        // between, so this is a post-append write on a completed handle — the
+        // shape that used to be a JS-mirror-only no-op.
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            m.removeAttribute('id');
+            "#,
+        );
+        assert!(
+            !doc.tree()
+                .iter()
+                .any(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("x")),
+            "removeAttribute('id') after the append must strip the attribute from the TREE"
+        );
+        // Only the fixture's own #h and #out survive — no second <i> node and
+        // no attribute-swap: the element is still there, minus the id.
+        let i_attrs: Vec<Option<String>> = doc
+            .tree()
+            .iter()
+            .filter(|(_, n)| {
+                n.element_data()
+                    .map(|e| e.name.local == blitz_dom::local_name!("i"))
+                    .unwrap_or(false)
+            })
+            .map(|(_, n)| n.attr(blitz_dom::local_name!("id")).map(|v| v.to_string()))
+            .collect();
+        assert_eq!(
+            i_attrs,
+            vec![None],
+            "the element must stay, with NO id attribute"
+        );
+    }
+
+    /// The read path the completion shares with `setAttribute` after the
+    /// append: a last-wins id write on a COMPLETED handle moves the index
+    /// (both ids) instead of only editing the mirror.
+    #[test]
+    fn an_id_written_after_the_append_moves_the_index() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            m.setAttribute('id', 'x');
+            h.appendChild(m);
+            setTimeout(function () { m.setAttribute('id', 'y'); }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText(
+                'old=' + (document.getElementById('x') === null) +
+                ' new=' + (document.getElementById('y') !== null) +
+                ' attr=' + document.getElementById('y').getAttribute('id'));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "old=true new=true attr=y",
+            "a post-append id write must retire the old id and install the new one"
+        );
+    }
+
+    /// The classList READ path is deliberately untouched: `classList.add`
+    /// writes the handle's OWN `className` data property and never the
+    /// snapshot, so the mirror read must keep answering `cc` (the
+    /// `absent_id_reads_null_and_real_ids_are_kept` pin, re-asserted here on
+    /// a completed handle because that is now the dominant shape).
+    #[test]
+    fn a_completed_handle_still_reads_the_class_list_mirror() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var m = document.createElement('i');
+            h.appendChild(m);
+            setTimeout(function () {
+                document.getElementById('out').setText(
+                    'before=' + String(m.getAttribute('class')));
+                m.classList.add('cc');
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "the scheduled timer must fire");
+        assert_eq!(out_of(&doc), "before=null", "precondition");
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var m = document.getElementsByTagName('i')[0];
+            document.getElementById('out').setText(
+                'cnGet=' + m.getAttribute('class') +
+                ' cnHas=' + m.hasAttribute('class'));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "cnGet=cc cnHas=true",
+            "completion must not change how the classList mirror is read"
+        );
+    }
+}
+
+#[cfg(test)]
+mod per_window_map_retirement_tests {
+    //! The per-window pending bookkeeping must be BOUNDED by the elements a
+    //! run creates, not by how many times the page binds.
+    //!
+    //! `materialized_pending` / `pending_run` / `pending_element_handles` had
+    //! no removal path before the watermark retirement: a page that re-ran its
+    //! script per window grew each map by one entry per created element, for
+    //! the lifetime of the runtime. 30 binds x 5 elements reached 150 entries
+    //! each (measured on the round-2 probe), and the three-bind shape read
+    //! `[15,15,15]`.
+    //!
+    //! This is the pin for that fix. It is deliberately shaped like the probe
+    //! R2/R3 used, because the fix's whole claim is about size over time:
+    //! silently dropping the retirement call restores the unbounded growth and
+    //! must turn this test red — no other test in the lane watches the maps.
+
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    /// `(materialized_pending, pending_run, pending_element_handles, retired_pids)`
+    fn sizes(rt: &JsRuntime) -> (usize, usize, usize, usize) {
+        let b = rt.bridge();
+        let bb = b.borrow();
+        (
+            bb.materialized_pending.len(),
+            bb.pending_run.len(),
+            bb.pending_element_handles.len(),
+            bb.retired_pids.len(),
+        )
+    }
+
+    /// Each bind creates 5 elements and appends them, then the runtime rebinds.
+    fn bind_five(rt: &mut JsRuntime, doc: &mut HtmlDocument, bind: usize) {
+        rt.bind_and_run(
+            doc,
+            &format!(
+                r#"
+                var h = document.getElementById('h');
+                for (var k = 0; k < 5; k++) {{
+                    var m = document.createElement('i');
+                    m.setAttribute('id', 'x{bind}_' + k);
+                    h.appendChild(m);
+                }}
+                "#
+            ),
+        );
+    }
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="h"></div><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    /// Three binds x five elements: the three per-window maps stay at ONE
+    /// run's worth (5), never 15. `retired_pids` accumulates the retired
+    /// pids across windows (10 after three binds) and is bounded by the
+    /// elements CREATED, not by the binds.
+    #[test]
+    fn three_binds_of_five_elements_do_not_grow_the_per_window_maps() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        for bind in 1..=3 {
+            bind_five(&mut rt, &mut doc, bind);
+            let (mat, run, peh, retired) = sizes(&rt);
+            assert!(
+                mat <= 5 && run <= 5 && peh <= 5,
+                "bind {bind}: per-window maps must hold at most the current run's 5 entries, \
+                 got materialized_pending={mat} pending_run={run} pending_element_handles={peh}"
+            );
+            assert!(
+                retired <= 15,
+                "bind {bind}: retired_pids must stay within the elements created so far (<=15), \
+                 got {retired}"
+            );
+        }
+        let (mat, run, peh, retired) = sizes(&rt);
+        assert_eq!(
+            (mat, run, peh),
+            (5, 5, 5),
+            "after 3 binds x 5 elements each map holds exactly the LAST run's entries"
+        );
+        assert_eq!(
+            retired, 10,
+            "retired_pids holds the two earlier windows' pids (2 x 5), not one per bind"
+        );
+    }
+
+    /// The long shape the round-2 probe measured (30 binds x 5 elements =
+    /// 150 entries each before the fix): the three maps must stay at 5.
+    #[test]
+    fn thirty_binds_of_five_elements_stay_bounded() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        for bind in 1..=30 {
+            bind_five(&mut rt, &mut doc, bind);
+        }
+        let (mat, run, peh, retired) = sizes(&rt);
+        assert_eq!(
+            (mat, run, peh),
+            (5, 5, 5),
+            "30 binds must NOT accumulate: each per-window map holds one run's 5 entries \
+             (the pre-fix measurement was 150 each)"
+        );
+        assert!(
+            retired <= 150,
+            "retired_pids may hold one entry per element created (<=150 here), got {retired}"
         );
     }
 }
