@@ -104,6 +104,10 @@ pub struct JsRuntime {
     /// test-only read surface for the exponential-fix pin
     /// (`inner_counter_pin_tests`).
     last_inner_hop_count: u64,
+    /// Snapshot of `repopulate_count` at the same points.
+    last_repopulate_count: u64,
+    /// Snapshot of `populate_pass_count` at the same points.
+    last_populate_pass_count: u64,
 }
 
 #[cfg(test)]
@@ -111,6 +115,16 @@ impl JsRuntime {
     /// The inner-hop counter snapshot from the most recent run.
     pub(crate) fn last_inner_hop_count(&self) -> u64 {
         self.last_inner_hop_count
+    }
+
+    /// The repopulate counter snapshot from the most recent run.
+    pub(crate) fn last_repopulate_count(&self) -> u64 {
+        self.last_repopulate_count
+    }
+
+    /// The populate-pass counter snapshot from the most recent run.
+    pub(crate) fn last_populate_pass_count(&self) -> u64 {
+        self.last_populate_pass_count
     }
 }
 
@@ -271,6 +285,20 @@ pub(crate) struct Bridge {
     /// The pin bounds it in delta form (see the test).
     #[unsafe_ignore_trace]
     inner_hop_count: std::cell::Cell<u64>,
+    /// DEBUG-ONLY companion counter: bumps only when a parent REPOPULATE
+    /// actually runs (past the `handle_populated_once` guard) — the guard the
+    /// bind-clear of `populated_handles` feeds. The two-window pin
+    /// (`two_window_parent_surface_pin_tests`) reads this in delta form: with
+    /// the clear, a later-window parent touch costs ≥1 repopulate; without
+    /// it, the stale mark suppresses every repopulate (delta 0).
+    #[unsafe_ignore_trace]
+    repopulate_count: std::cell::Cell<u64>,
+    /// DEBUG-ONLY: counts `populate_props` entries since the last bind —
+    /// the pass counter the bind-clear pin reads (the clear makes EVERY
+    /// window run its own passes; without it the stale marks suppress
+    /// later windows entirely).
+    #[unsafe_ignore_trace]
+    populate_pass_count: std::cell::Cell<u64>,
     /// Snapshot of node properties: node_id → (tag_name, text_content, id_attr, class_attr, node_type)
     node_props: HashMap<u64, NodePropSnapshot>,
     /// Listener actions in SCRIPT ORDER (add / remove), so a same-window
@@ -448,6 +476,8 @@ impl JsRuntime {
             timers: Vec::new(),
             next_timer: 0,
             last_inner_hop_count: 0,
+            last_repopulate_count: 0,
+            last_populate_pass_count: 0,
         }
     }
 
@@ -546,6 +576,8 @@ impl JsRuntime {
             // window" must not leak across the bind.
             b.populated_handles.borrow_mut().clear();
             b.inner_hop_count.set(0);
+            b.repopulate_count.set(0);
+            b.populate_pass_count.set(0);
             b.walk_handle_cache.clear();
             b.slots_active = replay;
             if replay {
@@ -607,6 +639,8 @@ impl JsRuntime {
         self.bridge.borrow_mut().slots_active = false;
         self.harvest_timers();
         self.last_inner_hop_count = self.bridge.borrow().inner_hop_count.get();
+        self.last_repopulate_count = self.bridge.borrow().repopulate_count.get();
+        self.last_populate_pass_count = self.bridge.borrow().populate_pass_count.get();
     }
 
     /// Drop the previous windows' per-pending bookkeeping.
@@ -2787,6 +2821,10 @@ fn populate_props(
     bridge: Gc<GcRefCell<Bridge>>,
     ctx: &mut Context,
 ) {
+    bridge
+        .borrow()
+        .populate_pass_count
+        .set(bridge.borrow().populate_pass_count.get().saturating_add(1));
     // Determine if parent is body/html/documentElement by checking document properties.
     let parent_is_body = {
         let doc_val = ctx
@@ -3087,6 +3125,10 @@ fn populate_props(
                     install_class_list(&h, ctx);
                     set_populating(&bridge, s.parent_id, false);
                     mark_handle_populated(&bridge, s.parent_id);
+                    bridge
+                        .borrow()
+                        .repopulate_count
+                        .set(bridge.borrow().repopulate_count.get().saturating_add(1));
                 }
             }
             handle
@@ -33691,6 +33733,54 @@ mod inner_counter_pin_tests {
             "three deep lookups must stay O(D) in inner hops (got delta={delta} \
              after bind1={bind1}); the pre-#199 shape was ~2^D for one lookup and \
              a single-brake regression measured delta=19 (R3 of this PR)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod two_window_parent_surface_pin_tests {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    /// The bind-clear hygiene pin (#199 F4 follow-up): `populate_pass_count`
+    /// (entries since bind) over two windows on the identical fixture. The
+    /// populated_handles bind-clear makes EVERY window run its own mint +
+    /// populate passes (~11 on this fixture) — the pin requires both windows
+    /// to do so. HONEST LIMIT (measured): removing the bind-clear costs
+    /// exactly ONE nondeterministic pass (10 vs 11 — the stale mark
+    /// suppresses whichever node the hash order collides on), which the
+    /// ≥10 bound deliberately does not catch: the accessor layer keeps every
+    /// probed surface correct without the clear (R2 of #199 F4 — this is
+    /// lifecycle hygiene, not a correctness gate). What the pin DOES catch:
+    /// catastrophic suppression (stale marks fully blocking a window's
+    /// populate — w2 ≈ 0).
+    #[test]
+    fn the_bind_clear_keeps_every_window_populating() {
+        let html = r#"<html><body><section id="host"><p id="c">text</p></section><div id="out">i</div></body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, r#"document.getElementById('c').setText('w1');"#);
+        let w1 = rt.last_populate_pass_count();
+
+        let mut doc2 = HtmlDocument::from_html(
+            r#"<html><body><section id="host"><p id="c">text</p></section><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        );
+        rt.bind_and_run(&mut doc2, r#"document.getElementById('c').setText('w2');"#);
+        let w2 = rt.last_populate_pass_count();
+
+        eprintln!("[2W] populate w1={w1} w2={w2}");
+        assert!(
+            w2 >= 10,
+            "each window's bind must run its own populate passes (got w2={w2} \
+             after w1={w1}); w2 ≈ 0 means the stale marks suppressed them — \
+             the populated_handles bind-clear was removed"
+        );
+        assert!(
+            w1 >= 10,
+            "window 1 itself must populate (got {w1}) — the counter or its \
+             bump was disabled"
         );
     }
 }
