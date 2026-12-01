@@ -591,7 +591,7 @@ impl App {
                 .js
                 .get_or_insert_with(crate::js_runtime::JsRuntime::new);
             // This path runs the page's own <script> blocks, and it re-runs
-            // them on every resize / zoom / reload. `replay` makes a re-run
+            // them on every reload. `replay` makes a re-run
             // idempotent: identical addEventListener calls land on the same
             // global names, so the harvest collapses them instead of stacking
             // a duplicate and firing the handler N times after N re-runs.
