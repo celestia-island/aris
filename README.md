@@ -57,7 +57,7 @@ front-end (html5ever, stylo, cssparser, selectors) — and rebuilds the
 JavaScript, rasterization, and WASM layers with pure-Rust alternatives. The
 result is a smaller, simpler, and fully self-contained Rust codebase.
 
-| Servo component | ARIS replacement | Why |
+| Servo component | ARIS replacement | Rationale |
 |----------------|-----------------|-----|
 | SpiderMonkey (C++) | boa_engine | Pure Rust, no C++ build |
 | WebRender + SWGL (C++) | vello_cpu | Pure Rust CPU rasterization |
