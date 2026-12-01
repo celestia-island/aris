@@ -50,3 +50,5 @@ tests/tests/
 
 # Default output of `cargo run -p aris-render --example render_html` / `just dev-render`.
 /render_html.ppm
+# mimosa security-scan state
+.mimosa/
