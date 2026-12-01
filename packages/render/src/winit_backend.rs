@@ -324,6 +324,74 @@ struct FindState {
     caret_blink: bool,
 }
 
+/// Scroll the node under the cursor vertically by `dy` CSS pixels; a positive
+/// `dy` scrolls towards the top. Returns whether the document changed.
+///
+/// The wheel and PageUp / PageDown / Space go through here so the axis order
+/// is stated once. blitz-dom's `scroll_node_by(node_id, x, y)` applies `x`
+/// horizontally and negates both components, and the demo browser injects
+/// `html,body{max-width:100vw;overflow-x:hidden}`, so a vertical delta passed
+/// as `x` moves nothing.
+///
+/// Two other vertical-scroll paths are deliberately left alone. A scrollbar
+/// drag still passes its delta in the `x` slot, so it has the same defect this
+/// change fixes here. Home / End scroll the viewport through
+/// `scroll_viewport_by`, which takes its components in order — but `scroll_to`
+/// discards its argument and always requests the same offset, so both keys
+/// currently land at the bottom.
+fn scroll_hovered(doc: &mut HtmlDocument, dy: f64) -> bool {
+    let hover = doc.get_hover_node_id().unwrap_or_default();
+    doc.scroll_node_by_has_changed(hover, 0.0, dy)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::scroll_hovered;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn tall_page() -> HtmlDocument {
+        let mut doc = HtmlDocument::from_html(
+            r#"<!DOCTYPE html><html><head><style>body{margin:0}div{height:5000px;width:100%}</style></head><body><div></div></body></html>"#,
+            DocumentConfig {
+                viewport: Some(blitz_traits::shell::Viewport {
+                    window_size: (800, 600),
+                    hidpi_scale: 1.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(
+            "html,body{max-width:100vw;overflow-x:hidden;}",
+        ));
+        doc.resolve(0.0);
+        doc
+    }
+
+    #[test]
+    fn a_vertical_delta_scrolls_a_tall_page_and_a_horizontal_one_does_not() {
+        // Down: blitz-dom negates a user-facing delta, so scrolling down is a
+        // negative dy. At the top of the page this is the only direction that moves.
+        assert!(
+            scroll_hovered(&mut tall_page(), -120.0),
+            "scrolling down must change the document"
+        );
+        assert!(
+            !scroll_hovered(&mut tall_page(), 120.0),
+            "scrolling up at the top changes nothing"
+        );
+        // The same magnitudes on the horizontal axis never move this page.
+        let mut doc = tall_page();
+        let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+        assert!(
+            !doc.scroll_node_by_has_changed(hover, -120.0, 0.0),
+            "a horizontal delta moves nothing here"
+        );
+        assert!(!doc.scroll_node_by_has_changed(hover, 120.0, 0.0));
+    }
+}
+
 /// Build a FontContext that registers the embedded DejaVu fonts as a
 /// guaranteed fallback, while still allowing blitz-dom's system_fonts
 /// discovery to add platform fonts (DirectWrite on Windows, fontconfig
@@ -1105,21 +1173,16 @@ impl App {
         }
     }
 
-    /// Scroll the document viewport by one page (or a fraction for Space).
-    /// `up` reverses direction; `page` = true scrolls a viewport height, false
-    /// a third (used for Space without Shift).
-    fn scroll_viewport(&mut self, up: bool, page: bool) {
-        let dy = if page {
-            let vh = self.phys_size.1 as f64 / self.scale_factor - CHROME_HEIGHT_CSS as f64;
-            if up { vh } else { -vh }
-        } else if up {
-            120.0
-        } else {
-            -120.0
-        };
+    /// Scroll the document viewport by one page height; `up` reverses the
+    /// direction. Every caller passes `page = true` (Space included), so the
+    /// `false` branch — a third of a page, documented as "used for Space
+    /// without Shift" — was dead on master, and Space has scrolled a full page
+    /// on this branch.
+    fn scroll_viewport(&mut self, up: bool) {
+        let vh = self.phys_size.1 as f64 / self.scale_factor - CHROME_HEIGHT_CSS as f64;
+        let dy = if up { vh } else { -vh };
         if let Some(doc) = self.active_tab_mut().doc.as_mut() {
-            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
-            doc.scroll_node_by(hover, dy, 0.0);
+            scroll_hovered(doc, dy);
             self.active_tab_mut().needs_rerender = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -1532,8 +1595,7 @@ impl ApplicationHandler for App {
                     }
                 };
                 if let Some(doc) = self.active_tab_mut().doc.as_mut() {
-                    let hover = doc.get_hover_node_id().unwrap_or(Default::default());
-                    doc.scroll_node_by(hover, dy, 0.0);
+                    scroll_hovered(doc, dy);
                     self.active_tab_mut().needs_rerender = true;
                     if let Some(w) = &self.window {
                         w.request_redraw();
@@ -1720,16 +1782,16 @@ impl ApplicationHandler for App {
                         }
                         // Page navigation / scrolling keys (browser-standard).
                         Key::Named(NamedKey::PageDown) => {
-                            self.scroll_viewport(false, true);
+                            self.scroll_viewport(false);
                             return;
                         }
                         Key::Named(NamedKey::PageUp) => {
-                            self.scroll_viewport(true, true);
+                            self.scroll_viewport(true);
                             return;
                         }
                         Key::Character(c) if c.as_str() == " " && !self.chrome.address_focused => {
                             // Space scrolls down a page (Shift+Space up).
-                            self.scroll_viewport(self.modifiers.shift_key(), true);
+                            self.scroll_viewport(self.modifiers.shift_key());
                             return;
                         }
                         Key::Named(NamedKey::Home) => {
