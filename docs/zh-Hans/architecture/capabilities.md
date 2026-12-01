@@ -8,9 +8,10 @@
 
 | 状态 | 含义 | 示例 |
 |---|---|---|
-| **works** | 已实现，并且在引擎所处理的场景中符合标准的规定。 | HTML 解析、CSS 级联与布局、树变更、事件 |
+| **works** | 已实现，并且在引擎所处理的场景中符合标准的规定。 | HTML 解析、CSS 级联与布局、树变更 |
 | **partial** | 已实现，但覆盖范围比标准更窄。 | 只认单一简单选择器的 `querySelector` |
 | **stub** | 在脚本中存在，使页面不至于抛错，但它并不做标准规定的事。这些都被排上了移除日程：目标是“除非注册了宿主 provider，否则缺失”。 | `fetch`、`WebSocket`、`localStorage` |
+| **broken** | 在脚本中存在，但以该行所述的方式出错——既不是标准 API 的桩，也未排上移除日程。 | 对已在文档中的元素写 `className` / `classList`、`el.id = …` |
 | **absent** | 完全未定义；脚本得到的是 `ReferenceError`。 | `XMLHttpRequest`、`Worker`、`URL` |
 | **provider**（计划中） | 引擎只定义一个 trait；由应用注册实现，只有在那之后脚本才能看到该 API。 | 网络、存储、设备访问 |
 | **never** | 在任何状态下都不会在引擎中实现。应用改为编写原生代码。 | Service Workers、WebRTC、WebGL / WebGPU、Web Bluetooth / WebUSB、厂商私有接口 |
@@ -38,9 +39,9 @@
 | 文档查询 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 能识别单个 `#id`、`.class`、标签名或 `*`。复合选择器与组合器匹配不到任何东西。 |
 | 树变更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改动会到达渲染后的树。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对已在文档中的元素设置 `class` 或 `id`，渲染树上会在旧属性旁追加第二个属性而不是替换；读取返回哪个值取决于读取方式以及脚本此后是否重绑过。`removeAttribute` 不起作用。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 对已在文档中的元素，这次写入连脚本自己的后续读取都看不见，也从不改变渲染结果。对新建元素，在 `appendChild` 之前设置的 `className` 会丢失；在 `appendChild` 之后设置则能到达树。 |
-| | 对已在文档中的元素执行 `el.id = …` | broken | 同一段脚本运行内，查找跟随新值。重绑之后，id 索引从树重建，而旧的 `id` 属性仍排在前面，于是旧值重新生效；树上两个属性并存。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对已在文档中的元素，`setAttribute('class', …)` 会让渲染树同时保留旧属性与第二个属性；不同的读取对「当前值」给出不同答案，重绑后答案还会改变。`removeAttribute` 不起作用。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 这次写入只落在脚本的句柄对象上：经同一个句柄读回新值，经新的查找或重绑后读回旧值，渲染树毫无变化。对新建元素，在 `appendChild` 之前设置的 `className` 会丢失；在 `appendChild` 之后设置则能到达树。 |
+| | 对已在文档中的元素执行 `el.id = …` | broken | 同一段脚本运行内，查找跟随新值。重绑之后，id 索引从树重建，旧值重新生效。 |
 | 文本 | `textContent`（读与写）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 读取侧会把树序列化；**给 `innerHTML` 赋值什么也不做。** |
 | 样式 | `el.style.cssText`、`setAttribute('style', …)` | works | 不支持 `el.style.color` 这类按属性逐项写入。 |

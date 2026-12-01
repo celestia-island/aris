@@ -9,9 +9,10 @@
 
 | 状態 | 意味 | 例 |
 |---|---|---|
-| **works** | 実装済みで、エンジンが扱うケースにおいて標準の規定どおりに振る舞う。 | HTML パース、CSS カスケードとレイアウト、ツリー変更、イベント |
+| **works** | 実装済みで、エンジンが扱うケースにおいて標準の規定どおりに振る舞う。 | HTML パース、CSS カスケードとレイアウト、ツリー変更 |
 | **partial** | 実装済みだが、標準より狭い範囲に限られる。 | 単一の単純セレクターのみ扱う `querySelector` |
 | **stub** | ページが例外を投げないようスクリプト上に存在するが、標準の規定どおりには動作しない。これらは削除が予定されている。目標は「ホスト provider が登録されていない限り欠落」である。 | `fetch`、`WebSocket`、`localStorage` |
+| **broken** | スクリプト上に存在するが、その行が述べるとおりに誤って動作するもの。標準 API のスタブではなく、削除も予定されていません。 | すでにドキュメントにある要素への `className` / `classList` の書き込み、`el.id = …` |
 | **absent** | まったく定義されていない。スクリプトは `ReferenceError` を受け取る。 | `XMLHttpRequest`、`Worker`、`URL` |
 | **provider**（計画中） | エンジンはトレイトだけを定義し、アプリケーションが実装を登録する。その後になって初めてスクリプトからその API が見える。 | ネットワーク、ストレージ、デバイスアクセス |
 | **never** | いかなる状態でもエンジンには実装されない。アプリケーションが代わりにネイティブコードを書く。 | Service Workers、WebRTC、WebGL / WebGPU、Web Bluetooth / WebUSB、ベンダー独自のインターフェース |
@@ -39,9 +40,9 @@
 | ドキュメントクエリ | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、または `*` を理解する。複合セレクタと結合子は何にもマッチしない。 |
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に `class` や `id` を設定すると、置き換えるのではなく描画されるツリーの古い属性の隣に 2 つ目が追加されます。読み取りがどちらの値を返すかは、読み取りの方法と、その後にスクリプトが再バインドしたかどうかで決まります。`removeAttribute` は何もしません。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | すでにドキュメントにある要素への書き込みは、スクリプト自身のその後の読み取りからも見えず、描画結果を変えることもありません。新しく作成した要素では、`appendChild` の前に設定した `className` は失われ、`appendChild` の後に設定するとツリーに届きます。 |
-| | すでにドキュメントにある要素に対する `el.id = …` | broken | 同じスクリプト実行の中では検索は新しい値に従います。再バインドの後は id インデックスがツリーから再構築され、古い `id` 属性がまだ先頭にあるため、古い値が再び見つかります。ツリーには両方の属性が残ります。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に対する `setAttribute('class', …)` は、描画されるツリーに古い属性と 2 つ目の属性を残します。読み取りどうしで「現在の値」の答えが食い違い、再バインドの後には答えが変わります。`removeAttribute` は何もしません。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | この書き込みはスクリプトのハンドルオブジェクトにとどまります。同じハンドルから読むと新しい値、新しく検索したハンドルや再バインドの後から読むと古い値が返り、描画されるツリーには何も届きません。新しく作成した要素では、`appendChild` の前に設定した `className` は失われ、`appendChild` の後に設定するとツリーに届きます。 |
+| | すでにドキュメントにある要素に対する `el.id = …` | broken | 同じスクリプト実行の中では検索は新しい値に従います。再バインドの後は id インデックスがツリーから再構築され、古い値が再び見つかります。 |
 | テキスト | `textContent`（読み取りと書き込み）、`Text` と `Comment` 上の `CharacterData` メソッド | works | |
 | | `innerHTML`、`outerHTML` | partial | 読み取り側はツリーをシリアライズする。**`innerHTML` への代入は何もしない。** |
 | スタイル | `el.style.cssText`、`setAttribute('style', …)` | works | `el.style.color` のようなプロパティ単位の書き込みはサポートされていない。 |

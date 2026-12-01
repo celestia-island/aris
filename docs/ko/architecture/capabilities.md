@@ -9,9 +9,10 @@
 
 | 상태 | 의미 | 예시 |
 |---|---|---|
-| **works** | 구현되어 있으며, 엔진이 다루는 경우에 대해 표준이 규정한 대로 동작합니다. | HTML 파싱, CSS 캐스케이드와 레이아웃, 트리 변형, 이벤트 |
+| **works** | 구현되어 있으며, 엔진이 다루는 경우에 대해 표준이 규정한 대로 동작합니다. | HTML 파싱, CSS 캐스케이드와 레이아웃, 트리 변형 |
 | **partial** | 구현되어 있지만 표준보다 좁은 범위에 그칩니다. | 단일 단순 선택자만 다루는 `querySelector` |
 | **stub** | 페이지가 예외를 던지지 않도록 스크립트에 존재하지만, 표준이 규정한 일을 하지 않습니다. 이것들은 제거가 예정되어 있습니다. 목표는 "호스트 provider가 등록되지 않는 한 존재하지 않음"입니다. | `fetch`, `WebSocket`, `localStorage` |
+| **broken** | 스크립트에 존재하지만 해당 행이 설명하는 대로 잘못 동작합니다. 표준 API의 스텁도 아니고 제거 예정도 아닙니다. | 이미 문서에 있는 요소에 대한 `className` / `classList` 쓰기, `el.id = …` |
 | **absent** | 아예 정의되어 있지 않습니다. 스크립트는 `ReferenceError`를 받습니다. | `XMLHttpRequest`, `Worker`, `URL` |
 | **provider**(계획됨) | 엔진은 트레이트만 정의하고, 애플리케이션이 구현을 등록하며, 그 뒤에야 스크립트가 그 API를 봅니다. | 네트워킹, 스토리지, 기기 접근 |
 | **never** | 어떤 상태로도 엔진에 구현되지 않습니다. 애플리케이션이 대신 네이티브 코드를 작성합니다. | Service Workers, WebRTC, WebGL / WebGPU, Web Bluetooth / WebUSB, 벤더 전용 인터페이스 |
@@ -39,9 +40,9 @@
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
-| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `class`나 `id`를 설정하면 교체하는 대신 렌더링되는 트리의 이전 속성 옆에 두 번째 속성이 추가됩니다. 읽기가 어느 값을 반환하는지는 읽는 방법과 그 뒤에 스크립트가 다시 바인딩했는지에 따라 달라집니다. `removeAttribute`는 아무 효과가 없습니다. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이미 문서에 있는 요소에 대한 쓰기는 스크립트 자신의 이후 읽기에도 보이지 않으며 렌더링 결과를 바꾸지 않습니다. 새로 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라지고, `appendChild` 후에 설정하면 트리에 반영됩니다. |
-| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 다시 바인딩한 뒤에는 id 인덱스가 트리에서 다시 만들어지는데 이전 `id` 속성이 여전히 앞에 있어 이전 값이 다시 조회됩니다. 트리에는 두 속성이 모두 남습니다. |
+| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `setAttribute('class', …)`를 쓰면 렌더링되는 트리에 이전 속성과 두 번째 속성이 함께 남습니다. 읽기마다 '현재 값'에 대한 답이 서로 다르고, 다시 바인딩한 뒤에는 답이 바뀝니다. `removeAttribute`는 아무 효과가 없습니다. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이 쓰기는 스크립트의 핸들 객체에만 남습니다. 같은 핸들로 읽으면 새 값, 새로 조회한 핸들이나 다시 바인딩한 뒤에 읽으면 이전 값이 반환되며 렌더링되는 트리에는 아무것도 반영되지 않습니다. 새로 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라지고, `appendChild` 후에 설정하면 트리에 반영됩니다. |
+| | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 다시 바인딩한 뒤에는 id 인덱스가 트리에서 다시 만들어지며 이전 값이 다시 조회됩니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
 | 스타일 | `el.style.cssText`, `setAttribute('style', …)` | works | `el.style.color` 같은 속성 단위 쓰기는 지원되지 않습니다. |
