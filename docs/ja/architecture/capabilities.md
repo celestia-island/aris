@@ -87,7 +87,7 @@ HTTP(S) と `file://` の読み込み、テキスト入力、ページ内検索�
   ない。何がパースされるかは、stylo の servo ビルド（Blitz のクレートとして提供される）が受け付け
   るものと同じである。
 - **そのビルドに含まれないレガシー機能**：quirks モード、旧来の `-webkit-box` flexbox モデル、
-  `-webkit-line-clamp`、`@-webkit-keyframes`、`-webkit-text-size-adjust`、
+  `-webkit-line-clamp`、`-webkit-text-size-adjust`、
   `-webkit-font-smoothing`、旧来の `image-rendering` 値。これらに依存するページはそのスタイルを
   失う——これは設計によるものである。
 - **今もパースされるベンダープレフィックス付きエイリアス**：stylo の servo ビルドは一連のエイリアス

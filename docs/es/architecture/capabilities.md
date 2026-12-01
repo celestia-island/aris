@@ -76,7 +76,7 @@ Los scripts se ejecutan en Boa contra un puente DOM escrito a mano: los objetos 
 ## Compatibilidad CSS
 
 - **Decidida en upstream.** ARIS no añade ninguna capa de compatibilidad propia — ni manejo de prefijos, ni modo quirks. Lo que se analiza es lo que la compilación servo de stylo, tal como se entrega mediante los crates de Blitz, acepta.
-- **Características heredadas que no están en esa compilación**: el modo quirks; el antiguo modelo flexbox `-webkit-box`; `-webkit-line-clamp`; `@-webkit-keyframes`; `-webkit-text-size-adjust`; `-webkit-font-smoothing`; los antiguos valores de `image-rendering`. Una página que depende de ellas pierde ese estilo — por diseño.
+- **Características heredadas que no están en esa compilación**: el modo quirks; el antiguo modelo flexbox `-webkit-box`; `-webkit-line-clamp`; `-webkit-text-size-adjust`; `-webkit-font-smoothing`; los antiguos valores de `image-rendering`. Una página que depende de ellas pierde ese estilo — por diseño.
 - **Alias con prefijo de fabricante que todavía se analizan**: la compilación servo de stylo lleva un conjunto de alias (`-webkit-*`, `-moz-*`, y unos pocos nombres antiguos sin prefijo como `word-wrap`). Cada alias comparte su preferencia con la propiedad estándar, así que ambos no pueden desactivarse por separado, y ARIS no finge que los alias estén ausentes. No dependas de ellos: son asunto de upstream y pueden desaparecer con una actualización de upstream.
 
 ## Verificado por una comprobación

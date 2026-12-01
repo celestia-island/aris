@@ -87,7 +87,7 @@ reports the failure back to the document.
   quirks mode. What parses is what stylo's servo build, as shipped through the Blitz crates,
   accepts.
 - **Legacy features that are not in that build**: quirks mode; the old `-webkit-box` flexbox
-  model; `-webkit-line-clamp`; `@-webkit-keyframes`; `-webkit-text-size-adjust`;
+  model; `-webkit-line-clamp`; `-webkit-text-size-adjust`;
   `-webkit-font-smoothing`; the old `image-rendering` values. A page that relies on them loses
   that styling — by design.
 - **Vendor-prefixed aliases that still parse**: stylo's servo build carries a set of aliases

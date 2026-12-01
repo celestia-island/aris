@@ -76,7 +76,7 @@ Les scripts s'exécutent dans Boa face à une passerelle DOM écrite à la main 
 ## Compatibilité CSS
 
 - **Décidée en amont.** ARIS n'ajoute aucune couche de compatibilité propre — pas de gestion des préfixes, pas de mode quirks. Ce qui s'analyse est ce que la build servo de stylo, telle que livrée via les crates Blitz, accepte.
-- **Fonctionnalités héritées absentes de cette build** : le mode quirks ; l'ancien modèle flexbox `-webkit-box` ; `-webkit-line-clamp` ; `@-webkit-keyframes` ; `-webkit-text-size-adjust` ; `-webkit-font-smoothing` ; les anciennes valeurs de `image-rendering`. Une page qui s'appuie dessus perd ce style — par conception.
+- **Fonctionnalités héritées absentes de cette build** : le mode quirks ; l'ancien modèle flexbox `-webkit-box` ; `-webkit-line-clamp` ; `-webkit-text-size-adjust` ; `-webkit-font-smoothing` ; les anciennes valeurs de `image-rendering`. Une page qui s'appuie dessus perd ce style — par conception.
 - **Alias préfixés par le fournisseur qui s'analysent encore** : la build servo de stylo porte un ensemble d'alias (`-webkit-*`, `-moz-*`, et quelques anciens noms non préfixés comme `word-wrap`). Chaque alias partage sa préférence avec la propriété standard, si bien que les deux ne peuvent pas être désactivés séparément, et ARIS ne prétend pas que les alias sont absents. Ne vous y fiez pas : ils relèvent de l'amont et peuvent disparaître avec une mise à jour en amont.
 
 ## Vérifié par un contrôle

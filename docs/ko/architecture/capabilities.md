@@ -87,7 +87,7 @@ HTTP(S)와 `file://` 로딩, 텍스트 입력, 페이지 내 찾기, 확대/축�
   quirks 모드도 없습니다. 무엇이 파싱되는지는 Blitz 크레이트로 배포되는 stylo의 servo 빌드가
   받아들이는 것과 같습니다.
 - **그 빌드에 없는 레거시 기능**: quirks 모드, 옛 `-webkit-box` flexbox 모델,
-  `-webkit-line-clamp`, `@-webkit-keyframes`, `-webkit-text-size-adjust`,
+  `-webkit-line-clamp`, `-webkit-text-size-adjust`,
   `-webkit-font-smoothing`, 옛 `image-rendering` 값. 이것들에 의존하는 페이지는 그 스타일을
   잃습니다 — 설계상 그렇습니다.
 - **지금도 파싱되는 벤더 프리픽스 별칭**: stylo의 servo 빌드는 일련의 별칭(`-webkit-*`,

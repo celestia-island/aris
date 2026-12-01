@@ -84,7 +84,7 @@
 - **由上游決定。** ARIS 不添加自己的任何相容層——沒有前綴處理，沒有怪異模式。能解析什麼，就
   是 stylo 的 servo 建置（經 Blitz 的 crate 發佈）接受什麼。
 - **不在該建置中的遺留特性**：怪異模式；舊的 `-webkit-box` flexbox 模型；`-webkit-line-clamp`；
-  `@-webkit-keyframes`；`-webkit-text-size-adjust`；`-webkit-font-smoothing`；舊的
+  `-webkit-text-size-adjust`；`-webkit-font-smoothing`；舊的
   `image-rendering` 取值。依賴它們的頁面會失去那部分樣式——這是設計使然。
 - **仍能解析的廠商前綴別名**：stylo 的 servo 建置攜帶一組別名（`-webkit-*`、`-moz-*`，以及
   少數無前綴的舊名稱如 `word-wrap`）。每個別名與對應的標準屬性共享其偏好設定，因此兩者無法
