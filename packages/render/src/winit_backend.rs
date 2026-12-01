@@ -1173,18 +1173,13 @@ impl App {
         }
     }
 
-    /// Scroll the document viewport by one page (or a fraction for Space).
-    /// `up` reverses direction; `page` = true scrolls a viewport height, false
-    /// a third (used for Space without Shift).
-    fn scroll_viewport(&mut self, up: bool, page: bool) {
-        let dy = if page {
-            let vh = self.phys_size.1 as f64 / self.scale_factor - CHROME_HEIGHT_CSS as f64;
-            if up { vh } else { -vh }
-        } else if up {
-            120.0
-        } else {
-            -120.0
-        };
+    /// Scroll the document viewport by one page height; `up` reverses the
+    /// direction. Every caller passes `page = true` (Space included), so the
+    /// `false` branch — a third of a page, intended for Space without Shift —
+    /// is dead, and Space has scrolled a full page on this branch.
+    fn scroll_viewport(&mut self, up: bool) {
+        let vh = self.phys_size.1 as f64 / self.scale_factor - CHROME_HEIGHT_CSS as f64;
+        let dy = if up { vh } else { -vh };
         if let Some(doc) = self.active_tab_mut().doc.as_mut() {
             scroll_hovered(doc, dy);
             self.active_tab_mut().needs_rerender = true;
@@ -1786,16 +1781,16 @@ impl ApplicationHandler for App {
                         }
                         // Page navigation / scrolling keys (browser-standard).
                         Key::Named(NamedKey::PageDown) => {
-                            self.scroll_viewport(false, true);
+                            self.scroll_viewport(false);
                             return;
                         }
                         Key::Named(NamedKey::PageUp) => {
-                            self.scroll_viewport(true, true);
+                            self.scroll_viewport(true);
                             return;
                         }
                         Key::Character(c) if c.as_str() == " " && !self.chrome.address_focused => {
                             // Space scrolls down a page (Shift+Space up).
-                            self.scroll_viewport(self.modifiers.shift_key(), true);
+                            self.scroll_viewport(self.modifiers.shift_key());
                             return;
                         }
                         Key::Named(NamedKey::Home) => {
