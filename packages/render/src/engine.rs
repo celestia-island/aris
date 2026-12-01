@@ -57,6 +57,9 @@ pub struct EngineDocument {
     doc: HtmlDocument,
     viewport: Viewport,
     needs_redraw: bool,
+    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
+    /// and an error page was substituted for it (see [`crate::depth_guard`]).
+    too_deep: Option<usize>,
     #[cfg(feature = "js")]
     js: Option<JsRuntime>,
 }
@@ -100,6 +103,16 @@ impl EngineDocument {
         if let Some(sheet) = ua_stylesheet {
             doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(&sheet));
         }
+        // Depth guard BEFORE resolve/bind: past the bound the taffy
+        // block-layout recursion inside `resolve` overflows the stack — a
+        // process kill, not a recoverable failure (see `crate::depth_guard`
+        // for the measured thresholds). Substitute an error page; the
+        // rejected document's drop is a flat arena walk and stays safe.
+        let mut too_deep: Option<usize> = None;
+        if let Some(depth) = crate::depth_guard::over_depth_bound(&doc) {
+            too_deep = Some(depth);
+            doc = too_deep_error_page(depth, crate::depth_guard::max_dom_depth());
+        }
         doc.resolve(0.0);
 
         #[cfg(feature = "js")]
@@ -116,9 +129,16 @@ impl EngineDocument {
             doc,
             viewport,
             needs_redraw: true,
+            too_deep,
             #[cfg(feature = "js")]
             js,
         }
+    }
+
+    /// `Some(depth)` when the requested HTML exceeded the nesting-depth bound
+    /// and an error page was substituted (see [`crate::depth_guard`]).
+    pub fn too_deep(&self) -> Option<usize> {
+        self.too_deep
     }
 
     /// Report a pointer event at CSS-pixel coordinates. `Down` dispatches
@@ -311,4 +331,26 @@ fn ssr_pre_pass(html: &str) -> String {
         return html.replace("</body>", &format!("{}\n</body>", body));
     }
     html.to_string()
+}
+
+/// The substitute document shown when a load breaches the nesting-depth bound
+/// (`crate::depth_guard`). Deliberately shallow — it must pass the same guard.
+#[cfg(feature = "render")]
+fn too_deep_error_page(depth: usize, max: usize) -> HtmlDocument {
+    let config = DocumentConfig {
+        font_ctx: Some(crate::new_embedded_font_context()),
+        ..Default::default()
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>\
+         body {{ margin: 2rem; font-family: sans-serif; }}\
+         h1 {{ font-size: 1.4rem; }}\
+         </style></head><body>\
+         <h1>Page not rendered: too deeply nested</h1>\
+         <p>This document nests elements {depth} levels deep; the supported \
+         maximum is {max}. Rendering deeper trees overflows the layout \
+         engine's stack, so the document was rejected before layout.</p>\
+         </body></html>"
+    );
+    HtmlDocument::from_html(&html, config)
 }

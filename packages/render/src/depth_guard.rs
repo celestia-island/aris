@@ -1,0 +1,116 @@
+//! Load-time DOM-depth guard.
+//!
+//! WHY: both the upstream layout pass and aris's own JS bind walk recurse once
+//! per nesting level, and the first of them to overflow is blitz-dom/taffy's
+//! block-layout recursion inside `BaseDocument::resolve` — measured (spike
+//! `spike-deepdom-locate`, #198 R3) to hit the 8 MiB main-thread stack at
+//! nesting depth ~2875 in release and ~700 in dev, with the three-frame cycle
+//! `taffy::compute::block::compute_inner → compute_block_layout →
+//! blitz_dom::LayoutPassState::compute_child_layout_internal`. Parse
+//! (html5ever, iterative) and document drop (flat arena) survive ≥16000.
+//!
+//! A depth-D document therefore cannot be laid out safely, and a stack
+//! overflow kills the whole process — there is no recoverable failure. This
+//! module measures the tree's maximum root-to-leaf depth ITERATIVELY (the one
+//! walk that must stay stack-safe is the guard itself) and every load funnel
+//! consults it before the first `resolve`/bind. Over the bound the host gets
+//! an explicit error (or an error page) instead of a dead process.
+//!
+//! The default bound (512) sits below the smallest measured overflow
+//! threshold (dev, ~700) with margin, and far above any page depth seen in
+//! practice. `ARIS_MAX_DOM_DEPTH` overrides it (clamped 64..=2048; 2048 is
+//! still below the release threshold with margin).
+
+/// Iterative max root-to-leaf node depth of the document's node arena.
+///
+/// The document node counts as level 1; each child edge adds one. For the
+/// spike fixture (`<body>` > N nested `<div>` > text leaf) this is N + 4
+/// (document > html > body > N divs > text).
+pub fn dom_depth(doc: &blitz_dom::BaseDocument) -> usize {
+    let mut max = 0usize;
+    // Explicit stack: this walk must not itself overflow on the trees it is
+    // measuring, so no recursion here, deliberately.
+    let mut stack = vec![(doc.root_node().id, 1usize)];
+    while let Some((node_id, depth)) = stack.pop() {
+        if depth > max {
+            max = depth;
+        }
+        if let Some(node) = doc.get_node(node_id) {
+            for &child in node.children.iter() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    max
+}
+
+/// The configured maximum nesting depth (const default, env-overridable).
+pub fn max_dom_depth() -> usize {
+    const DEFAULT_MAX_DOM_DEPTH: usize = 512;
+    match std::env::var("ARIS_MAX_DOM_DEPTH") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map(|v| v.clamp(64, 2048))
+            .unwrap_or(DEFAULT_MAX_DOM_DEPTH),
+        Err(_) => DEFAULT_MAX_DOM_DEPTH,
+    }
+}
+
+/// `Some(depth)` when the document exceeds the configured bound, `None` when
+/// it is safe to hand to `resolve`/bind. Call this after parse and BEFORE the
+/// first `resolve` — everything downstream of the guard (layout recursion,
+/// JS populate walk) recurses per level and crashes the process past the
+/// thresholds above.
+pub fn over_depth_bound(doc: &blitz_dom::BaseDocument) -> Option<usize> {
+    let depth = dom_depth(doc);
+    (depth > max_dom_depth()).then_some(depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn chain_doc(depth: usize) -> HtmlDocument {
+        let mut html = String::from("<!DOCTYPE html><html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("leaf");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        HtmlDocument::from_html(&html, DocumentConfig::default())
+    }
+
+    #[test]
+    fn dom_depth_counts_a_shallow_chain_exactly() {
+        // document(1) > html(2) > body(3) > div..div(3+6=9) > text(10)
+        let doc = chain_doc(6);
+        assert_eq!(dom_depth(&doc), 10);
+    }
+
+    #[test]
+    fn dom_depth_is_iterative_and_survives_far_past_the_bound() {
+        // 20000 nested divs: the guard itself must not overflow where the
+        // layout pass would (measured dev crash at ~700).
+        let doc = chain_doc(20000);
+        assert_eq!(dom_depth(&doc), 20004);
+    }
+
+    #[test]
+    fn over_depth_bound_flags_just_past_the_default_bound() {
+        let doc = chain_doc(600); // depth 604 > 512
+        let flagged = over_depth_bound(&doc);
+        assert_eq!(flagged, Some(604));
+    }
+
+    #[test]
+    fn over_depth_bound_passes_a_realistic_page() {
+        let doc = chain_doc(100); // depth 103 ≤ 512
+        assert_eq!(over_depth_bound(&doc), None);
+    }
+}

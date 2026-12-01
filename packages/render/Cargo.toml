@@ -133,6 +133,11 @@ path = "src/bin/spike_probe.rs"
 required-features = ["winit", "js"]
 
 [[bin]]
+name = "spike_depthprobe"
+path = "src/bin/spike_depthprobe.rs"
+required-features = ["winit", "js"]
+
+[[bin]]
 name = "conformance_test"
 path = "src/bin/conformance_test.rs"
 required-features = ["winit", "js"]

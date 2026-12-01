@@ -535,6 +535,37 @@ impl App {
         doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(
             "html,body{max-width:100vw;overflow-x:hidden;}",
         ));
+        // Depth guard BEFORE resolve/bind: past the bound the taffy
+        // block-layout recursion inside `resolve` overflows the stack and
+        // kills the whole browser process (see `crate::depth_guard` for the
+        // measured thresholds). Swap in a shallow error page instead; the
+        // rejected document's drop is a flat arena walk and stays safe.
+        if let Some(depth) = crate::depth_guard::over_depth_bound(&doc) {
+            tracing::warn!(
+                "[winit] page rejected: nesting depth {depth} exceeds the supported maximum {}",
+                crate::depth_guard::max_dom_depth()
+            );
+            let err_config = blitz_dom::DocumentConfig {
+                font_ctx: Some(crate::new_embedded_font_context()),
+                ..Default::default()
+            };
+            doc = HtmlDocument::from_html(
+                &format!(
+                    "<!DOCTYPE html><html><head><style>\
+                     body {{ margin: 2rem; font-family: sans-serif; }}\
+                     h1 {{ font-size: 1.4rem; }}\
+                     </style></head><body>\
+                     <h1>Page not rendered: too deeply nested</h1>\
+                     <p>This document nests elements {depth} levels deep; the \
+                     supported maximum is {}. Rendering deeper trees overflows \
+                     the layout engine's stack, so the document was rejected \
+                     before layout.</p>\
+                     </body></html>",
+                    crate::depth_guard::max_dom_depth()
+                ),
+                err_config,
+            );
+        }
         doc.resolve(0.0);
 
         // With the `js` feature, run inline <script> blocks through the

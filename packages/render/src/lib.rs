@@ -24,6 +24,11 @@ pub mod js_runtime;
 #[cfg(feature = "render")]
 pub mod engine;
 
+/// Load-time DOM-depth guard (see module docs for the measured crash
+/// thresholds it exists for).
+#[cfg(feature = "render")]
+pub mod depth_guard;
+
 #[cfg(feature = "js")]
 pub mod canvas;
 
@@ -247,6 +252,19 @@ pub fn render_html(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
     }))
     .unwrap_or(None);
 
+    // Depth guard BEFORE resolve: past the bound the layout pass overflows
+    // the stack, which is a process kill — catch_unwind below cannot catch
+    // it (see depth_guard module docs for the measured thresholds).
+    if let Some(doc) = doc.as_ref()
+        && let Some(depth) = depth_guard::over_depth_bound(doc)
+    {
+        let max = depth_guard::max_dom_depth();
+        anyhow::bail!(
+            "document rejected: nesting depth {depth} exceeds the supported maximum {max} \
+             (deeper trees overflow the stack during layout; adjust with ARIS_MAX_DOM_DEPTH)"
+        );
+    }
+
     // Resolve styles (Stylo CSS cascade) and compute layout (Taffy).
     // On kei, this triggers fontique/skrifa font metrics init which NULL-derefs.
     // Skip resolve and paint with raw DOM (no CSS cascade, no font metrics).
@@ -350,6 +368,16 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
     };
 
     let mut doc = HtmlDocument::from_html(html, doc_config);
+    // Depth guard BEFORE resolve: past the bound the taffy block-layout
+    // recursion inside resolve overflows the stack (process kill; see
+    // depth_guard module docs). Refuse with an explicit error instead.
+    if let Some(depth) = depth_guard::over_depth_bound(&doc) {
+        let max = depth_guard::max_dom_depth();
+        anyhow::bail!(
+            "document rejected: nesting depth {depth} exceeds the supported maximum {max} \
+             (deeper trees overflow the stack during layout; adjust with ARIS_MAX_DOM_DEPTH)"
+        );
+    }
     doc.resolve(0.0);
 
     let mut frame = Frame::new(width, height);
