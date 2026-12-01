@@ -33,8 +33,7 @@ Ce n'est **pas un navigateur généraliste** et il ne cherche pas à en remplace
 
 - Le modèle d'application de première classe est le **composant WASM**. HTML et JavaScript ne sont qu'une passerelle optionnelle (la fonctionnalité `js`), pas le produit.
 - Les capacités périphériques du navigateur — Web Bluetooth / WebUSB, Service Workers, la 3D accélérée par le matériel, les interfaces privées d'un fournisseur ou non standard — ne sont **pas implémentées par le moteur**. Une application écrit du code natif pour celles-ci, ou enregistre un fournisseur d'hôte auprès du moteur (le registre de fournisseurs est prévu ; en attendant, ces API sont simplement absentes côté script).
-- Seule la surface moderne et standard est visée : pas de mode quirks, pas d'interfaces héritées. La compatibilité CSS est celle que fournit la build servo de stylo en amont — voir
-  [Compatibilité CSS](./architecture/capabilities.md).
+- Seule la surface moderne et standard est visée : pas de mode quirks, aucune interface héritée ajoutée ici. Ce que le build actuel transporte réellement — y compris les alias de fournisseur que le build servo de stylo embarque — est listé sur la [surface de capacités](./architecture/capabilities.md) plutôt que modifié ici.
 
 ## La relation avec Servo
 

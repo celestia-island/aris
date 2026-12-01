@@ -33,8 +33,7 @@ ARIS convierte HTML y CSS en píxeles en Rust puro, y se está moldeando como el
 
 - El modelo de aplicación de primera clase es el **componente WASM**. HTML y JavaScript son un puente opcional (la característica `js`), no el producto.
 - Las capacidades periféricas del navegador — Web Bluetooth / WebUSB, Service Workers, 3D acelerado por hardware, interfaces privadas de un fabricante o no estándar — **no están implementadas por el motor**. Una aplicación escribe código nativo para ellas, o registra un proveedor de anfitrión en el motor (el registro de proveedores está previsto; hasta que exista, esas API simplemente están ausentes en el script).
-- Solo se apunta a la superficie moderna y estándar: sin modo quirks, sin interfaces heredadas. La compatibilidad CSS es la que trae la compilación servo de stylo en upstream — véase
-  [Compatibilidad CSS](./architecture/capabilities.md).
+- Solo se apunta a la superficie moderna y estándar: sin modo quirks, sin interfaces heredadas añadidas aquí. Lo que el build actual lleva realmente — incluidos los alias de fabricante que el build servo de stylo incluye — se enumera en la [superficie de capacidades](./architecture/capabilities.md) en lugar de cambiarse aquí.
 
 ## La relación con Servo
 

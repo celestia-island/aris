@@ -56,8 +56,8 @@ frame.save_ppm("out.ppm")?;
 ```
 
 This is a one-shot renderer: it returns an RGBA buffer and keeps no document. `render_html` is a
-kei-compatibility path — if the renderer panics it returns a placeholder frame instead of an
-error. There is no long-lived document handle and no API to inject input yet.
+kei-compatibility path: if parsing or layout panics it returns a placeholder frame
+instead of an error; a panic later, in painting, aborts the process. There is no long-lived document handle and no API to inject input yet.
 
 ### Demo browser (`aris_browser`)
 

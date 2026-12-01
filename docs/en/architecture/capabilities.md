@@ -3,7 +3,7 @@
 Which web capabilities the engine implements today, which ones it only fakes, and which ones it
 will never carry. Every row describes the current `master` and can be checked against the source.
 The page is maintained by hand and the script bridge changes daily: when a row and the code
-disagree, the code wins — please open an issue with the command that shows it. The script-bridge rows were last checked against `master` at `906798f` (2026-12-01), with every read inside the same script run.
+disagree, the code wins — please open an issue with the command that shows it. The script-bridge rows were last checked against `master` at `906798f` (2026-12-01), with reads taken inside the same script run and again after a re-bind.
 
 ## Policy
 
@@ -40,8 +40,8 @@ changes are replayed onto it. That mirror is where the gaps below come from.
 | Document queries | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | Understands a single `#id`, `.class`, tag name or `*`. Compound selectors and combinators match nothing. |
 | Tree mutation | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | Changes reach the rendered tree. |
-| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | On an element already in the document, `setAttribute('class', …)` leaves the rendered tree with the old attribute and a second one; reads disagree with each other about which value is current, and change their answer after a re-bind. `removeAttribute` leaves the attribute in place. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write stays on the script's handle object: read through the same handle it returns the new value, through a fresh lookup or after a re-bind the old one, and nothing reaches the rendered tree. On a freshly created element, a `className` set before `appendChild` is lost; set after `appendChild` it reaches the tree. |
+| Attributes | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | On an element already in the document, `setAttribute('class', …)` leaves the old attribute in the rendered tree and adds a second one next to it; reads disagree with each other about which value is current, and change their answer after a re-bind. `removeAttribute` removes nothing from the tree — the handle used reports it gone, every other read still finds it. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | The write stays on the script's handle object: read through the same handle it returns the new value, through a fresh lookup or after a re-bind the old one, and nothing reaches the rendered tree. On a freshly created element `className` is lost whether it is set before or after `appendChild`; `setAttribute('class', …)` after `appendChild` reaches the tree. |
 | | `el.id = …` on an element already in the document | broken | Lookups follow the new value within the same script run. After a re-bind the id index is rebuilt from the tree and the old value resolves again. |
 | Text | `textContent` (read and write), `CharacterData` methods on `Text` and `Comment` | works | |
 | | `innerHTML`, `outerHTML` | partial | Read side serialises the tree; **assigning to `innerHTML` does nothing.** |
@@ -99,4 +99,4 @@ reports the failure back to the document.
 
 ## Enforced by a check
 
-`scripts/check_capabilities.py` fails when the engine sources contain a vendor-prefixed JS identifier (any `webkit` / `moz` / `ms` prefix followed by a capital letter, capitalised legacy forms, the `oCancel` family, `attachEvent`) or a vendor CSS prefix token (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`), expose a feature, optional dependency or module whose name is on the script's `NEVER` list (the `never` examples above plus Payment Request), or install more stubs of a standard API than its `STUB_DEBT` table records — that table may only shrink. The command runs its own selftest first and is run by CI and by `tests/run_all.py`.
+`scripts/check_capabilities.py` fails when the engine sources contain a vendor-prefixed JS identifier (any `webkit` / `moz` / `ms` prefix followed by a capital letter, capitalised legacy forms, the `oCancel` family, `attachEvent`) or a vendor CSS prefix token (`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`). It also fails when a manifest exposes a feature, optional dependency or module whose name is on the script's `NEVER` list (the `never` examples above plus Payment Request), or when a standard API has more stub install sites than its `STUB_DEBT` table records — that table may only shrink. The command runs its own selftest first and is run by CI and by `tests/run_all.py`.

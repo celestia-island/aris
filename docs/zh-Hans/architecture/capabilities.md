@@ -2,7 +2,7 @@
 
 引擎如今实现了哪些 Web 能力、哪些只是伪造的、哪些则永远不会承载。每一行都描述当前的
 `master`，并且可以对着源码核对。本页由人工维护，而脚本桥接每天都在变化：当某一行与代码
-不一致时，以代码为准——请开一个 issue，附上能显示该问题的命令。 脚本桥各行最近一次核对的是 `master` 的 `906798f`（2026-12-01），所有读取都在同一段脚本运行内完成。
+不一致时，以代码为准——请开一个 issue，附上能显示该问题的命令。 脚本桥各行最近一次核对的是 `master` 的 `906798f`（2026-12-01），读取在同一段脚本运行内进行，并在重绑后再进行一次。
 
 ## 策略
 
@@ -39,8 +39,8 @@
 | 文档查询 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 能识别单个 `#id`、`.class`、标签名或 `*`。复合选择器与组合器匹配不到任何东西。 |
 | 树变更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改动会到达渲染后的树。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对已在文档中的元素，`setAttribute('class', …)` 会让渲染树同时保留旧属性与第二个属性；不同的读取对「当前值」给出不同答案，重绑后答案还会改变。`removeAttribute` 不起作用。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 这次写入只落在脚本的句柄对象上：经同一个句柄读回新值，经新的查找或重绑后读回旧值，渲染树毫无变化。对新建元素，在 `appendChild` 之前设置的 `className` 会丢失；在 `appendChild` 之后设置则能到达树。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 对已在文档中的元素，`setAttribute('class', …)` 会让渲染树保留旧属性并在旁边加上第二个；不同的读取对「当前值」给出不同答案，重绑后答案还会改变。`removeAttribute` 不会从树里删掉任何东西——调用它的那个句柄会报告属性已删，其余读取仍能找到它。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 这次写入只落在脚本的句柄对象上：经同一个句柄读回新值，经新的查找或重绑后读回旧值，渲染树毫无变化。对新建元素，不论在 `appendChild` 之前还是之后设置，`className` 都会丢失；`appendChild` 之后的 `setAttribute('class', …)` 则能到达树。 |
 | | 对已在文档中的元素执行 `el.id = …` | broken | 同一段脚本运行内，查找跟随新值。重绑之后，id 索引从树重建，旧值重新生效。 |
 | 文本 | `textContent`（读与写）、`Text` 和 `Comment` 上的 `CharacterData` 方法 | works | |
 | | `innerHTML`、`outerHTML` | partial | 读取侧会把树序列化；**给 `innerHTML` 赋值什么也不做。** |
@@ -93,4 +93,4 @@
 
 ## 由检查强制执行
 
-当引擎源码中出现带厂商前缀的 JS 标识符（任何后接大写字母的 `webkit` / `moz` / `ms` 前缀、首字母大写的旧式写法、`oCancel` 一族、`attachEvent`）或厂商 CSS 前缀记号（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`），暴露出名称在脚本 `NEVER` 清单上的 feature、可选依赖或模块（即上文 `never` 的例子再加上 Payment Request），或某个标准 API 的桩安装点多于其 `STUB_DEBT` 表所记——该表只许缩小——时，`scripts/check_capabilities.py` 就会失败。该命令先跑自身的自检，并由 CI 和 `tests/run_all.py` 运行。
+当引擎源码中出现带厂商前缀的 JS 标识符（任何后接大写字母的 `webkit` / `moz` / `ms` 前缀、首字母大写的旧式写法、`oCancel` 一族、`attachEvent`）或厂商 CSS 前缀记号（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`）时，`scripts/check_capabilities.py` 就会失败。当某个清单暴露出名称在脚本 `NEVER` 清单上的 feature、可选依赖或模块（即上文 `never` 的例子再加上 Payment Request），或某个标准 API 的桩安装点多于其 `STUB_DEBT` 表所记——该表只许缩小——时，它同样失败。该命令先跑自身的自检，并由 CI 和 `tests/run_all.py` 运行。

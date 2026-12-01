@@ -36,9 +36,7 @@ ARIS 用纯 Rust 把 HTML 和 CSS 变成像素，并且正在被塑造成**打�
 - 外围的浏览器能力——Web Bluetooth / WebUSB、Service Workers、硬件加速 3D、厂商私有或非标准
   接口——**不由引擎实现**。应用需自行编写原生代码，或向引擎注册宿主 provider（provider
   注册表尚在计划中；在它出现之前，这类 API 在脚本中是干脆缺失的）。
-- 只针对现代的、标准的表面：没有怪异模式（quirks mode），没有遗留接口。CSS 兼容性等同于
-  上游 stylo 的 servo 构建所提供的一切——参见
-  [CSS 兼容性](./architecture/capabilities.md)。
+- 只以现代的、标准的接口面为目标：没有 quirks 模式，也不在这里添加旧接口。当前构建实际带有的东西——包括 stylo 的 servo 构建自带的厂商别名——记录在[能力表面](./architecture/capabilities.md)里，而不是在这里改动。
 
 ## 与 Servo 的关系
 

@@ -3,7 +3,7 @@
 엔진이 오늘 구현하는 웹 기능, 흉내만 내는 기능, 그리고 결코 담지 않을 기능을 정리합니다.
 모든 행은 현재 `master`를 서술하며 소스와 대조해 확인할 수 있습니다. 이 문서는 손으로
 유지되며 스크립트 브리지는 매일 바뀝니다. 행과 코드가 어긋날 때는 코드가 이깁니다 —
-해당 문제를 보여 주는 명령과 함께 이슈를 열어 주세요. 스크립트 브리지 행들은 마지막으로 `master`의 `906798f`(2026-12-01)에서 확인했으며, 모든 읽기는 같은 스크립트 실행 안에서 이루어졌습니다.
+해당 문제를 보여 주는 명령과 함께 이슈를 열어 주세요. 스크립트 브리지 행들은 마지막으로 `master`의 `906798f`(2026-12-01)에서 확인했으며, 읽기는 같은 스크립트 실행 안에서와 다시 바인딩한 뒤에 모두 이루어졌습니다.
 
 ## 정책
 
@@ -40,8 +40,8 @@
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
 | | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
-| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `setAttribute('class', …)`를 쓰면 렌더링되는 트리에 이전 속성과 두 번째 속성이 함께 남습니다. 읽기마다 '현재 값'에 대한 답이 서로 다르고, 다시 바인딩한 뒤에는 답이 바뀝니다. `removeAttribute`는 아무 효과가 없습니다. |
-| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이 쓰기는 스크립트의 핸들 객체에만 남습니다. 같은 핸들로 읽으면 새 값, 새로 조회한 핸들이나 다시 바인딩한 뒤에 읽으면 이전 값이 반환되며 렌더링되는 트리에는 아무것도 반영되지 않습니다. 새로 만든 요소에서는 `appendChild` 전에 설정한 `className`이 사라지고, `appendChild` 후에 설정하면 트리에 반영됩니다. |
+| 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `setAttribute('class', …)`를 쓰면 렌더링되는 트리에 이전 속성이 남은 채 옆에 두 번째 속성이 추가됩니다. 읽기마다 '현재 값'에 대한 답이 서로 다르고, 다시 바인딩한 뒤에는 답이 바뀝니다. `removeAttribute`는 트리에서 아무것도 지우지 않습니다. 호출한 핸들은 지워졌다고 보고하지만 다른 읽기에서는 여전히 찾을 수 있습니다. |
+| | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이 쓰기는 스크립트의 핸들 객체에만 남습니다. 같은 핸들로 읽으면 새 값, 새로 조회한 핸들이나 다시 바인딩한 뒤에 읽으면 이전 값이 반환되며 렌더링되는 트리에는 아무것도 반영되지 않습니다. 새로 만든 요소에서는 `className`이 `appendChild` 전후 어느 쪽이든 사라지고, `appendChild` 후의 `setAttribute('class', …)`는 트리에 반영됩니다. |
 | | 이미 문서에 있는 요소에 대한 `el.id = …` | broken | 같은 스크립트 실행 안에서는 조회가 새 값을 따릅니다. 다시 바인딩한 뒤에는 id 인덱스가 트리에서 다시 만들어지며 이전 값이 다시 조회됩니다. |
 | 텍스트 | `textContent`(읽기와 쓰기), `Text`와 `Comment`의 `CharacterData` 메서드 | works | |
 | | `innerHTML`, `outerHTML` | partial | 읽기 쪽은 트리를 직렬화합니다. **`innerHTML`에 대입하면 아무 일도 일어나지 않습니다.** |
@@ -99,4 +99,4 @@ HTTP(S)와 `file://` 로딩, 텍스트 입력, 페이지 내 찾기, 확대/축�
 
 ## 검사로 강제됨
 
-엔진 소스에 벤더 접두사가 붙은 JS 식별자(대문자가 뒤따르는 `webkit` / `moz` / `ms` 접두사, 첫 글자가 대문자인 옛 형태, `oCancel` 계열, `attachEvent`)나 벤더 CSS 접두사 토큰(`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`)이 있거나, 스크립트의 `NEVER` 목록(위 `never` 예시에 Payment Request를 더한 것)에 이름이 있는 feature, 선택적 의존성, 모듈이 드러나거나, 어떤 표준 API의 스텁 설치 지점이 `STUB_DEBT` 표의 기록보다 많아지면 `scripts/check_capabilities.py`가 실패합니다. 이 표는 줄어들기만 할 수 있습니다. 이 명령은 먼저 자체 셀프테스트를 실행하며 CI와 `tests/run_all.py`에서 실행됩니다.
+엔진 소스에 벤더 접두사가 붙은 JS 식별자(대문자가 뒤따르는 `webkit` / `moz` / `ms` 접두사, 첫 글자가 대문자인 옛 형태, `oCancel` 계열, `attachEvent`)나 벤더 CSS 접두사 토큰(`-webkit-`, `-moz-`, `-ms-`, `-o-`, `-khtml-`, `-apple-`)이 있으면 `scripts/check_capabilities.py`가 실패합니다. 매니페스트가 스크립트의 `NEVER` 목록(위 `never` 예시에 Payment Request를 더한 것)에 이름이 있는 feature, 선택적 의존성, 모듈을 노출하거나, 어떤 표준 API의 스텁 설치 지점이 `STUB_DEBT` 표의 기록보다 많아지면(이 표는 줄어들기만 할 수 있습니다) 역시 실패합니다. 이 명령은 먼저 자체 셀프테스트를 실행하며 CI와 `tests/run_all.py`에서 실행됩니다.

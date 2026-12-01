@@ -3,7 +3,7 @@
 エンジンが今日実装している Web 機能、偽装しているだけの機能、そしていつになっても担わない機能を
 示します。各行は現在の `master` を記述しており、ソースと突き合わせて確認できます。このページは
 手作業で維持されており、スクリプトブリッジは日々変化します。行とコードが食い違う場合にはコードが
-優先されます——そのことを示すコマンドを添えて issue を開いてください。 スクリプトブリッジの行は最後に `master` の `906798f`（2026-12-01）で確認したもので、読み取りはすべて同じスクリプト実行内で行っています。
+優先されます——そのことを示すコマンドを添えて issue を開いてください。 スクリプトブリッジの行は最後に `master` の `906798f`（2026-12-01）で確認したもので、読み取りは同じスクリプト実行内と再バインド後の両方で行っています。
 
 ## ポリシー
 
@@ -40,8 +40,8 @@
 | ドキュメントクエリ | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
 | | `querySelector`、`querySelectorAll` | partial | 単一の `#id`、`.class`、タグ名、または `*` を理解する。複合セレクタと結合子は何にもマッチしない。 |
 | ツリー変更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 変更はレンダリングされるツリーに届く。 |
-| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に対する `setAttribute('class', …)` は、描画されるツリーに古い属性と 2 つ目の属性を残します。読み取りどうしで「現在の値」の答えが食い違い、再バインドの後には答えが変わります。`removeAttribute` は何もしません。 |
-| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | この書き込みはスクリプトのハンドルオブジェクトにとどまります。同じハンドルから読むと新しい値、新しく検索したハンドルや再バインドの後から読むと古い値が返り、描画されるツリーには何も届きません。新しく作成した要素では、`appendChild` の前に設定した `className` は失われ、`appendChild` の後に設定するとツリーに届きます。 |
+| 属性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | すでにドキュメントにある要素に対する `setAttribute('class', …)` は、描画されるツリーに古い属性を残したまま隣に 2 つ目を加えます。読み取りどうしで「現在の値」の答えが食い違い、再バインドの後には答えが変わります。`removeAttribute` はツリーから何も削除しません。呼び出したハンドルは削除されたと報告しますが、他の読み取りではまだ見つかります。 |
+| | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | この書き込みはスクリプトのハンドルオブジェクトにとどまります。同じハンドルから読むと新しい値、新しく検索したハンドルや再バインドの後から読むと古い値が返り、描画されるツリーには何も届きません。新しく作成した要素では、`className` は `appendChild` の前でも後でも失われ、`appendChild` の後の `setAttribute('class', …)` はツリーに届きます。 |
 | | すでにドキュメントにある要素に対する `el.id = …` | broken | 同じスクリプト実行の中では検索は新しい値に従います。再バインドの後は id インデックスがツリーから再構築され、古い値が再び見つかります。 |
 | テキスト | `textContent`（読み取りと書き込み）、`Text` と `Comment` 上の `CharacterData` メソッド | works | |
 | | `innerHTML`、`outerHTML` | partial | 読み取り側はツリーをシリアライズする。**`innerHTML` への代入は何もしない。** |
@@ -99,4 +99,4 @@ HTTP(S) と `file://` の読み込み、テキスト入力、ページ内検索�
 
 ## チェックによる強制
 
-エンジンのソースに、ベンダー接頭辞付きの JS 識別子（大文字が続く `webkit` / `moz` / `ms` 接頭辞、先頭大文字の旧式、`oCancel` 系、`attachEvent`）やベンダー CSS 接頭辞トークン（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`）が含まれるとき、スクリプトの `NEVER` リスト（上の `never` の例に Payment Request を加えたもの）に名前がある feature、オプション依存、モジュールが現れるとき、あるいはある標準 API のスタブの設置箇所が `STUB_DEBT` テーブルの記録より多くなったとき（このテーブルは減ることしかできません）、`scripts/check_capabilities.py` は失敗します。このコマンドはまず自己テストを実行し、CI と `tests/run_all.py` から実行されます。
+エンジンのソースに、ベンダー接頭辞付きの JS 識別子（大文字が続く `webkit` / `moz` / `ms` 接頭辞、先頭大文字の旧式、`oCancel` 系、`attachEvent`）やベンダー CSS 接頭辞トークン（`-webkit-`、`-moz-`、`-ms-`、`-o-`、`-khtml-`、`-apple-`）が含まれるとき、`scripts/check_capabilities.py` は失敗します。また、マニフェストがスクリプトの `NEVER` リスト（上の `never` の例に Payment Request を加えたもの）に名前がある feature、オプション依存、モジュールを公開しているとき、あるいはある標準 API のスタブの設置箇所が `STUB_DEBT` テーブルの記録より多くなったとき（このテーブルは減ることしかできません）も失敗します。このコマンドはまず自己テストを実行し、CI と `tests/run_all.py` から実行されます。

@@ -39,9 +39,7 @@ It is **not a general-purpose browser** and does not try to replace one (project
   3D, vendor-private or non-standard interfaces — are **not implemented by the engine**. An
   application writes native code for them, or registers a host provider with the engine
   (the provider registry is planned; until it exists such APIs are simply absent from script).
-- Only the modern, standard surface is targeted: no quirks mode, no legacy interfaces. CSS
-  compatibility is whatever upstream stylo's servo build ships — see
-  [CSS compatibility](./docs/en/architecture/capabilities.md#css-compatibility).
+- Only the modern, standard surface is targeted: no quirks mode, no legacy interface is added here. What the current build actually carries — including the vendor aliases stylo's servo build ships — is listed on the [capability surface](./docs/en/architecture/capabilities.md#css-compatibility) rather than changed.
 
 ## The relationship to Servo
 

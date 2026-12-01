@@ -53,7 +53,7 @@ let frame = render_html("<h1>Hello</h1>", &RenderConfig { width: 800, height: 60
 frame.save_ppm("out.ppm")?;
 ```
 
-C'est un moteur de rendu à usage unique : il renvoie un tampon RGBA et ne conserve aucun document. `render_html` est un chemin de compatibilité kei — si le moteur de rendu panique, il renvoie une image de remplacement au lieu d'une erreur. Il n'y a pas encore de handle de document persistant ni d'API pour injecter des entrées.
+C'est un moteur de rendu à usage unique : il renvoie un tampon RGBA et ne conserve aucun document. `render_html` est un chemin de compatibilité kei : si l'analyse ou la mise en page panique, il renvoie une image de remplacement au lieu d'une erreur ; un panic plus tardif, au moment de la peinture, abandonne le processus. Il n'y a pas encore de handle de document persistant ni d'API pour injecter des entrées.
 
 ### Navigateur de démonstration (`aris_browser`)
 

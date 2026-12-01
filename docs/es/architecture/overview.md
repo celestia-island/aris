@@ -51,7 +51,7 @@ let frame = render_html("<h1>Hello</h1>", &RenderConfig { width: 800, height: 60
 frame.save_ppm("out.ppm")?;
 ```
 
-Es un renderizador de un solo uso: devuelve un búfer RGBA y no conserva ningún documento. `render_html` es una ruta de compatibilidad con kei: si el renderizador entra en pánico, devuelve un fotograma de reemplazo en lugar de un error. Todavía no hay manejador de documento persistente ni API para inyectar entrada.
+Es un renderizador de un solo uso: devuelve un búfer RGBA y no conserva ningún documento. `render_html` es una ruta de compatibilidad con kei: si el análisis o el diseño entran en pánico, devuelve un fotograma de reemplazo en lugar de un error; un pánico posterior, en la rasterización, aborta el proceso. Todavía no hay manejador de documento persistente ni API para inyectar entrada.
 
 ### Navegador de demostración (`aris_browser`)
 
