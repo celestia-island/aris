@@ -122,7 +122,9 @@ def check_isolation() -> None:
                 judge(dep, workspace_dir, other_dir, f"{own_label} workspace dependency {name!r}", other_label)
         # `[patch.<registry>] path = …` overrides a registry crate with a
         # local one: the other way to re-couple two workspaces without a
-        # dependency-table entry.
+        # dependency-table entry. With this loop removed the matching
+        # cross-workspace patch never fails the test
+        # (MUT: patch-loop-reverted, aris #176 rounds B and B2).
         for registry, patches in manifest.get("patch", {}).items():
             # Both cargo spellings: `[[patch.crates-io]]` (array of tables) and
             # the inline `[patch.crates-io] name = { path = … }` (found by a
