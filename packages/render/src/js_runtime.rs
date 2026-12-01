@@ -33906,6 +33906,15 @@ mod selector_combinator_tests {
     //! with a `div` DIRECT parent, `#lastp` is its parent's only element
     //! child, and `#sp` / `#cm` carry quoted attribute values holding a
     //! space and a comma the tokenizer must not split on.
+    //!
+    //! Two later pins ride here on their OWN fixtures (so the shared
+    //! fixture's exact counts stay untouched): ids / classes carrying `:`
+    //! keep the standards-aligned NO-match outcome (the colon reads as an
+    //! unknown pseudo-class; #205 R2 measured the same spellings MATCHING on
+    //! #205's master base, the retirement is pinned, not introduced, here),
+    //! and the descendant walk must RETRY past a nearest same-compound
+    //! ancestor whose remainder fails above — the shape the no-retry greedy
+    //! mutant (#205 R3's undetected mutant class) answers wrongly.
 
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
@@ -34194,6 +34203,127 @@ mod selector_combinator_tests {
         assert_eq!(
             out, "#h=1 div=5 cls=1 star=20 comp=h attr=cm desc=5 scoped=1",
             "the fast paths and the compound/attribute/descendant forms must be unchanged behind the new tokenizer"
+        );
+    }
+
+    /// Standalone fixture for the `:`-retirement pin: `#a:b` is a `p`
+    /// carrying BOTH a colon id and a colon class, so the verbatim-colon
+    /// behavior #205 R2 measured (rows F10–F12: `#a:b`, `.c:d`, `p#a:b` all
+    /// MATCHING on #205's master base) would resolve this one element three
+    /// times over; `#out` is the probe sink. Kept separate from `fixture()`
+    /// so the shared fixture's exact counts stay untouched.
+    fn colon_fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><p id="a:b" class="c:d">X</p><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn run_colon(script: &str) -> String {
+        let mut doc = colon_fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    /// (10) Standards-aligned retirement of `:` inside an id / class: the
+    /// compound path of #205's master base took the colon verbatim (R2 rows
+    /// F10–F12 measured `#a:b`, `.c:d`, `p#a:b` MATCHING); here the
+    /// tokenizer reads `:` as the pseudo-class divider, `:b` is an unknown
+    /// pseudo-class, and the compound rejects — the same spelling throws
+    /// SyntaxError in a browser, and the established non-throwing analog on
+    /// this surface is "nothing" (also for a chain carrying the compound,
+    /// and for a list where ANY branch carries it). The element itself
+    /// stays reachable through the two colon-free routes: the exact-id
+    /// `getElementById('a:b')` and the escape-free attribute form
+    /// `[id="a:b"]` (the attr matcher reads the bracket body to `]` and
+    /// never consults the pseudo divider inside it).
+    #[test]
+    fn colon_in_id_or_class_compounds_match_nothing() {
+        let out = run_colon(
+            r#"
+            function n(s) { return document.querySelectorAll(s).length; }
+            var el = document.getElementById('a:b');
+            document.getElementById('out').setText(
+                'hash=' + n('#a:b') +
+                ' cls=' + n('.c:d') +
+                ' tagId=' + n('p#a:b') +
+                ' list=' + n('#a:b, #out') +
+                ' chain=' + n('body > #a:b') +
+                ' byId=' + (el !== null) +
+                ' idRead=' + (el && el.id) +
+                ' attr=' + n('[id="a:b"]') +
+                ' attrCompound=' + n('p[id="a:b"]') +
+                ' attrClass=' + n('[class="c:d"]'));
+            "#,
+        );
+        assert_eq!(
+            out,
+            "hash=0 cls=0 tagId=0 list=0 chain=0 byId=true idRead=a:b attr=1 \
+             attrCompound=1 attrClass=1",
+            "ids/classes carrying `:` must not match through compound selectors \
+             (standards-aligned), while getElementById with the literal id and the \
+             escape-free [id=\"a:b\"] form keep resolving the same element"
+        );
+    }
+
+    /// Standalone fixture for the greedy-walk discriminator: `#pin` sits in
+    /// the INNER of two NESTED same-compound (`section`) ancestor levels,
+    /// and only the OUTER section has a preceding `span` sibling.
+    /// #205's fixture held a single `section`, so the no-retry greedy
+    /// mutant (commit to the first ancestor supplying the rest-last
+    /// compound, stop when it fails above) survived the whole lane (R3
+    /// finding, "minor/spec-relevant only") — this fixture is the missing
+    /// two-level nesting.
+    fn nested_fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><span id="sib">S</span><section id="outer"><div id="blk"><section id="inner"><p id="pin">P</p></section></div></section><span id="out">i</span></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn run_nested(script: &str) -> String {
+        let mut doc = nested_fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, script);
+        out_of(&doc)
+    }
+
+    /// (11) The greedy no-retry discriminator (#205 R3's undetected mutant
+    /// class): in `span ~ section p` the sibling hop sits INSIDE the
+    /// remainder, ABOVE the compound the descendant walk seeks. The walk
+    /// from `#pin` meets the INNER section first — it matches the
+    /// rest-last compound but its preceding siblings hold no span, so the
+    /// remainder FAILS there; the walk must keep climbing to the OUTER
+    /// section, whose preceding siblings DO hold the span. A no-retry
+    /// greedy walk commits to the inner section and answers nothing (it
+    /// stays green on #205's single-section fixture — that is exactly why
+    /// the mutant class was undetected; the existing (8b) pin shares that
+    /// blind spot, measured).
+    #[test]
+    fn descendant_walk_retries_past_a_blocking_nearest_match() {
+        let out = run_nested(
+            r#"
+            function ids(s) {
+                var all = document.querySelectorAll(s);
+                var r = [];
+                for (var i = 0; i < all.length; i++) { r.push(all[i].id); }
+                return r.join(',');
+            }
+            var q = document.querySelector('span ~ section p');
+            document.getElementById('out').setText(
+                'nest=' + ids('section p') +
+                ' levels=' + ids('section') +
+                ' found=' + (q === document.getElementById('pin')) +
+                ' n=' + document.querySelectorAll('span ~ section p').length);
+            "#,
+        );
+        assert_eq!(
+            out, "nest=pin levels=outer,inner found=true n=1",
+            "the descendant walk must not commit to the nearest matching ancestor: \
+             `span ~ section p` must resolve #pin through the OUTER section because \
+             only its preceding siblings hold the span — a no-retry greedy walk \
+             stops at the inner section and answers nothing"
         );
     }
 }
