@@ -1,0 +1,314 @@
+//! Embedded-document facade: a host supplies HTML once and drives the
+//! document — pointer, keys, wheel, IME, paste, timers — without owning a
+//! window or the demo-browser chrome.
+//!
+//! Slice 1 is additive: `load` mirrors the
+//! demo browser's `build_doc` minus its chrome arithmetic, `wheel` mirrors
+//! the demo's `scroll_hovered`, `pointer` mirrors its `dispatch_pointer`.
+//! Nothing in `js_runtime.rs` or `winit_backend.rs` is edited by the facade itself.
+//!
+
+use blitz_dom::{Document, DocumentConfig};
+use blitz_html::HtmlDocument;
+use blitz_traits::events::{
+    BlitzPointerEvent, BlitzPointerId, KeyState, MouseEventButton, MouseEventButtons,
+    PointerCoords, UiEvent,
+};
+use blitz_traits::shell::Viewport;
+use std::sync::Arc;
+
+#[cfg(feature = "js")]
+use crate::js_runtime::JsRuntime;
+
+/// Everything a host supplies once per document. Networking and navigation are
+/// blitz-traits trait objects a host builds (or leaves as blitz-dom's stubs);
+/// there are no `reqwest` or `url` types here.
+#[derive(Default)]
+pub struct EngineOptions {
+    /// Full viewport, including size and colour scheme.
+    pub viewport: Viewport,
+    /// Base URL for relative links and stylesheets.
+    pub base_url: Option<String>,
+    /// Font context. `None` uses the crate's embedded DejaVu faces
+    /// (`new_embedded_font_context`).
+    pub font_ctx: Option<parley::FontContext>,
+    /// Network provider. `None` uses blitz-dom's default (no-op fetch).
+    pub net_provider: Option<Arc<dyn blitz_traits::net::NetProvider>>,
+    /// Navigation provider. `None` uses blitz-dom's default.
+    pub navigation_provider: Option<Arc<dyn blitz_traits::navigation::NavigationProvider>>,
+    /// Shell provider. `None` uses blitz-dom's default.
+    pub shell_provider: Option<Arc<dyn blitz_traits::shell::ShellProvider>>,
+    /// Injected as a blitz-dom UA stylesheet; `None` injects nothing.
+    pub ua_stylesheet: Option<String>,
+}
+/// The pointer action a host reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    /// Hover only: moves the hover node, dispatches `PointerMove`.
+    Move,
+    /// Button pressed: dispatches `PointerDown`.
+    Down,
+    /// Button released: dispatches `PointerUp` and fires the JS click handlers
+    /// (under the `js` feature).
+    Up,
+}
+
+pub struct EngineDocument {
+    doc: HtmlDocument,
+    viewport: Viewport,
+    needs_redraw: bool,
+    #[cfg(feature = "js")]
+    js: Option<JsRuntime>,
+}
+
+impl EngineDocument {
+    /// Parse `html`, inject `opts.ua_stylesheet`, resolve, and (under `js`)
+    /// run the page's own `<script>` blocks through a persistent runtime so
+    /// `addEventListener` registrations survive to be fired by `pointer`. The
+    /// scripts are bound with an empty URL where the demo browser passes the
+    /// page's URL, so `location.href` inside those scripts is `""` even when
+    /// `EngineOptions.base_url` is set.
+    pub fn load(html: &str, opts: EngineOptions) -> Self {
+        let EngineOptions {
+            viewport,
+            base_url,
+            font_ctx,
+            net_provider,
+            navigation_provider,
+            shell_provider,
+            ua_stylesheet,
+        } = opts;
+
+        let mut doc_config = DocumentConfig {
+            viewport: Some(viewport.clone()),
+            net_provider,
+            navigation_provider,
+            shell_provider,
+            font_ctx: Some(font_ctx.unwrap_or_else(crate::new_embedded_font_context)),
+            ..Default::default()
+        };
+        doc_config.base_url = base_url;
+
+        // SSR-style pre-pass under `js`: page scripts run once at load time,
+        // and any `document.write` output is spliced in before parsing.
+        #[cfg(feature = "js")]
+        let html = ssr_pre_pass(html);
+        #[cfg(not(feature = "js"))]
+        let html = html.to_owned();
+
+        let mut doc = HtmlDocument::from_html(&html, doc_config);
+        if let Some(sheet) = ua_stylesheet {
+            doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(&sheet));
+        }
+        doc.resolve(0.0);
+
+        #[cfg(feature = "js")]
+        let js = {
+            let scripts = aris_js::extract_scripts(&html);
+            let mut rt = JsRuntime::new();
+            rt.bind_page_scripts(&mut doc, &scripts, "", true);
+            Some(rt)
+        };
+        #[cfg(not(feature = "js"))]
+        let _js = ();
+
+        Self {
+            doc,
+            viewport,
+            needs_redraw: true,
+            #[cfg(feature = "js")]
+            js,
+        }
+    }
+
+    /// Report a pointer event at CSS-pixel coordinates. `Down` dispatches
+    /// `PointerDown`; `Up` dispatches `PointerUp` and (under `js`) fires the
+    /// click handlers of the hovered node; `Move` moves the hover node.
+    /// Returns whether a repaint is advised.
+    pub fn pointer(
+        &mut self,
+        kind: PointerKind,
+        x: f32,
+        y: f32,
+        mods: keyboard_types::Modifiers,
+    ) -> bool {
+        let pressed = matches!(kind, PointerKind::Down);
+        let event = BlitzPointerEvent {
+            id: BlitzPointerId::Mouse,
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button: MouseEventButton::Main,
+            buttons: if pressed {
+                MouseEventButtons::Primary
+            } else {
+                MouseEventButtons::empty()
+            },
+            mods,
+            details: unsafe { core::mem::zeroed() },
+            element: Default::default(),
+            active_pointers: Default::default(),
+        };
+        let ui = match kind {
+            PointerKind::Move => UiEvent::PointerMove(event),
+            PointerKind::Down => UiEvent::PointerDown(event),
+            PointerKind::Up => UiEvent::PointerUp(event),
+        };
+        self.doc.handle_ui_event(ui);
+        if pressed {
+            self.needs_redraw = true;
+            return true;
+        }
+        if matches!(kind, PointerKind::Up) {
+            #[cfg(feature = "js")]
+            {
+                let target = self.doc.get_hover_node_id().unwrap_or_default();
+                if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc) {
+                    rt.fire_click(doc, target.as_u64());
+                }
+            }
+            self.needs_redraw = true;
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch a key press or release (chosen by `event.state`).
+    /// Returns whether a repaint is advised.
+    pub fn key(&mut self, event: blitz_traits::events::BlitzKeyEvent) -> bool {
+        let ui = match event.state {
+            KeyState::Pressed => UiEvent::KeyDown(event),
+            KeyState::Released => UiEvent::KeyUp(event),
+        };
+        self.doc.handle_ui_event(ui);
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Scroll the hovered node vertically by `dy` CSS pixels (a positive `dy`
+    /// scrolls towards the top; the demo browser injects
+    /// `overflow-x:hidden`, so only the vertical axis has range). Returns
+    /// whether the document changed.
+    pub fn wheel(&mut self, dy: f64) -> bool {
+        let hover = self.doc.get_hover_node_id().unwrap_or_default();
+        let changed = self.doc.scroll_node_by_has_changed(hover, 0.0, dy);
+        if changed {
+            self.needs_redraw = true;
+        }
+        changed
+    }
+
+    /// Deliver an IME event to the focused node. Returns whether a repaint is
+    /// advised. Additive — no demo-browser path exercises this yet.
+    pub fn ime(&mut self, event: blitz_traits::events::BlitzImeEvent) -> bool {
+        self.doc.handle_ui_event(UiEvent::Ime(event));
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Insert `text` into the focused node. Returns whether a repaint is
+    /// advised. Additive — no demo-browser path exercises this yet.
+    pub fn paste(&mut self, text: &str) -> bool {
+        self.doc.handle_ui_event(UiEvent::Paste(text.to_owned()));
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Set the viewport (size, scale, colour scheme, zoom) without rebuilding
+    /// the document: DOM state — input values, scroll positions, registered
+    /// listeners — survives. blitz-dom flushes the new size on the next
+    /// `resolve`, which `render` performs. Returns whether a repaint is
+    /// advised.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
+        let changed = self.viewport != viewport;
+        if changed {
+            self.doc.set_viewport(viewport.clone());
+            self.viewport = viewport;
+            self.needs_redraw = true;
+        }
+        changed
+    }
+
+    /// Dispatch queued document events and poll the JS timers. Returns
+    /// whether a repaint is advised (true when a timer fired).
+    pub fn poll(&mut self) -> bool {
+        self.doc.handle_messages();
+        #[cfg(feature = "js")]
+        {
+            if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc)
+                && rt.poll_timers(doc)
+            {
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolve layout and paint into `frame`, which must match the viewport
+    /// size. Clears the redraw flag.
+    pub fn render(&mut self, frame: &mut crate::Frame) {
+        debug_assert_eq!(
+            (frame.width, frame.height),
+            (self.viewport.window_size.0, self.viewport.window_size.1),
+            "frame size must match the viewport"
+        );
+        let scale = self.viewport.hidpi_scale as f64;
+        let width = frame.width;
+        let height = frame.height;
+        self.doc.resolve(0.0);
+        use anyrender::ImageRenderer as _;
+        let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
+        renderer.render(
+            |scene| {
+                blitz_paint::paint_scene(scene, &mut self.doc, scale, width, height, 0, 0);
+            },
+            &mut frame.rgba,
+        );
+        self.needs_redraw = false;
+    }
+
+    /// True between any state-changing call and the next `render`.
+    pub fn needs_redraw(&self) -> bool {
+        self.needs_redraw
+    }
+
+    /// The viewport last set (initially the one `load` received).
+    pub fn viewport(&self) -> &Viewport {
+        &self.viewport
+    }
+
+    /// Escape hatch for hosts that need chrome-level detail: hover rect,
+    /// cursor, link URL, scroll metrics.
+    pub fn doc(&self) -> &HtmlDocument {
+        &self.doc
+    }
+
+    /// Mutable escape hatch (draw into it before `render`).
+    pub fn doc_mut(&mut self) -> &mut HtmlDocument {
+        &mut self.doc
+    }
+}
+
+/// SSR pre-pass shared with the demo browser: runs the page's `<script>`
+/// blocks once through aris-js and splices any `document.write` body output
+/// into the HTML before parsing. Mirrors `winit_backend::run_scripts_ssr`.
+#[cfg(feature = "js")]
+fn ssr_pre_pass(html: &str) -> String {
+    let result = aris_js::execute_scripts(html);
+    for e in &result.errors {
+        tracing::warn!("[engine] {}", e);
+    }
+    if let Some(body) = result.document_props.get("body")
+        && !body.is_empty()
+    {
+        return html.replace("</body>", &format!("{}\n</body>", body));
+    }
+    html.to_string()
+}
