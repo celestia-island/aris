@@ -179,6 +179,22 @@ pub(crate) struct Bridge {
     /// `element_handle_cache`), and this set is what lets Gate 1 recognise a
     /// pending it already completed rather than re-reject it as stale.
     completed_nids: HashSet<u64>,
+    /// Pids retired by [`Self::retire_pids_below_watermark`], each mapped to
+    /// the node it materialised and (when it had one) the PAGE'S OWN handle.
+    ///
+    /// Why the handle has to survive here: a `createElement` handle is a live
+    /// object (contract decision A). The bind clears `element_handle_cache`
+    /// and `populate_doc_elements` then MINTS A TWIN for every node before
+    /// `apply_ops` runs, so after a rebind the cache holds the twin, not the
+    /// page's object. The completion pass must re-assert the PAGE'S object, so
+    /// it has to come from somewhere that outlives the window — this is that
+    /// somewhere.
+    ///
+    /// Bounded by the number of ELEMENTS the page created, not by the number
+    /// of binds: retiring `materialized_pending` / `pending_run` /
+    /// `pending_element_handles` moved their per-pid content here, collapsing
+    /// three maps (two of them holding a `JsObject`) into one.
+    retired_pids: HashMap<u32, (u64, Option<JsObject>)>,
     /// node_id -> reusable element handle for SIBLING WALKS. Round-2 S1 of
     /// PR #101: materialising a full handle (87 keys + a populate_props pass
     /// that seeds a `_children` array of every child) on EVERY sibling hop
@@ -432,6 +448,11 @@ impl JsRuntime {
     ) {
         // Drain pending ops from any prior run first (none expected here).
         self.apply_ops(doc);
+        // Retire the previous windows' bookkeeping BEFORE anything is rebuilt.
+        // `next_pending` is monotonic, so it is an exact watermark: every pid
+        // it has already handed out is below it, and every pid this run is
+        // about to hand out is at or above it.
+        self.retire_pids_below_watermark();
         // Refresh the id snapshot + query index by rebuilding the bridge.
         let (by_tag, by_class, by_id_q, all_elements) = collect_query_index(doc);
         let doc_snapshot = collect_node_props(doc);
@@ -523,14 +544,7 @@ impl JsRuntime {
         // IN PLACE, after every op has landed: one object per node, and every
         // full-handle path (`read_handle_id`-gated) now applies to them.
         {
-            let landed: Vec<(u32, u64)> = self
-                .bridge
-                .borrow()
-                .materialized_pending
-                .iter()
-                .map(|(&pid, &nid)| (pid, nid))
-                .collect();
-            complete_materialised_handles(&mut self.ctx, &self.bridge, &landed);
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
         }
         self.harvest_listeners();
         if replay {
@@ -541,6 +555,67 @@ impl JsRuntime {
         // relied on every entry point re-assigning it — made explicit here.
         self.bridge.borrow_mut().slots_active = false;
         self.harvest_timers();
+    }
+
+    /// Drop the previous windows' per-pending bookkeeping.
+    ///
+    /// Called at the START of every bind, before the new run allocates
+    /// anything: the watermark is the current `next_pending`, which is exactly
+    /// the first pid this run can hand out, so every key below it provably
+    /// belongs to an earlier window.
+    ///
+    /// The per-pending maps this covers had no removal path, so a page that
+    /// binds once per window grew them by the number of elements it creates
+    /// each time (measured before this fix: 30 binds x 5 elements ->
+    /// `materialized_pending` / `pending_run` / `pending_element_handles` 150
+    /// each, `[15,15,15]` over the three-bind shape). After it, each of the
+    /// three holds at most one run's worth (`[5,5,5]` on that shape).
+    ///
+    /// WHAT SURVIVES, and why it must: a handle the page created in an earlier
+    /// window is still LIVE (`createElement` returns a real object and, after
+    /// completion, that object carries its node's identity — contract decision
+    /// A). Its pid is below the watermark, so the two facts that decide what
+    /// happens to it must survive the retirement:
+    ///
+    ///  * "this pid is spent" — `pending_pid_is_live` reads ABSENCE from
+    ///    `materialized_pending` as STILL SPENDABLE, so a retired pid has to
+    ///    keep answering NO (otherwise the live handle's write falls through to
+    ///    a tuple that cannot exist and DROPS).
+    ///  * "this is the page's object" — the completion re-asserts it once per
+    ///    window, and after the bind's cache clear the only holder of that
+    ///    object is here.
+    ///
+    /// `retired_pids` carries both. The net effect is one map entry per created
+    /// element (node + handle) instead of three entries across three maps, two
+    /// of which held the `JsObject`.
+    fn retire_pids_below_watermark(&mut self) {
+        let watermark = self.bridge.borrow().next_pending;
+        if watermark == 0 {
+            // First bind: nothing has been handed out yet.
+            return;
+        }
+        let mut bb = self.bridge.borrow_mut();
+        let retired: Vec<(u32, u64)> = bb
+            .materialized_pending
+            .iter()
+            .filter(|(pid, _)| **pid < watermark)
+            .map(|(&pid, &nid)| (pid, nid))
+            .collect();
+        for (pid, nid) in retired {
+            // Keep the page's own handle when this runtime minted it; a pid
+            // with no element handle (text / comment) records the node only.
+            let handle = bb.pending_element_handles.get(&pid).cloned();
+            bb.retired_pids.insert(pid, (nid, handle));
+        }
+        bb.materialized_pending.retain(|pid, _| *pid >= watermark);
+        bb.pending_run.retain(|pid, _| *pid >= watermark);
+        bb.pending_element_handles
+            .retain(|pid, _| *pid >= watermark);
+        // NOT cleared here: keyed by NODE id, and a node keeps its identity
+        // across a rebind. `minted_handles` is the engine-vs-page distinction
+        // and stays true for the life of the runtime; `completed_nids` records
+        // which nodes a page handle owns. Both are bounded by the tree's node
+        // count, not by the number of binds.
     }
 
     /// Fire any click listeners attached to `node_id`. Each listener function
@@ -1324,14 +1399,7 @@ impl JsRuntime {
             // drain, then the handle completion for whatever it landed.
             self.bridge.borrow_mut().run_epoch += 1;
             self.apply_ops(doc);
-            let landed: Vec<(u32, u64)> = self
-                .bridge
-                .borrow()
-                .materialized_pending
-                .iter()
-                .map(|(&pid, &nid)| (pid, nid))
-                .collect();
-            complete_materialised_handles(&mut self.ctx, &self.bridge, &landed);
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
             self.harvest_listeners();
             self.harvest_timers();
             // (A second `harvest_timers()` used to sit here — dead: the first
@@ -3515,18 +3583,29 @@ fn cached_element_handle_inner(
 /// (`get_attribute_absent_tests::absent_id_reads_null_and_real_ids_are_kept`
 /// pins `cnGet=cc`). The read path is therefore untouched; only the WRITE
 /// routing moves, because `read_handle_id` starts answering.
-fn complete_materialised_handles(
-    ctx: &mut Context,
-    bridge: &Gc<GcRefCell<Bridge>>,
-    landed: &[(u32, u64)],
-) {
+fn complete_materialised_handles(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
+    // The pass runs over THIS run's pids plus the link of every RETIRED pid.
+    // The retired half is what keeps a page-created handle the identity of its
+    // node after a rebind; a node whose page handle was already promoted is
+    // skipped by the cache-hit path below.
+    let landed: Vec<(u32, u64)> = {
+        let bb = bridge.borrow();
+        let mut rows: Vec<(u32, u64)> = bb
+            .materialized_pending
+            .iter()
+            .map(|(&pid, &nid)| (pid, nid))
+            .collect();
+        rows.extend(bb.retired_pids.iter().map(|(&pid, &(nid, _))| (pid, nid)));
+        rows.sort_unstable();
+        rows
+    };
     if landed.is_empty() {
         return;
     }
     let candidates = {
         let bb = bridge.borrow();
         let mut rows: Vec<(u32, u64, JsObject)> = Vec::new();
-        for &(pid, nid) in landed {
+        for &(pid, nid) in &landed {
             // Gate 1: a completion belongs to the run that made the node it
             // targets. It is NOT "only the current run": the bind clears
             // `element_handle_cache` on every window (the per-window isolation
@@ -3544,6 +3623,11 @@ fn complete_materialised_handles(
                 }
             }
             if let Some(h) = bb.pending_element_handles.get(&pid) {
+                rows.push((pid, nid, h.clone()));
+            } else if let Some((_, Some(h))) = bb.retired_pids.get(&pid) {
+                // The pid was retired with its previous window: the handle lives
+                // in `retired_pids` now. Re-assert THIS object — never the cache
+                // entry, which is a twin the bind minted before `apply_ops`.
                 rows.push((pid, nid, h.clone()));
             }
         }
@@ -3578,9 +3662,12 @@ fn complete_materialised_handles(
             .borrow()
             .get(&nid)
             .is_some_and(|h| {
-                JsObject::equals(h, &handle)
-                    || (read_handle_id(&JsValue::from(h.clone())).is_some()
-                        && !bridge.borrow().minted_handles.contains(&nid))
+                // The SAME object is not a theft: this is a RE-assertion of a
+                // completion that already landed (the node's cache entry IS
+                // the page handle, so object equality means "still mine").
+                !JsObject::equals(h, &handle)
+                    && read_handle_id(&JsValue::from(h.clone())).is_some()
+                    && !bridge.borrow().minted_handles.contains(&nid)
             });
         if steals_live_handle {
             demote_pending_handle(ctx, &handle);
@@ -3669,7 +3756,12 @@ fn read_handle_id(v: &JsValue) -> Option<u64> {
 /// grandchild — but the tree did. This gate is what keeps the pin green once
 /// completion is on: the stale tuple can no longer be spent.
 fn pending_pid_is_live(bb: &Gc<GcRefCell<Bridge>>, pid: u32) -> bool {
-    !bb.borrow().materialized_pending.contains_key(&pid)
+    let bb = bb.borrow();
+    // A retired pid is spent even though `materialized_pending` no longer
+    // carries it: `retire_pids_below_watermark` moves the entry to
+    // `retired_pids` so a live handle from an earlier window keeps taking the
+    // node path instead of falling through to a tuple that cannot exist.
+    !bb.materialized_pending.contains_key(&pid) && !bb.retired_pids.contains_key(&pid)
 }
 
 /// True when `v` is a handle whose pending was completed in this run — i.e.
@@ -16559,7 +16651,6 @@ fn make_element_handle(
                         if had_id && let Some(snap) = bb.node_props.get_mut(&nid) {
                             snap.id = String::new();
                         }
-                        move_id_index(&mut bb, nid, &dead_id, "");
                     }
                 } else if name == "style" {
                     // Clear the style OBJECT's cache — writing `style: null` on
