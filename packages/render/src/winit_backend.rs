@@ -1175,8 +1175,9 @@ impl App {
 
     /// Scroll the document viewport by one page height; `up` reverses the
     /// direction. Every caller passes `page = true` (Space included), so the
-    /// `false` branch — a third of a page, intended for Space without Shift —
-    /// is dead, and Space has scrolled a full page on this branch.
+    /// `false` branch — a third of a page, documented as "used for Space
+    /// without Shift" — was dead on master, and Space has scrolled a full page
+    /// on this branch.
     fn scroll_viewport(&mut self, up: bool) {
         let vh = self.phys_size.1 as f64 / self.scale_factor - CHROME_HEIGHT_CSS as f64;
         let dy = if up { vh } else { -vh };
