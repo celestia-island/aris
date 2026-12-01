@@ -3621,3 +3621,140 @@ mod key_mapping_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "js"))]
+mod build_doc_depth_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn app_with(html: &str) -> App {
+        let state = Arc::new(BrowserState::new());
+        let tab = Tab {
+            state,
+            doc: None,
+            current_html: html.to_string(),
+            current_url: None,
+            base_xrgb: Vec::new(),
+            needs_rerender: false,
+            js: None,
+            find: None,
+            zoom: 1.0,
+            title: "t".to_string(),
+            favicon: None,
+        };
+        App {
+            config: RenderConfig {
+                width: 800,
+                height: 600,
+                scale: 1.0,
+            },
+            window: None,
+            context: None,
+            surface: None,
+            tabs: vec![tab],
+            active: 0,
+            phys_size: (800, 600),
+            scale_factor: 1.0,
+            last_caret: Instant::now(),
+            prev_cursor: WinitCursorIcon::Default,
+            chrome: ChromeState::new(),
+            last_mouse: (0.0, 0.0),
+            modifiers: ModifiersState::default(),
+            context_menu: None,
+            should_quit: false,
+            scrollbar_drag: None,
+            favicon_inbox: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn deep_html(depth: usize, extra: &str) -> String {
+        let mut h = String::from("<html><body>");
+        for _ in 0..depth {
+            h.push_str("<div>");
+        }
+        h.push_str("leaf");
+        for _ in 0..depth {
+            h.push_str("</div>");
+        }
+        h.push_str(extra);
+        h.push_str("</body></html>");
+        h
+    }
+
+    /// CALLER-SIDE pin for the winit funnel (round-8 S2 of #208): deleting
+    /// `build_doc`'s `vet_before_scripts` call left the whole lane green while
+    /// a rejected document's script ran. `build_doc` is driveable without a
+    /// window (`window: None`), and the observable is the same one the engine
+    /// pin uses: the SSR closure logs a warning per script error.
+    #[test]
+    fn the_winit_funnel_does_not_run_a_rejected_documents_scripts() {
+        let cap = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(cap.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let mut app = app_with(&deep_html(
+            4000,
+            "<script>throw new Error('PWNED')</script>",
+        ));
+        let _ = with_default(subscriber, || app.build_doc());
+        let logged = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+        assert!(
+            !logged.contains("PWNED"),
+            "the winit funnel must not run a rejected document's scripts; \
+             logged tail: {logged}"
+        );
+    }
+
+    /// The crash property on the same funnel: a document that only becomes deep
+    /// through `document.write()` is still rejected (the post-parse re-vet).
+    #[test]
+    fn the_winit_funnel_rejects_a_document_that_document_write_deepens() {
+        let mut html = String::from("<html><body><script>document.write('");
+        for _ in 0..3000 {
+            html.push_str("<div>");
+        }
+        html.push('x');
+        for _ in 0..3000 {
+            html.push_str("</div>");
+        }
+        html.push_str("')</script></body></html>");
+        let mut app = app_with(&html);
+        app.build_doc();
+        let depth = app.active_tab().doc.as_ref().map(|_| ());
+        assert!(
+            depth.is_some(),
+            "an error page (or a doc) must be installed"
+        );
+        // The observable: the installed document is the shallow error page.
+        assert!(
+            app.active_tab()
+                .doc
+                .as_ref()
+                .map(|d| d.tree().iter().count())
+                .unwrap_or(0)
+                < 100,
+            "a write-deepened document must be replaced by the shallow error page"
+        );
+    }
+}

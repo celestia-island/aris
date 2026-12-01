@@ -404,7 +404,19 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
 #[cfg(feature = "js")]
 #[cfg(feature = "render")]
 pub fn render_html_with_js(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
-    let result = aris_js::execute_scripts(html);
+    // Vet the RAW html FIRST: this funnel executes the page's scripts through
+    // `execute_scripts` before delegating to `render_html` (which would bail on
+    // the depth guard), so without this pre-check a to-be-rejected document's
+    // scripts run — round-8 S2 of #208. The seam shares the exact decision the
+    // other funnels use.
+    let (rejected, html) = crate::depth_guard::vet_before_scripts(html, |raw| raw.to_owned());
+    if let Some(depth) = rejected {
+        anyhow::bail!(
+            "document nesting depth {depth} exceeds the supported maximum {}",
+            crate::depth_guard::max_dom_depth()
+        );
+    }
+    let result = aris_js::execute_scripts(&html);
     if !result.errors.is_empty() {
         for e in &result.errors {
             tracing::warn!("[js] {}", e);
