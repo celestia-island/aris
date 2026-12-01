@@ -21380,7 +21380,7 @@ mod multi_handler_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "winit"))]
 mod onclick_single_eval_tests {
     //! An inline `onclick` attribute must run exactly once per click, driven
     //! through the SAME helper the winit click path uses

@@ -21,6 +21,9 @@ pub mod browser;
 #[cfg(feature = "js")]
 pub mod js_runtime;
 
+#[cfg(feature = "render")]
+pub mod engine;
+
 #[cfg(feature = "js")]
 pub mod canvas;
 
