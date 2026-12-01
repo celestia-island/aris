@@ -122,7 +122,15 @@ impl EngineDocument {
         // for the measured thresholds). Substitute an error page; the
         // rejected document's drop is a flat arena walk and stays safe.
         let mut too_deep: Option<usize> = None;
-        if let Some(depth) = rejected {
+        // Vet BOTH: the raw pre-vet above stops untrusted scripts from running
+        // at all, and this post-parse check catches a document that becomes
+        // deep only CANNOT happen here (SSR was skipped when raw was rejected)
+        // — but a document that was shallow raw and deep AFTER the SSR pass
+        // MUST be caught too, or `document.write()` walks past the guard into
+        // `resolve()` and kills the process (round-5 S1: a 129-byte page built
+        // 3000 levels that way and aborted with a stack overflow).
+        let post_depth = crate::depth_guard::over_depth_bound(&doc);
+        if let Some(depth) = rejected.or(post_depth) {
             too_deep = Some(depth);
             doc = too_deep_error_page(depth, crate::depth_guard::max_dom_depth());
         }
@@ -384,7 +392,7 @@ fn too_deep_error_page(depth: usize, max: usize) -> HtmlDocument {
     HtmlDocument::from_html(&html, config)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js"))]
 mod depth_guard_funnel_tests {
     use super::*;
 
@@ -451,26 +459,52 @@ mod depth_guard_funnel_tests {
         );
     }
 
-    /// Control: a SHALLOW document's script still runs. Without this the pin
-    /// above could be satisfied by disabling page scripts entirely.
+    /// Control: a SHALLOW document's script still runs. The comparison is
+    /// between TWO script-bearing documents (one no-op, one appending), so the
+    /// `<script>` element's own node cost cancels out — an earlier version
+    /// compared a script-less document against a script-bearing one and stayed
+    /// green even with page scripts disabled wholesale (round-5 F2c).
     #[test]
     fn a_shallow_document_still_runs_its_appends() {
-        let plain = EngineDocument::load(
-            "<html><body><p>x</p></body></html>",
+        let noop = EngineDocument::load(
+            "<html><body><p>x</p><script>var unused=1;</script></body></html>",
             EngineOptions::default(),
         );
-        let scripted = EngineDocument::load(
+        let appending = EngineDocument::load(
             "<html><body><p>x</p><script>document.body.appendChild(document.createElement('div'))</script></body></html>",
             EngineOptions::default(),
         );
         assert!(
-            plain.too_deep().is_none(),
+            noop.too_deep().is_none(),
             "the shallow fixture must pass the guard"
         );
         assert!(
-            scripted.node_count() > plain.node_count(),
-            "a shallow page's own script must still run (control: the gate must not \
-             disable page scripts wholesale)"
+            appending.node_count() > noop.node_count(),
+            "a shallow page's own script must still run: with both documents \
+             carrying a script element, only a real append explains a count difference"
+        );
+    }
+
+    /// SECURITY pin (round-5 S1): a document that is SHALLOW when parsed but
+    /// becomes deep through `document.write()` must still be rejected — a
+    /// 129-byte page can otherwise build thousands of levels and walk past the
+    /// guard into `resolve()`, which aborts the process (measured rc=134).
+    #[test]
+    fn a_document_that_document_write_deepens_is_still_rejected() {
+        let mut doc_write = String::from("<html><body><script>document.write('");
+        for _ in 0..3000 {
+            doc_write.push_str("<div>");
+        }
+        doc_write.push('x');
+        for _ in 0..3000 {
+            doc_write.push_str("</div>");
+        }
+        doc_write.push_str("')</script></body></html>");
+        let doc = EngineDocument::load(&doc_write, EngineOptions::default());
+        assert!(
+            doc.too_deep().is_some(),
+            "a document that becomes deep after the SSR pass must be rejected \
+             (post-parse re-vet); without it the process aborts in resolve()"
         );
     }
 }
