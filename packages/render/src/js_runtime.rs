@@ -33738,7 +33738,6 @@ mod inner_counter_pin_tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod two_window_parent_surface_pin_tests {
     use super::JsRuntime;
     use blitz_dom::DocumentConfig;
