@@ -9,7 +9,7 @@
 | 狀態 | 含義 | 範例 |
 |---|---|---|
 | **works** | 已實作，並且在引擎所處理的情境中符合標準的規定。 | HTML 解析、CSS 級聯與佈局、樹狀變更 |
-| **partial** | 已實作，但涵蓋範圍比標準更窄。 | 只認單一簡單選擇器的 `querySelector` |
+| **partial** | 已實作，但涵蓋範圍比標準更窄。 | 不認 `>` `+` `~` 組合器的 `querySelector` |
 | **stub** | 在腳本中存在，使頁面不至於拋錯，但它並不作標準規定的事。這些都被排上了移除時程：目標是「除非註冊了宿主 provider，否則缺失」。 | `fetch`、`WebSocket`、`localStorage` |
 | **broken** | 在腳本中存在，但以該行所述的方式出錯——既不是標準 API 的樁，也未排上移除時程。 | 對已在文件中的元素寫 `className` / `classList`、`el.id = …` |
 | **absent** | 完全未定義；腳本得到的是 `ReferenceError`。 | `XMLHttpRequest`、`Worker`、`URL` |
@@ -37,7 +37,7 @@
 | 領域 | API | 狀態 | 備註 |
 |---|---|---|---|
 | 文件查詢 | `getElementById`、`getElementsByTagName`、`getElementsByClassName` | works | |
-| | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`。複合選擇器與組合器匹配不到任何東西。 |
+| | `querySelector`、`querySelectorAll` | partial | 能辨識單個 `#id`、`.class`、標籤名或 `*`，也能辨識它們與 `[attr]` / `[attr="v"]` 拼成的複合選擇器（`div#h.cls`），以及用空白寫的後代組合器（`body div`）。`>` `+` `~` 組合器、逗號分隔的選擇器列表與偽類匹配不到任何東西。 |
 | 樹狀變更 | `createElement`、`createTextNode`、`createComment`、`createDocumentFragment`、`appendChild`、`insertBefore`、`append`、`prepend`、`removeChild`、`replaceChild`、`before`、`after`、`replaceWith` | works | 改動會到達渲染後的樹。 |
 | 屬性 | `setAttribute`、`getAttribute`、`removeAttribute`、`hasAttribute` | partial | 對已在文件中的元素，`setAttribute('class', …)` 會讓渲染樹保留舊屬性並在旁邊加上第二個；不同的讀取對「目前值」給出不同答案，重綁後答案還會改變。`removeAttribute` 不會從樹裡刪掉任何東西——呼叫它的那個控制代碼會回報屬性已刪，其餘讀取仍能找到它。 |
 | | `el.className = …`、`classList.add` / `remove` / `toggle` | broken | 這次寫入只落在腳本的句柄物件上：經同一個句柄讀回新值，經新的查詢或重綁後讀回舊值，渲染樹毫無變化。對新建元素，不論在 `appendChild` 之前還是之後設定，`className` 都會丟失；`appendChild` 之後的 `setAttribute('class', …)` 則能到達樹。 |

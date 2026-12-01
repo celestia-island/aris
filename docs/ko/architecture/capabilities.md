@@ -10,7 +10,7 @@
 | 상태 | 의미 | 예시 |
 |---|---|---|
 | **works** | 구현되어 있으며, 엔진이 다루는 경우에 대해 표준이 규정한 대로 동작합니다. | HTML 파싱, CSS 캐스케이드와 레이아웃, 트리 변형 |
-| **partial** | 구현되어 있지만 표준보다 좁은 범위에 그칩니다. | 단일 단순 선택자만 다루는 `querySelector` |
+| **partial** | 구현되어 있지만 표준보다 좁은 범위에 그칩니다. | `>` `+` `~` 결합자를 다루지 않는 `querySelector` |
 | **stub** | 페이지가 예외를 던지지 않도록 스크립트에 존재하지만, 표준이 규정한 일을 하지 않습니다. 이것들은 제거가 예정되어 있습니다. 목표는 "호스트 provider가 등록되지 않는 한 존재하지 않음"입니다. | `fetch`, `WebSocket`, `localStorage` |
 | **broken** | 스크립트에 존재하지만 해당 행이 설명하는 대로 잘못 동작합니다. 표준 API의 스텁도 아니고 제거 예정도 아닙니다. | 이미 문서에 있는 요소에 대한 `className` / `classList` 쓰기, `el.id = …` |
 | **absent** | 아예 정의되어 있지 않습니다. 스크립트는 `ReferenceError`를 받습니다. | `XMLHttpRequest`, `Worker`, `URL` |
@@ -38,7 +38,7 @@
 | 영역 | API | 상태 | 비고 |
 |---|---|---|---|
 | 문서 질의 | `getElementById`, `getElementsByTagName`, `getElementsByClassName` | works | |
-| | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름 또는 `*`를 이해합니다. 복합 선택자와 결합자는 아무것도 일치시키지 못합니다. |
+| | `querySelector`, `querySelectorAll` | partial | 단일 `#id`, `.class`, 태그 이름, `*`에 더해 그것들을 `[attr]` / `[attr="v"]`와 조합한 복합 선택자(`div#h.cls`)와 공백 자손 결합자(`body div`)를 이해합니다. `>` `+` `~` 결합자, 쉼표로 나눈 선택자 목록, 의사 클래스는 아무것도 일치시키지 못합니다. |
 | 트리 변형 | `createElement`, `createTextNode`, `createComment`, `createDocumentFragment`, `appendChild`, `insertBefore`, `append`, `prepend`, `removeChild`, `replaceChild`, `before`, `after`, `replaceWith` | works | 변경 사항이 렌더링되는 트리에 도달합니다. |
 | 속성 | `setAttribute`, `getAttribute`, `removeAttribute`, `hasAttribute` | partial | 이미 문서에 있는 요소에 `setAttribute('class', …)`를 쓰면 렌더링되는 트리에 이전 속성이 남은 채 옆에 두 번째 속성이 추가됩니다. 읽기마다 '현재 값'에 대한 답이 서로 다르고, 다시 바인딩한 뒤에는 답이 바뀝니다. `removeAttribute`는 트리에서 아무것도 지우지 않습니다. 호출한 핸들은 지워졌다고 보고하지만 다른 읽기에서는 여전히 찾을 수 있습니다. |
 | | `el.className = …`, `classList.add` / `remove` / `toggle` | broken | 이 쓰기는 스크립트의 핸들 객체에만 남습니다. 같은 핸들로 읽으면 새 값, 새로 조회한 핸들이나 다시 바인딩한 뒤에 읽으면 이전 값이 반환되며 렌더링되는 트리에는 아무것도 반영되지 않습니다. 새로 만든 요소에서는 `className`이 `appendChild` 전후 어느 쪽이든 사라지고, `appendChild` 후의 `setAttribute('class', …)`는 트리에 반영됩니다. |
