@@ -128,6 +128,11 @@ path = "src/bin/aris_browser.rs"
 required-features = ["winit"]
 
 [[bin]]
+name = "spike_probe"
+path = "src/bin/spike_probe.rs"
+required-features = ["winit", "js"]
+
+[[bin]]
 name = "conformance_test"
 path = "src/bin/conformance_test.rs"
 required-features = ["winit", "js"]
