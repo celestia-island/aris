@@ -332,6 +332,66 @@ struct FindState {
 /// The embedded faces are APPENDED to the generic-family and script-fallback
 /// maps (registered fonts are not added there automatically), so text still
 /// renders on machines where system font discovery finds nothing.
+/// Scroll the node under the cursor vertically by `dy` CSS pixels; a positive
+/// `dy` scrolls towards the top. Returns whether the document changed.
+///
+/// Every scroll entry point (wheel, keys, scrollbar drag) goes through here so
+/// the axis order is stated once: blitz-dom's `scroll_node_by(node, x, y)`
+/// applies `x` horizontally, and the demo browser injects `overflow-x:hidden`,
+/// so a vertical delta passed as `x` moves nothing.
+fn scroll_hovered(doc: &mut HtmlDocument, dy: f64) -> bool {
+    let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+    doc.scroll_node_by_has_changed(hover, 0.0, dy)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::scroll_hovered;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn tall_page() -> HtmlDocument {
+        let mut doc = HtmlDocument::from_html(
+            r#"<!DOCTYPE html><html><head><style>body{margin:0}div{height:5000px;width:100%}</style></head><body><div></div></body></html>"#,
+            DocumentConfig {
+                viewport: Some(blitz_traits::shell::Viewport {
+                    window_size: (800, 600),
+                    hidpi_scale: 1.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(
+            "html,body{max-width:100vw;overflow-x:hidden;}",
+        ));
+        doc.resolve(0.0);
+        doc
+    }
+
+    #[test]
+    fn a_vertical_delta_scrolls_a_tall_page_and_a_horizontal_one_does_not() {
+        // Down: blitz-dom negates a user-facing delta, so scrolling down is a
+        // negative dy. At the top of the page this is the only direction that moves.
+        assert!(
+            scroll_hovered(&mut tall_page(), -120.0),
+            "scrolling down must change the document"
+        );
+        assert!(
+            !scroll_hovered(&mut tall_page(), 120.0),
+            "scrolling up at the top changes nothing"
+        );
+        // The same magnitudes on the horizontal axis never move this page.
+        let mut doc = tall_page();
+        let hover = doc.get_hover_node_id().unwrap_or(Default::default());
+        assert!(
+            !doc.scroll_node_by_has_changed(hover, -120.0, 0.0),
+            "a horizontal delta moves nothing here"
+        );
+        assert!(!doc.scroll_node_by_has_changed(hover, 120.0, 0.0));
+    }
+}
+
 fn new_font_context() -> parley::FontContext {
     use parley::fontique::{
         Blob, Collection, CollectionOptions, FallbackKey, GenericFamily, Script, SourceCache,
@@ -1118,8 +1178,7 @@ impl App {
             -120.0
         };
         if let Some(doc) = self.active_tab_mut().doc.as_mut() {
-            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
-            doc.scroll_node_by(hover, dy, 0.0);
+            scroll_hovered(doc, dy);
             self.active_tab_mut().needs_rerender = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -1158,8 +1217,7 @@ impl App {
         if delta.abs() > 0.5
             && let Some(doc) = self.active_tab_mut().doc.as_mut()
         {
-            let hover = doc.get_hover_node_id().unwrap_or(Default::default());
-            doc.scroll_node_by(hover, delta as f64, 0.0);
+            scroll_hovered(doc, delta as f64);
             self.active_tab_mut().needs_rerender = true;
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -1532,8 +1590,7 @@ impl ApplicationHandler for App {
                     }
                 };
                 if let Some(doc) = self.active_tab_mut().doc.as_mut() {
-                    let hover = doc.get_hover_node_id().unwrap_or(Default::default());
-                    doc.scroll_node_by(hover, dy, 0.0);
+                    scroll_hovered(doc, dy);
                     self.active_tab_mut().needs_rerender = true;
                     if let Some(w) = &self.window {
                         w.request_redraw();
