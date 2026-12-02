@@ -4936,15 +4936,14 @@ checksum = "c0e973b34477b7823833469eb0f5a3a60370fef7a453e02d751b59180d0a5a05"
 
 [[package]]
 name = "tairitsu"
-version = "0.5.26"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "805bf96e6cec23d0cc7a6c957267242025d027571e05cbda7ab7e06d1b9c959e"
+checksum = "00acdccf14ea0db34ffb52ed81d048ee1c11311ead3073b6c8c20d2c8932f2cb"
 dependencies = [
  "anyhow",
  "bytes",
  "ron",
  "serde",
- "serde_json",
  "tairitsu-macros",
  "wasmtime",
  "wasmtime-wasi",
@@ -4954,18 +4953,15 @@ dependencies = [
 
 [[package]]
 name = "tairitsu-browser-worlds"
-version = "0.5.26"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9c8695f0783fa58463ec7b62964adac69ec7582ffbe4f3793c61c9fb98b13c4"
-dependencies = [
- "anyhow",
-]
+checksum = "e7f469327309b4315148ca1460aa6f9d3363e4fc8fc1d83aa9df15673ae96d64"
 
 [[package]]
 name = "tairitsu-macros"
-version = "0.5.26"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f1476bb33144886870bb88ae18c5236c4e40890d30d0c9c5ddfe87bca12032b"
+checksum = "21ed4f9e45422c566191b261ceb791a8fa1f96d0260806508297419d9b748438"
 dependencies = [
  "grass",
  "hex",
@@ -4980,9 +4976,9 @@ dependencies = [
 
 [[package]]
 name = "tairitsu-ssr"
-version = "0.5.26"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d982d54a27ab1f241e7a21620f5bb39ee937f6ed0371034c1addad9c79e76295"
+checksum = "52069af91f4d80081c5de4645a395c9cc64947ec182632a4f1b61b053ef4c240"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4990,6 +4986,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tairitsu",
  "tairitsu-browser-worlds",
  "tairitsu-vdom",
@@ -5002,12 +4999,10 @@ dependencies = [
 
 [[package]]
 name = "tairitsu-vdom"
-version = "0.5.26"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f87be665d60ed9fa698f5dee764d89300de6e8b3469d9c20e41bcade633fb521"
+checksum = "e7e5093c970e5d43f89e8d4990953ffd70bf714e2f5b35ae09950f5f05679934"
 dependencies = [
- "anyhow",
- "serde",
  "tracing",
  "wit-bindgen",
 ]

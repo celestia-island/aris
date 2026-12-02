@@ -14,9 +14,18 @@ aris-render = { path = "../render" }
 # tairitsu-ssr provides render_to_html(): a synchronous, non-tokio host that
 # loads a WASM Component (wasm32-wasip2), instantiates it with the
 # tairitsu-browser:full WIT world, calls lifecycle::start, and returns the
-# rendered body HTML string. Published on crates.io since the 0.5 family line
-# (registry-first per workspace law); for local tairitsu development, override
-# in ~/.cargo/config.toml:
+# rendered body HTML string. The WIT package stays tairitsu-browser:full@0.2.0
+# across the bump — what changes is one interface direction (web-socket-callbacks
+# moves from import to export) and, far more importantly, an execution-bounds
+# subsystem that render_to_html now always applies: DEFAULT_FUEL 100 M,
+# DEFAULT_TIMEOUT 3 s, DEFAULT_MAX_MEMORY_BYTES 64 MiB per linear memory (MAX_MEMORIES_PER_STORE=2, so 128 MiB per store), MAX_COMPONENT_BYTES 8 MiB
+# (a host-side input rejection with no override), plus a process-wide shared
+# engine and a 32-entry compiled-component cache. SsrConfig gains two tuning
+# fields (ssr_fuel, ssr_timeout_ms) — those, not a blanket `trusted()`, are how
+# a host raises the fuel or timeout bound (memory needs a hand-built
+# `RenderOptions`); `new` and `render_to_html` keep their signatures, so the
+# call sites here are unchanged, but every render is now bounded.
+# Local development override stays:
 #   [patch.crates-io]
 #   tairitsu-ssr = { path = "<celestia>/tairitsu/packages/ssr" }
-tairitsu-ssr = "0.5"
+tairitsu-ssr = "0.6"
