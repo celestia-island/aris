@@ -267,7 +267,12 @@ impl blitz_traits::net::NetProvider for LocalNetProvider {
 /// Read a `data:` or `file://` resource. Anything else yields an empty body.
 #[cfg(feature = "render")]
 fn local_resource(url: &str) -> Option<Vec<u8>> {
-    if let Some(rest) = url.strip_prefix("data:") {
+    // RFC 3986: schemes are case-insensitive, and `DATA:` shows up in the wild.
+    if let Some(rest) = url
+        .strip_prefix("data:")
+        .or_else(|| url.strip_prefix("DATA:"))
+        .or_else(|| url.strip_prefix("Data:"))
+    {
         let (meta, payload) = rest.split_once(',')?;
         if meta.ends_with(";base64") {
             return base64_decode(payload);
@@ -373,7 +378,15 @@ pub fn render_html(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
     };
 
     let doc: Option<HtmlDocument> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Some(HtmlDocument::from_html(html, doc_config))
+        let mut doc = HtmlDocument::from_html(html, doc_config);
+        // Base document styling, so a page that ships no CSS is still
+        // black-on-white rather than transparent (see `DEFAULT_UA_STYLESHEET`).
+        // Applied HERE as well as in `render_html_with_font`: this function is
+        // its own funnel (it handles the fontique panic path and has a
+        // different net provider), and R2 of this PR measured the sheet missing
+        // from exactly this path.
+        doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(DEFAULT_UA_STYLESHEET));
+        Some(doc)
     }))
     .unwrap_or(None);
 
@@ -497,13 +510,10 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
     // Base document styling, so a page that ships no CSS is still black-on-white
     // rather than transparent (see `DEFAULT_UA_STYLESHEET`).
     doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(DEFAULT_UA_STYLESHEET));
-    // Drain the subresource callbacks this provider answered synchronously
-    // (`data:` URIs, local files). Without a pump the fetched bytes sit in the
-    // message queue and the image never reaches the tree.
-    for _ in 0..8 {
-        doc.handle_messages();
-    }
-    // Depth guard BEFORE resolve: past the bound the taffy block-layout
+    // NOTE: no explicit message pump here. blitz-dom's `resolve()` drains the
+    // document's message queue internally (resolve.rs calls handle_messages),
+    // so an explicit pump was dead code (round-9 R3 mutation (d): removing it
+    // changed nothing).    // Depth guard BEFORE resolve: past the bound the taffy block-layout
     // recursion inside resolve overflows the stack (process kill; see
     // depth_guard module docs). Refuse with an explicit error instead.
     if let Some(depth) = depth_guard::over_depth_bound(&doc) {
@@ -702,5 +712,120 @@ mod depth_guard_caller_pins {
             "the capture must see a shallow document's script error (control); \
              got: {logged2}"
         );
+    }
+
+    #[cfg(test)]
+    mod local_net_unit_tests {
+        use super::*;
+
+        /// base64_decode round-trip: canonical payload, `=` padding, unpadded,
+        /// whitespace-embedded, and an invalid character -> None.
+        #[test]
+        fn base64_decode_round_trip_and_edges() {
+            // "hello" in base64 with padding.
+            assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+            // Unpadded single-char tail ("hell" + 'o' needs 2 bits short).
+            assert_eq!(base64_decode("aGVsbG8"), Some(b"hello".to_vec()));
+            // Whitespace embedded.
+            assert_eq!(base64_decode("aGVs bG8="), Some(b"hello".to_vec()));
+            // Empty input -> empty output.
+            assert_eq!(base64_decode(""), Some(Vec::new()));
+            // Invalid character -> None.
+            assert_eq!(base64_decode("!!!!"), None);
+        }
+
+        /// percent_decode: normal escapes, invalid escapes stay literal, trailing
+        /// partial escape stays literal.
+        #[test]
+        fn percent_decode_escapes_and_edges() {
+            assert_eq!(percent_decode("%3C%3E"), b"<>".to_vec());
+            assert_eq!(percent_decode("a%20b"), b"a b".to_vec());
+            // `%` not followed by two hex digits stays literal.
+            assert_eq!(percent_decode("%ZZ"), b"%ZZ".to_vec());
+            assert_eq!(percent_decode("100%"), b"100%".to_vec());
+            assert_eq!(percent_decode("%4"), b"%4".to_vec());
+        }
+
+        /// local_resource: data: base64, plain data:, file:// hit, file:// miss,
+        /// http:// -> None (remote needs an explicit provider).
+        #[test]
+        fn local_resource_schemes() {
+            assert_eq!(
+                local_resource("data:text/plain;base64,aGVsbG8="),
+                Some(b"hello".to_vec())
+            );
+            assert_eq!(local_resource("data:text/plain,hi"), Some(b"hi".to_vec()));
+            // file:// hit uses a fixture written next to this test's run dir.
+            let dir = std::env::temp_dir();
+            let path = dir.join("aris_local_resource_hit.txt");
+            std::fs::write(&path, b"filebody").unwrap();
+            assert_eq!(
+                local_resource(&format!("file://{}", path.display())),
+                Some(b"filebody".to_vec())
+            );
+            // file:// miss -> None.
+            assert_eq!(
+                local_resource(&format!(
+                    "file://{}",
+                    dir.join("no_such_aris_file").display()
+                )),
+                None
+            );
+            // http(s) is not a local scheme.
+            assert_eq!(local_resource("https://example.com/x"), None);
+        }
+    }
+
+    #[cfg(all(test, feature = "render"))]
+    mod ua_sheet_pins {
+        use super::*;
+
+        fn non_white_fraction(frame: &crate::Frame) -> f64 {
+            let total = frame.rgba.len() / 4;
+            let non_white = frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 200 && px[1] < 200 && px[2] < 200)
+                .count();
+            non_white as f64 / total as f64
+        }
+
+        /// Pin (round-8 S2 of #211): `render_html` and `render_html_with_font` must
+        /// BOTH inject the default UA sheet, so a no-CSS page renders
+        /// black-on-white instead of transparent-on-black. Measured before the
+        /// sheet: render_html's frame was ~100% non-white; with it, ~100% white.
+        #[test]
+        fn no_css_pages_render_black_on_white_on_both_funneys() {
+            let html = "<html><body><p>hello world</p></body></html>";
+            let config = RenderConfig {
+                width: 400,
+                height: 200,
+                scale: 1.0,
+            };
+
+            let plain = render_html(html, &config).unwrap();
+            let plain_frac = non_white_fraction(&plain);
+            let font = render_html_with_font(html, &config).unwrap();
+            let font_frac = non_white_fraction(&font);
+
+            // White background dominates: less than 10% non-white on a page whose
+            // only content is one small paragraph.
+            assert!(
+                plain_frac < 0.1,
+                "render_html must inject the default UA sheet (got {plain_frac:.2} non-white)"
+            );
+            assert!(
+                font_frac < 0.1,
+                "render_html_with_font must inject the default UA sheet (got {font_frac:.2} non-white)"
+            );
+            // The two funnels agree: the sheet must not diverge between them
+            // (round-8 F5-class divergence would show up here).
+            assert!(
+                (plain_frac - font_frac).abs() < 0.02,
+                "the two funnels must agree on the no-CSS background"
+            );
+        }
     }
 }

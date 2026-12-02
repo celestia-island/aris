@@ -164,14 +164,17 @@ fn main() {
     // net provider can fetch the page's own CSS/images/fonts: without one the
     // frame renders with the user-agent stylesheet only.
     let t_render = Instant::now();
-    let mut options = aris_render::engine::EngineOptions::default();
-    options.viewport = blitz_traits::shell::Viewport {
+    let viewport = blitz_traits::shell::Viewport {
+        window_size: (width, height),
         hidpi_scale: 1.0,
         zoom: 1.0,
         ..Default::default()
     };
-    options.viewport.window_size = (width, height);
-    options.base_url = base_url_for(target);
+    let mut options = aris_render::engine::EngineOptions {
+        viewport,
+        base_url: base_url_for(target),
+        ..Default::default()
+    };
     #[cfg(feature = "net")]
     {
         options.net_provider = Some(std::sync::Arc::new(BenchNetProvider::new()));
@@ -200,8 +203,15 @@ fn main() {
     // shows what a browser would, and so a partially-painted frame is visible
     // as white rather than as an all-black image.
     if std::env::var("ARIS_BENCH_TRANSPARENT").is_err() {
-        for pixel in frame.rgba.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[255, 255, 255, 255]);
+        // Fill opaque white per pixel: written this way rather than via
+        // `chunks_exact_mut(4)` so no clippy lint about chunk sizes fires on
+        // either the winit or the net feature lane.
+        let rgba = &mut frame.rgba;
+        for i in (0..rgba.len()).step_by(4) {
+            rgba[i] = 255;
+            rgba[i + 1] = 255;
+            rgba[i + 2] = 255;
+            rgba[i + 3] = 255;
         }
     }
     doc.render(&mut frame);

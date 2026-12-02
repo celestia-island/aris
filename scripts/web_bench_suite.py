@@ -121,12 +121,17 @@ def find_binary(explicit: str | None) -> Path:
 
 def render_once(binary: Path, target: str, out_png: Path, width: int, height: int) -> dict:
     """Run the binary once and parse its BENCHMARK line."""
-    proc = subprocess.run(
-        [str(binary), target, str(out_png), str(width), str(height)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            [str(binary), target, str(out_png), str(width), str(height)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        # A hung page must be recorded as a failure, not kill the run with a
+        # traceback (the exit-code contract lives in this script).
+        return {"ok": False, "detail": [f"timeout: {target} exceeded 300s"]}
     if proc.returncode != 0:
         return {"ok": False, "detail": (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["?"]}
     for line in proc.stdout.splitlines():
@@ -207,7 +212,7 @@ def diff_ratio(a: Path, b: Path) -> float | None:
     try:
         wa, ha, ra = read_png_rgba(a)
         wb, hb, rb = read_png_rgba(b)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, zlib.error) as exc:
         sys.stderr.write(f"baseline compare skipped: {exc}\n")
         return None
     if (wa, ha) != (wb, hb):
