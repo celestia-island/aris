@@ -177,6 +177,9 @@ pub fn build_linker(engine: &wasmtime::Engine) -> anyhow::Result<wasmtime::compo
 
     let mut linker = wasmtime::component::Linker::new(engine);
 
+    // Stubs first (they cover every interface), then the manual
+    // implementations override them.
+    crate::stubs::register_all_auto_stubs(&mut linker)?;
     crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
         HostDomState,
         HasSelf<HostDomState>,

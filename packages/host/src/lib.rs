@@ -4,6 +4,7 @@
 //! `blitz_dom::BaseDocument`, skipping the HTML intermediate step entirely.
 
 pub mod host;
+pub mod stubs;
 
 // Component-model bindings for the browser-full world.
 // The bindgen macro generates type-safe traits and linker plumbing
