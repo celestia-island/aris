@@ -222,6 +222,8 @@ name = "aris-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blitz-dom",
+ "blitz-traits",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",

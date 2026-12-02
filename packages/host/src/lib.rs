@@ -1,4 +1,5 @@
 #![allow(clippy::collapsible_if)]
+#![allow(clippy::new_without_default)]
 #![allow(clippy::drop_non_drop)]
 #![allow(unused_variables)]
 #![allow(unused_mut)]

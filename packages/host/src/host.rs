@@ -6,6 +6,207 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 /// slices) and provides the native execution environment that
 /// `tairitsu-ssr` provides through its virtual DOM — but without the
 /// HTML intermediate step.
+/// The lifecycle Host trait implementation.
+// ── Native DOM for the host ──────────────────────────────────────────────
+// P3 static slice: the component mutates a real `blitz_dom::BaseDocument`
+// through `DocumentMutator` — there is no HTML intermediate anywhere in the
+// path. Node handles cross the WIT boundary as `NodeId::as_u64`.
+use blitz_dom::{BaseDocument, DocumentConfig, DocumentMutator, QualName, local_name, ns};
+
+/// The document the component builds.
+///
+/// Two id spaces meet here: the component mirrors tairitsu-ssr's handle
+/// scheme (sequential u64: 1=document, 2=html, 3=head, 4=body, then
+/// creation order), while `BaseDocument` uses versioned `NodeId`s. This
+/// struct owns the translation.
+pub struct HostDom {
+    pub doc: BaseDocument,
+    /// ssr-style sequential handle -> BaseDocument NodeId.
+    pub handles: std::collections::HashMap<u64, blitz_traits::node_id::NodeId>,
+    pub next_handle: u64,
+    pub body: Option<u64>,
+}
+
+/// Reserved handles, mirroring `tairitsu_ssr`'s virtual DOM seeding.
+pub mod handles {
+    pub const DOCUMENT: u64 = 1;
+    pub const HTML: u64 = 2;
+    pub const HEAD: u64 = 3;
+    pub const BODY: u64 = 4;
+    /// First handle available to guest-created nodes.
+    pub const FIRST_DYNAMIC: u64 = 5;
+}
+
+impl HostDom {
+    /// A blank document seeded exactly like `tairitsu_ssr`'s virtual DOM:
+    /// document -> html -> (head, body#app).
+    pub fn new() -> Self {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let mut handles = std::collections::HashMap::new();
+
+        let mut m = DocumentMutator::new(&mut doc);
+        let html = m.create_element(qname("html"), Vec::new());
+        let head = m.create_element(qname("head"), Vec::new());
+        let body = m.create_element(qname("body"), vec![attr("id", "app")]);
+        let root = m.doc.root_node().id;
+        m.append_children(root, &[html]);
+        m.append_children(html, &[head, body]);
+        drop(m);
+
+        handles.insert(handles::DOCUMENT, doc.root_node().id);
+        handles.insert(handles::HTML, html);
+        handles.insert(handles::HEAD, head);
+        handles.insert(handles::BODY, body);
+
+        Self {
+            doc,
+            handles,
+            next_handle: handles::FIRST_DYNAMIC,
+            body: Some(handles::BODY),
+        }
+    }
+
+    /// Resolve a guest handle to a live NodeId.
+    fn node(&self, handle: u64) -> Option<blitz_traits::node_id::NodeId> {
+        let id = *self.handles.get(&handle)?;
+        self.doc.get_node(id).map(|_| id)
+    }
+
+    /// Register a freshly created NodeId under the next ssr-style handle.
+    fn register(&mut self, id: blitz_traits::node_id::NodeId) -> u64 {
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(h, id);
+        h
+    }
+
+    pub fn create_element(&mut self, tag: &str) -> u64 {
+        let id = {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.create_element(qname(tag), Vec::new())
+        };
+        self.register(id)
+    }
+
+    pub fn create_text_node(&mut self, data: &str) -> u64 {
+        let id = {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.create_text_node(data)
+        };
+        self.register(id)
+    }
+
+    pub fn append_child(&mut self, parent: u64, child: u64) -> Option<u64> {
+        let (p, c) = (self.node(parent)?, self.node(child)?);
+        {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.append_children(p, &[c]);
+        }
+        Some(child)
+    }
+
+    pub fn set_text_content(&mut self, handle: u64, text: &str) {
+        if let Some(id) = self.node(handle) {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.set_node_text(id, text);
+        }
+    }
+
+    pub fn set_attribute(&mut self, handle: u64, name: &str, value: &str) {
+        if let Some(id) = self.node(handle) {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.set_attribute(id, qname(name), value);
+        }
+    }
+
+    pub fn text_content(&self, handle: u64) -> Option<String> {
+        let id = self.node(handle)?;
+        Some(self.doc.get_node(id)?.text_content())
+    }
+
+    /// Depth-first search for an element whose `id` attribute matches.
+    pub fn find_by_id(&self, id: &str) -> Option<u64> {
+        self.find(|node| node.attr(local_name!("id")) == Some(id))
+            .and_then(|nid| {
+                self.handles
+                    .iter()
+                    .find(|(_, v)| **v == nid)
+                    .map(|(k, _)| *k)
+            })
+    }
+
+    /// Depth-first search for the first element whose tag matches.
+    pub fn find_by_tag(&self, tag: &str) -> Option<u64> {
+        self.find(|node| {
+            node.element_data()
+                .is_some_and(|e| e.name.local.to_string().eq_ignore_ascii_case(tag))
+        })
+        .and_then(|nid| {
+            self.handles
+                .iter()
+                .find(|(_, v)| **v == nid)
+                .map(|(k, _)| *k)
+        })
+    }
+
+    /// Depth-first search over element nodes; `pred` sees each Node.
+    fn find(
+        &self,
+        pred: impl Fn(&blitz_dom::Node) -> bool,
+    ) -> Option<blitz_traits::node_id::NodeId> {
+        let mut stack = vec![self.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.get_node(id) else {
+                continue;
+            };
+            if node.element_data().is_some() && pred(node) {
+                return Some(id);
+            }
+            for c in &node.children {
+                stack.push(*c);
+            }
+        }
+        None
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.handles.len() + 1 // + the document node itself
+    }
+
+    /// Number of element nodes in the tree (text nodes excluded).
+    pub fn element_count(&self) -> usize {
+        self.handles
+            .values()
+            .filter(|id| {
+                self.doc
+                    .get_node(**id)
+                    .is_some_and(|n| n.element_data().is_some())
+            })
+            .count()
+    }
+}
+
+/// Build a `QualName` in the HTML namespace.
+fn qname(local: &str) -> QualName {
+    QualName::new(None, ns!(html), LocalName::from(local))
+}
+
+use blitz_dom::LocalName;
+
+/// Build an `Attribute` in no namespace.
+fn attr(local: &str, value: &str) -> blitz_dom::Attribute {
+    blitz_dom::Attribute {
+        name: QualName::new(None, ns!(), LocalName::from(local)),
+        value: value.to_owned(),
+    }
+}
+
+/// The host state that implements the browser-world interfaces.
+///
+/// Wraps a `blitz_dom::BaseDocument` (or a lightweight DOM in the early
+/// slices) and provides the native execution environment that
+/// `tairitsu-ssr` provides through its virtual DOM — but without the
+/// HTML intermediate step.
 pub struct HostState {
     pub width: i32,
     pub height: i32,
@@ -73,85 +274,6 @@ pub enum NodeKind {
     },
 }
 
-/// In-memory DOM tree with handle-based access.
-#[derive(Debug, Default)]
-pub struct HostDom {
-    pub nodes: std::collections::HashMap<u64, HostNode>,
-    pub next_handle: u64,
-    pub root: Option<u64>,
-    pub body: Option<u64>,
-}
-
-impl HostDom {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn alloc(&mut self) -> u64 {
-        let h = self.next_handle;
-        self.next_handle += 1;
-        h
-    }
-
-    pub fn create_element(&mut self, tag: &str) -> u64 {
-        let h = self.alloc();
-        self.nodes.insert(
-            h,
-            HostNode {
-                handle: h,
-                kind: NodeKind::Element {
-                    tag: tag.to_owned(),
-                    attributes: Vec::new(),
-                },
-                children: Vec::new(),
-                parent: None,
-            },
-        );
-        h
-    }
-
-    pub fn create_text_node(&mut self, data: &str) -> u64 {
-        let h = self.alloc();
-        self.nodes.insert(
-            h,
-            HostNode {
-                handle: h,
-                kind: NodeKind::Text {
-                    data: data.to_owned(),
-                },
-                children: Vec::new(),
-                parent: None,
-            },
-        );
-        h
-    }
-
-    pub fn append_child(&mut self, parent: u64, child: u64) -> Option<u64> {
-        if !self.nodes.contains_key(&parent) || !self.nodes.contains_key(&child) {
-            return None;
-        }
-        self.nodes.get_mut(&parent)?.children.push(child);
-        self.nodes.get_mut(&child)?.parent = Some(parent);
-        Some(child)
-    }
-
-    pub fn set_text_content(&mut self, handle: u64, text: &str) {
-        if let Some(node) = self.nodes.get_mut(&handle) {
-            node.kind = NodeKind::Text {
-                data: text.to_owned(),
-            };
-        }
-    }
-
-    pub fn set_attribute(&mut self, handle: u64, name: &str, value: &str) {
-        if let Some(node) = self.nodes.get_mut(&handle) {
-            if let NodeKind::Element { attributes, .. } = &mut node.kind {
-                attributes.push((name.to_owned(), value.to_owned()));
-            }
-        }
-    }
-}
-
 // ── Wasmtime host state with the DOM ─────────────────────────────────────
 
 pub struct HostDomState {
@@ -171,7 +293,6 @@ impl HostDomState {
         let body = dom.create_element("body");
         dom.set_attribute(body, "id", "app");
         dom.append_child(html, body);
-        dom.root = Some(html);
         dom.body = Some(body);
         Ok(Self {
             width,
@@ -182,6 +303,11 @@ impl HostDomState {
         })
     }
 }
+
+// SAFETY: `BaseDocument` boxes parser/font/metrics providers that are not
+// `Send`, but the document never leaves the single-threaded wasmtime `Store`
+// that owns it — no reference is shared across threads.
+unsafe impl Send for HostDomState {}
 
 impl WasiView for HostDomState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -314,6 +440,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (local_name, _options): (String, Option<String>)|
          -> Result<(u64,), wasmtime::Error> {
+            eprintln!("[call] document.create-element({local_name})");
             let h = caller.data_mut().dom.create_element(&local_name);
             Ok((h,))
         },
@@ -323,6 +450,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (data,): (String,)|
          -> Result<(u64,), wasmtime::Error> {
+            eprintln!("[call] document.create-text-node(len={})", data.len());
             let h = caller.data_mut().dom.create_text_node(&data);
             Ok((h,))
         },
@@ -332,31 +460,20 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (id,): (String,)|
          -> Result<(Option<u64>,), wasmtime::Error> {
+            eprintln!("[call] get-element-by-id({id:?})");
             // Walk the tree looking for an element with a matching id
             // attribute (the component looks up #app at start).
-            eprintln!("[host] getElementById({id:?}) via document");
-            let dom = &caller.data().dom;
-            let mut found = None;
-            let mut stack: Vec<u64> = dom.root.into_iter().collect();
-            while let Some(h) = stack.pop() {
-                if let Some(node) = dom.nodes.get(&h) {
-                    if let NodeKind::Element { attributes, .. } = &node.kind {
-                        if attributes.iter().any(|(k, v)| k == "id" && v == &id) {
-                            found = Some(h);
-                            break;
-                        }
-                    }
-                    stack.extend(node.children.iter().rev());
-                }
-            }
-            Ok((found,))
+            Ok((caller.data().dom.find_by_id(&id),))
         },
     )?;
     document.func_wrap(
         "get-body",
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (): ()|
-         -> Result<(Option<u64>,), wasmtime::Error> { Ok((caller.data_mut().dom.body,)) },
+         -> Result<(Option<u64>,), wasmtime::Error> {
+            eprintln!("[call] document.get-body");
+            Ok((caller.data_mut().dom.body,))
+        },
     )?;
     drop(document);
 
@@ -367,6 +484,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_, child): (u64, u64)|
          -> Result<(u64,), wasmtime::Error> {
+            eprintln!("[call] append-child({self_} <- {child})");
             Ok((caller
                 .data_mut()
                 .dom
@@ -379,6 +497,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_, value): (u64, Option<String>)|
          -> Result<(), wasmtime::Error> {
+            eprintln!("[call] set-text-content({self_})");
             if let Some(text) = value {
                 caller.data_mut().dom.set_text_content(self_, &text);
             }
@@ -390,14 +509,8 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_,): (u64,)|
          -> Result<(Option<String>,), wasmtime::Error> {
-            let text = match caller.data().dom.nodes.get(&self_) {
-                Some(n) => match &n.kind {
-                    NodeKind::Text { data } => Some(data.clone()),
-                    NodeKind::Element { .. } => None,
-                },
-                None => None,
-            };
-            Ok((text,))
+            eprintln!("[call] get-text-content({self_})");
+            Ok((caller.data().dom.text_content(self_),))
         },
     )?;
     drop(node);
@@ -409,6 +522,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_, name, value): (u64, String, String)|
          -> Result<(), wasmtime::Error> {
+            eprintln!("[call] element.set-attribute({self_} {name}={value})");
             caller.data_mut().dom.set_attribute(self_, &name, &value);
             Ok(())
         },
@@ -434,22 +548,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_self, id): (u64, String)|
          -> Result<(Option<u64>,), wasmtime::Error> {
-            eprintln!("[host] getElementById({id:?}) via parent-node");
-            let dom = &caller.data().dom;
-            let mut found = None;
-            let mut stack: Vec<u64> = dom.root.into_iter().collect();
-            while let Some(h) = stack.pop() {
-                if let Some(node) = dom.nodes.get(&h) {
-                    if let NodeKind::Element { attributes, .. } = &node.kind {
-                        if attributes.iter().any(|(k, v)| k == "id" && v == &id) {
-                            found = Some(h);
-                            break;
-                        }
-                    }
-                    stack.extend(node.children.iter().rev());
-                }
-            }
-            Ok((found,))
+            Ok((caller.data().dom.find_by_id(&id),))
         },
     )?;
     parent.func_wrap(
@@ -457,30 +556,12 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_self, selector): (u64, String)|
          -> Result<(Option<u64>,), wasmtime::Error> {
-            eprintln!("[host] querySelector({selector:?}) via parent-node");
-            let dom = &caller.data().dom;
-            // Support the two forms the fixture uses: "#id" and "tag".
-            let mut found = None;
-            let mut stack: Vec<u64> = dom.root.into_iter().collect();
-            while let Some(h) = stack.pop() {
-                if let Some(node) = dom.nodes.get(&h) {
-                    let hit = match &node.kind {
-                        NodeKind::Element { tag, attributes } => {
-                            if let Some(id) = selector.strip_prefix('#') {
-                                attributes.iter().any(|(k, v)| k == "id" && v == id)
-                            } else {
-                                tag.eq_ignore_ascii_case(&selector)
-                            }
-                        }
-                        _ => false,
-                    };
-                    if hit {
-                        found = Some(h);
-                        break;
-                    }
-                    stack.extend(node.children.iter().rev());
-                }
-            }
+            eprintln!("[call] query-selector({selector:?})");
+            let found = if let Some(id) = selector.strip_prefix('#') {
+                caller.data().dom.find_by_id(id)
+            } else {
+                caller.data().dom.find_by_tag(&selector)
+            };
             Ok((found,))
         },
     )?;
@@ -493,7 +574,13 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         "add-event-listener",
         |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_target, _event_type, _use_capture): (u64, String, bool)|
-         -> Result<(Result<u64, String>,), wasmtime::Error> { Ok((Ok(0xfeed_u64),)) },
+         -> Result<(Result<u64, String>,), wasmtime::Error> {
+            eprintln!(
+                "[call] event-target.add-event-listener({} on {_target})",
+                _event_type
+            );
+            Ok((Ok(0xfeed_u64),))
+        },
     )?;
     event_target.func_wrap(
         "remove-event-listener",
@@ -563,14 +650,71 @@ mod run_tests {
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         let outcome = lifecycle.call_start(&mut store);
 
-        let nodes = store.data().dom.nodes.len();
-        let elements = store
-            .data()
-            .dom
-            .nodes
-            .values()
-            .filter(|n| matches!(n.kind, NodeKind::Element { .. }))
-            .count();
+        let nodes = store.data().dom.node_count();
+        let elements = store.data().dom.element_count();
+        {
+            let dom = &store.data().dom;
+            let root = dom.doc.root_node();
+            eprintln!(
+                "[host] root id={:?} children={} first-child-tag={:?}",
+                root.id.as_u64(),
+                root.children.len(),
+                root.children
+                    .first()
+                    .and_then(|c| dom.doc.get_node(*c))
+                    .map(|n| n.element_data().map(|e| e.name.local.to_string()))
+            );
+            let mut stack: Vec<(blitz_traits::node_id::NodeId, usize)> =
+                root.children.iter().map(|c| (*c, 1usize)).collect();
+            let mut shown = 0;
+            while let Some((h, depth)) = stack.pop() {
+                let Some(n) = dom.doc.get_node(h) else {
+                    eprintln!("[host] WALK {h:?} UNRESOLVED at depth {depth}");
+                    continue;
+                };
+                shown += 1;
+                if shown <= 10 {
+                    eprintln!(
+                        "[host] WALK d{depth} {:?} tag={:?} children={}",
+                        h.as_u64(),
+                        n.element_data().map(|e| e.name.local.to_string()),
+                        n.children.len()
+                    );
+                }
+                for c in &n.children {
+                    stack.push((*c, depth + 1));
+                }
+            }
+            eprintln!("[host] WALK total from root = {shown}");
+            if let Some(body) = dom
+                .body
+                .and_then(|b| dom.doc.get_node(blitz_traits::node_id::NodeId::from_u64(b)))
+            {
+                eprintln!("[host] body children={} ", body.children.len());
+                let mut stack = vec![body.id];
+                let mut walked = 0usize;
+                while let Some(h) = stack.pop() {
+                    let Some(n) = dom.doc.get_node(h) else {
+                        eprintln!("[host] WALK: {h:?} UNRESOLVED");
+                        continue;
+                    };
+                    walked += 1;
+                    if walked <= 6 {
+                        let tag = n.element_data().map(|e| e.name.local.to_string());
+                        eprintln!(
+                            "[host] WALK {h:?} tag={tag:?} children={}",
+                            n.children.len()
+                        );
+                    }
+                    for c in &n.children {
+                        stack.push(*c);
+                    }
+                }
+                eprintln!("[host] walk from body reached {walked} nodes");
+            } else {
+                eprintln!("[host] body handle no longer resolves!");
+            }
+        }
         eprintln!("[host] DOM after run: {nodes} nodes ({elements} elements)");
 
         // The fixture carries a known guest bug: its own `#app` lookup panics
