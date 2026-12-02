@@ -748,7 +748,7 @@ mod run_tests {
             eprintln!("[host] WALK total from root = {shown}");
             if let Some(body) = dom
                 .body
-                .and_then(|b| dom.doc.get_node(blitz_traits::node_id::NodeId::from_u64(b)))
+                .and_then(|b| dom.node(b).and_then(|id| dom.doc.get_node(id)))
             {
                 eprintln!("[host] body children={} ", body.children.len());
                 let mut stack = vec![body.id];
