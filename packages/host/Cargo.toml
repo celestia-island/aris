@@ -9,8 +9,12 @@ description = "Native WASM component host for aris"
 
 [dependencies]
 anyhow.workspace = true
+aris-render = { path = "../render", default-features = false, features = ["core", "render"] }
 tracing.workspace = true
 blitz-dom = { version = "=0.3.0-beta.5", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.5" }
 wasmtime = { version = "48", features = ["component-model"] }
 wasmtime-wasi = { version = "48", features = ["default"] }
+
+[dev-dependencies]
+aris-wasm = { path = "../wasm" }

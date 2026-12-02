@@ -1,5 +1,6 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::new_without_default)]
+#![allow(clippy::chunks_exact_to_as_chunks)]
 #![allow(clippy::drop_non_drop)]
 #![allow(unused_variables)]
 #![allow(unused_mut)]

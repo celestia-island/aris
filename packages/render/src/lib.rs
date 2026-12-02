@@ -829,3 +829,46 @@ mod depth_guard_caller_pins {
         }
     }
 }
+
+/// Renders an already-built [`BaseDocument`] into a pixel buffer.
+///
+/// This is the native host's render funnel: a WASM component builds the
+/// document directly through the host (no HTML intermediate), and this
+/// function shares the exact resolve + paint pipeline that `render_html`
+/// uses — same UA stylesheet, same Vello CPU rasterizer.
+#[cfg(feature = "render")]
+pub fn render_native_document(
+    doc: &mut blitz_dom::BaseDocument,
+    config: &RenderConfig,
+) -> anyhow::Result<Frame> {
+    let width = config.width;
+    let height = config.height;
+    let scale = config.scale as f64;
+
+    // UA baseline: same sheet render_html installs, so a document that
+    // ships no CSS still paints black-on-white rather than transparent.
+    doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(DEFAULT_UA_STYLESHEET));
+
+    // Depth guard BEFORE resolve (same rationale as render_html: past the
+    // bound the layout recursion overflows the stack, which a catch_unwind
+    // cannot intercept).
+    if let Some(depth) = depth_guard::over_depth_bound(doc) {
+        let max = depth_guard::max_dom_depth();
+        anyhow::bail!(
+            "document rejected: nesting depth {depth} exceeds the supported maximum {max}"
+        );
+    }
+
+    doc.resolve(0.0);
+
+    use anyrender::ImageRenderer as _;
+    let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width, height);
+    let mut frame = Frame::new(width, height);
+    renderer.render(
+        |scene| {
+            blitz_paint::paint_scene(scene, doc, scale, width, height, 0, 0);
+        },
+        &mut frame.rgba,
+    );
+    Ok(frame)
+}
