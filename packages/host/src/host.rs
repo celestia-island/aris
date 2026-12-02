@@ -218,15 +218,22 @@ impl HostDom {
         None
     }
 
-    /// True when `ancestor` is on `descendant`'s parent chain.
-    pub fn is_ancestor(&self, ancestor: u64, descendant: u64) -> bool {
-        if ancestor == descendant {
+    /// True when the element at `ancestor_handle` is on the parent chain of
+    /// the element at `descendant_handle`. Both are ssr-style guest handles:
+    /// resolving them through the handle map is mandatory — a raw
+    /// `NodeId::from_u64(handle)` would only accidentally parse (slotmap
+    /// versions make the two id spaces disjoint).
+    pub fn is_ancestor(&self, ancestor_handle: u64, descendant_handle: u64) -> bool {
+        if ancestor_handle == descendant_handle {
             return true;
         }
-        let Some(a) = self.node(ancestor) else {
+        let Some(a) = self.node(ancestor_handle) else {
             return false;
         };
-        let mut cur = blitz_traits::node_id::NodeId::from_u64(descendant);
+        let Some(d) = self.node(descendant_handle) else {
+            return false;
+        };
+        let mut cur = d;
         while let Some(node) = self.doc.get_node(cur) {
             match node.parent {
                 Some(p) if p == a => return true,
@@ -257,7 +264,9 @@ impl HostDom {
 /// The host state that implements the browser-world interfaces: a
 /// `BaseDocument` the component mutates directly, plus the WASI context.
 /// One registered listener: the guest's interest in events of `event_type`
-/// on `target` (0 = document-wide).
+/// on `target`. (A document-wide listener would be target = the document
+/// handle; a literal 0 does NOT mean document-wide — handles::DOCUMENT is
+/// the value, and the bubble walk resolves handles, not raw zeros.)
 #[derive(Debug, Clone)]
 pub struct Listener {
     pub id: u64,
@@ -324,6 +333,7 @@ impl HostDomState {
                 matched.push(l.id);
             }
         }
+        matched.sort_unstable(); // HashMap iteration order is not dispatch order
         for id in matched {
             self.queue.push_back(QueuedEvent {
                 listener_id: id,
@@ -935,11 +945,14 @@ mod pixel_tests {
 /// `on-*` exports, in queue order.
 ///
 /// Contract (P4): host functions never re-enter the component — they only
-/// enqueue. The main loop calls this after each export call returns. If a
-/// pumped callback enqueues more events (via add-event-listener or a future
-/// dispatching host function), they stay queued and are drained by the NEXT
-/// pump — bounded by the caller's loop, so a callback that always enqueues
-/// cannot livelock the pump itself.
+/// enqueue; the main loop calls this after each export call returns, and
+/// this drain runs to exhaustion. Consequences worth stating plainly:
+/// events a guest callback enqueues mid-pump (via a future dispatching
+/// host function) are drained within the SAME pump call, and a callback
+/// that enqueues unconditionally would livelock this loop. Today no host
+/// function dispatches from inside a callback, so the loop always
+/// terminates; if one is added, bound it (round cap) or switch to the
+/// deferred variant the P4 plan tables as S2.
 pub fn pump_events(
     store: &mut wasmtime::Store<HostDomState>,
     instance: &wasmtime::component::Instance,
@@ -1061,11 +1074,13 @@ mod p4_tests {
         Ok(())
     }
 
-    /// P4 negative control (the plan's re-entrancy probe): a host function
-    /// called DURING the pump only enqueues — the in-pump guest call cannot
-    /// recurse into the pump, and the new event is drained by the next pump.
+    /// P4 re-entrancy probe: an enqueue landing between two pumps sits in
+    /// the queue and is drained exactly once by the follow-up pump. (True
+    /// mid-pump enqueue — a guest callback dispatching from inside
+    /// `pump_events` — cannot be constructed today: no host function
+    /// dispatches from inside a callback; see the pump contract comment.)
     #[test]
-    fn events_during_pump_are_queued_not_reentered() -> Result<(), Box<dyn std::error::Error>> {
+    fn mid_window_enqueue_sits_until_next_pump() -> Result<(), Box<dyn std::error::Error>> {
         let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
         let engine = wasmtime::Engine::default();
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
