@@ -15,8 +15,14 @@ aris-render = { path = "../render" }
 # loads a WASM Component (wasm32-wasip2), instantiates it with the
 # tairitsu-browser:full WIT world, calls lifecycle::start, and returns the
 # rendered body HTML string. 0.6 pins the tairitsu-browser world to 0.6 (the
-# 0.5 family pinned 0.5.26); the public API (SsrConfig, render_to_html) is
-# unchanged. Local development override stays:
+# 0.5 family pinned 0.5.26) and adds an execution-bounds subsystem that
+# render_to_html always applies: DEFAULT_FUEL 100 M, DEFAULT_TIMEOUT 3 s,
+# DEFAULT_MAX_MEMORY_BYTES 64 MiB, MAX_COMPONENT_BYTES 8 MiB, plus a
+# process-wide shared engine and a 32-entry compiled-component cache.
+# SsrConfig gains two tuning fields (ssr_fuel, ssr_timeout_ms); `new` and
+# `render_to_html` keep their signatures, so the call sites here are
+# unchanged — but the behaviour is not: every render is now bounded.
+# Local development override stays:
 #   [patch.crates-io]
 #   tairitsu-ssr = { path = "<celestia>/tairitsu/packages/ssr" }
 tairitsu-ssr = "0.6"
