@@ -21,12 +21,12 @@ pub mod browser;
 #[cfg(feature = "js")]
 pub mod js_runtime;
 
-#[cfg(feature = "render")]
+#[cfg(feature = "core")]
 pub mod engine;
 
 /// Load-time DOM-depth guard (see module docs for the measured crash
 /// thresholds it exists for).
-#[cfg(feature = "render")]
+#[cfg(feature = "core")]
 pub mod depth_guard;
 
 #[cfg(feature = "js")]
@@ -38,13 +38,13 @@ use anyrender::ImageRenderer;
 /// Embedded fallback font for headless/fbdev builds where `system_fonts` is off.
 /// DejaVu Sans (latin-400) — SIL-compatible open-source license
 /// (see `assets/LICENSE.dejavu`).
-#[cfg(feature = "render")]
+#[cfg(any(feature = "core", feature = "render"))]
 pub(crate) const EMBEDDED_FONT: &[u8] = include_bytes!("../assets/font.ttf");
 
 /// Embedded monospace font for terminal/console output (kei vtty).
 /// DejaVu Sans Mono, subset to Basic Latin + Latin-1 + box-drawing (~41 KB)
 /// so it registers fast and stays small enough for embedded targets.
-#[cfg(feature = "render")]
+#[cfg(any(feature = "core", feature = "render"))]
 pub(crate) const EMBEDDED_MONO_FONT: &[u8] = include_bytes!("../assets/font-mono.ttf");
 
 /// Raw bytes of the embedded proportional font (DejaVu Sans).
@@ -68,7 +68,7 @@ pub fn embedded_mono_font() -> &'static [u8] {
 /// `sans-serif`/`monospace` match zero fonts and parley lays out no glyphs —
 /// the "text does not render" bug seen on kei. Here we map every generic
 /// family and the common scripts onto the embedded faces.
-#[cfg(feature = "render")]
+#[cfg(feature = "core")]
 pub fn new_embedded_font_context() -> parley::FontContext {
     use parley::fontique::{
         Blob, Collection, CollectionOptions, FallbackKey, GenericFamily, Script, SourceCache,
