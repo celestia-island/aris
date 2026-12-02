@@ -989,11 +989,19 @@ pub fn pump_events(
                     alt_key: false,
                     meta_key: false,
                 };
+                // The event handle is a literal 0 for now: the host does
+                // not mint DOM event objects yet, so prevent-default /
+                // stop-propagation (stubbed) have nothing to look up. The
+                // WIT's "unique handle to a DOM event" invites the wrong
+                // reading; minting real ones lands with the interaction
+                // slice.
                 callbacks
                     .call_on_mouse_event(&mut *store, ev.listener_id, 0, data)
                     .map_err(|e| anyhow::anyhow!("on-mouse-event call failed: {e}"))?;
             }
             _ => {
+                // Same literal event-handle 0 as above — see the note on
+                // the mouse-event call.
                 callbacks
                     .call_on_generic_event(&mut *store, ev.listener_id, 0, &ev.event_type)
                     .map_err(|e| anyhow::anyhow!("on-generic-event call failed: {e}"))?;
