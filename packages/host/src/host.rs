@@ -194,7 +194,11 @@ impl HostDom {
         })
     }
 
-    /// Depth-first search over element nodes; `pred` sees each Node.
+    /// Depth-first search over element nodes in document order; `pred`
+    /// sees each Node. Children are pushed reversed so the first child
+    /// pops first — a plain in-order push would explore the last subtree
+    /// first and return the LAST match, violating the first-match
+    /// contract `querySelector` has.
     fn find(
         &self,
         pred: impl Fn(&blitz_dom::Node) -> bool,
@@ -207,7 +211,7 @@ impl HostDom {
             if node.element_data().is_some() && pred(node) {
                 return Some(id);
             }
-            for c in &node.children {
+            for c in node.children.iter().rev() {
                 stack.push(*c);
             }
         }
@@ -760,7 +764,29 @@ mod pixel_tests {
 
         let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
-        match lifecycle.call_start(&mut store) {
+        let outcome = lifecycle.call_start(&mut store);
+
+        // Content pin: an empty-document run would paint a white page and
+        // satisfy the non-black assertions below, so the component's output
+        // must be reachable from the painted root before rendering. (This
+        // guard lives here as well as in `fixture_runs_lifecycle_start`
+        // because the pixel test is the acceptance artifact.)
+        let mut reach = vec![store.data().dom.doc.root_node().id];
+        let mut reached = 0usize;
+        while let Some(h) = reach.pop() {
+            if let Some(n) = store.data().dom.doc.get_node(h) {
+                reached += 1;
+                for c in &n.children {
+                    reach.push(*c);
+                }
+            }
+        }
+        assert!(
+            reached > 100,
+            "the painted tree does not contain the component's content: root reaches {reached} nodes"
+        );
+
+        match outcome {
             Ok(Ok(())) => {}
             outcome => eprintln!("[host] lifecycle outcome: {outcome:?}"),
         }
