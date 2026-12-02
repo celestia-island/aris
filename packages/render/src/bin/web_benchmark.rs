@@ -80,9 +80,17 @@ impl blitz_traits::net::NetProvider for BenchNetProvider {
         handler: Box<dyn blitz_traits::net::NetHandler>,
     ) {
         let url = request.url.to_string();
+        if std::env::var("ARIS_BENCH_VERBOSE").is_ok() {
+            eprintln!("FETCH {url}");
+        }
         let client = self.client.clone();
         std::thread::spawn(move || match fetch_bytes(&client, &url) {
-            Ok(bytes) => handler.bytes(url, bytes::Bytes::from(bytes)),
+            Ok(bytes) => {
+                if std::env::var("ARIS_BENCH_VERBOSE").is_ok() {
+                    eprintln!("DELIVER {url} ({} bytes)", bytes.len());
+                }
+                handler.bytes(url, bytes::Bytes::from(bytes))
+            }
             Err(e) => {
                 // `NetHandler` has no failure channel: report on stderr and
                 // deliver an empty body so the renderer does not wait forever.

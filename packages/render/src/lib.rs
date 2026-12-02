@@ -236,6 +236,104 @@ impl Frame {
     }
 }
 
+/// A `NetProvider` for the synchronous render funnels: `data:` and `file://`
+/// only, resolved on the calling thread.
+///
+/// `render_html*` used to run with blitz-dom's `DummyNetProvider`, so *no*
+/// subresource ever resolved — not even a `data:` URI, which needs no I/O at
+/// all. An `<img src="data:image/svg+xml;base64,…">` was laid out and left
+/// blank (that is why `offline_svg_test` reported "no red pixels"). This
+/// provider answers the two schemes a self-contained render can honour; remote
+/// http(s) still needs an explicit provider (see the `net` feature and the
+/// `web_benchmark` binary).
+#[cfg(feature = "render")]
+struct LocalNetProvider;
+
+#[cfg(feature = "render")]
+impl blitz_traits::net::NetProvider for LocalNetProvider {
+    fn fetch(
+        &self,
+        _doc_id: usize,
+        request: blitz_traits::net::Request,
+        handler: Box<dyn blitz_traits::net::NetHandler>,
+    ) {
+        let url = request.url.to_string();
+        let resolved = url.clone();
+        let payload = local_resource(&url).unwrap_or_default();
+        handler.bytes(resolved, blitz_traits::net::Bytes::from(payload));
+    }
+}
+
+/// Read a `data:` or `file://` resource. Anything else yields an empty body.
+#[cfg(feature = "render")]
+fn local_resource(url: &str) -> Option<Vec<u8>> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        if meta.ends_with(";base64") {
+            return base64_decode(payload);
+        }
+        // A non-base64 `data:` body is percent-encoded text.
+        return Some(percent_decode(payload));
+    }
+    if let Some(path) = url.strip_prefix("file://") {
+        return std::fs::read(path).ok();
+    }
+    None
+}
+
+#[cfg(feature = "render")]
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Minimal base64 decoder (RFC 4648 alphabet, `=` padding), so the render
+/// crate needs no extra dependency for `data:` URIs.
+#[cfg(feature = "render")]
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u8> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = value(c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Renders an HTML string into a pixel buffer using Blitz + Vello CPU.
 #[cfg(feature = "render")]
 pub fn render_html(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
@@ -269,6 +367,7 @@ pub fn render_html(html: &str, config: &RenderConfig) -> anyhow::Result<Frame> {
 
     let doc_config = DocumentConfig {
         viewport: Some(viewport),
+        net_provider: Some(std::sync::Arc::new(LocalNetProvider)),
         font_ctx: Some(font_ctx),
         ..Default::default()
     };
@@ -389,6 +488,7 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
 
     let doc_config = DocumentConfig {
         viewport: Some(viewport),
+        net_provider: Some(std::sync::Arc::new(LocalNetProvider)),
         font_ctx: Some(font_ctx),
         ..Default::default()
     };
@@ -397,6 +497,12 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
     // Base document styling, so a page that ships no CSS is still black-on-white
     // rather than transparent (see `DEFAULT_UA_STYLESHEET`).
     doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(DEFAULT_UA_STYLESHEET));
+    // Drain the subresource callbacks this provider answered synchronously
+    // (`data:` URIs, local files). Without a pump the fetched bytes sit in the
+    // message queue and the image never reaches the tree.
+    for _ in 0..8 {
+        doc.handle_messages();
+    }
     // Depth guard BEFORE resolve: past the bound the taffy block-layout
     // recursion inside resolve overflows the stack (process kill; see
     // depth_guard module docs). Refuse with an explicit error instead.

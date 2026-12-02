@@ -98,7 +98,10 @@ render = ["core",
 ]
 # Enable system-fonts on blitz-dom for text rendering (requires fontconfig).
 # Disable for musl cross-compile: cargo build --no-default-features
-desktop = ["blitz-dom/system-fonts", "blitz-dom/svg"]
+# `blitz-paint/svg` is what actually DRAWS an SVG; `blitz-dom/svg` only parses
+# and decodes it. Enabling just the latter leaves images laid out but blank
+# (measured: offline_svg_test reported 0 red and 0 white pixels).
+desktop = ["blitz-dom/system-fonts", "blitz-paint/svg"]
 # Execute <script> blocks via Boa before rendering.
 js = ["render", "dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
 # PNG encoding/decoding only (for pre-rendered framebuffer assets, e.g. the
@@ -106,7 +109,7 @@ js = ["render", "dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
 png = ["dep:png"]
 # Blocking HTTP(S) fetching for the headless page benchmark. Deliberately not
 # tied to `winit`: the benchmark renders offscreen and never opens a window.
-net = ["render", "dep:reqwest", "dep:bytes"]
+net = ["render", "dep:reqwest", "dep:bytes", "blitz-paint/svg", "blitz-dom/tracing"]
 # Desktop browser output via winit + softbuffer (Windows/Linux/macOS), with
 # a full browser chrome: address bar, back/forward, HTTP networking.
 winit = [
