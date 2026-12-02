@@ -54,3 +54,4 @@ tests/tests/
 .mimosa/
 # Frame dumps from the engine_host example (it writes into cwd).
 *.ppm
+/bench/out/
