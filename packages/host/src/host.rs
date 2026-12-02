@@ -321,8 +321,12 @@ impl HostDomState {
     }
 
     /// Queue an event for every listener whose type matches, walking the
-    /// target's ancestor chain (bubble semantics: target first, then
-    /// ancestors). No guest re-entry happens here — the pump drains later.
+    /// target's ancestor chain. **Dispatch order is registration order**
+    /// (listener id), not DOM bubble order: the target's own listener is
+    /// not guaranteed to fire before an ancestor's. Real target-first
+    /// capture/bubble ordering is deferred to the interaction slice along
+    /// with the `capture` flag, which is stored but not yet consulted.
+    /// No guest re-entry happens here — the pump drains later.
     pub fn enqueue_event(&mut self, target: u64, event_type: &str, client_x: f64, client_y: f64) {
         // Collect matching listener ids first (borrow ends before queuing).
         let mut matched: Vec<u64> = Vec::new();
@@ -1051,13 +1055,19 @@ mod p4_tests {
         // the real shape the component subscribed to. Bubble semantics may
         // add ancestor listeners of the same type; assert the original
         // listener is among the queued.
+        // Deterministic subject: the lowest-id listener of a FIXED
+        // event type. Selecting by id alone is not reproducible — the
+        // fixture assigns ids in its own (varying) registration order, so
+        // "id 1" can be any event type and would drive a different
+        // dispatch arm from run to run.
         let first = store
             .data()
             .listeners
             .values()
+            .filter(|l| l.event_type == "mousemove")
             .min_by_key(|l| l.id)
             .cloned()
-            .unwrap();
+            .expect("the fixture registers a mousemove listener");
         eprintln!(
             "[p4] dispatching {} on target {} (listener {})",
             first.event_type, first.target, first.id
@@ -1068,7 +1078,14 @@ mod p4_tests {
         let queued = store.data().queue.len();
         let ids: Vec<u64> = store.data().queue.iter().map(|e| e.listener_id).collect();
         eprintln!("[p4] queued {queued} events, listener ids {ids:?}");
-        assert!(queued > 0, "enqueue matched no listener");
+        // Exactly one: the dispatched listener. (Same-type ancestor listeners
+        // would add more — the fixture registers per-element mouseenter /
+        // mouseleave / mousemove, so this holds today; if it gains an
+        // ancestor listener of the matched type this needs revisiting.)
+        assert_eq!(
+            queued, 1,
+            "expected exactly the dispatched listener, got {queued}"
+        );
         assert!(
             ids.contains(&first.id),
             "the targeted listener {first:?} was not queued"
@@ -1115,13 +1132,19 @@ mod p4_tests {
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
 
+        // Deterministic subject: the lowest-id listener of a FIXED
+        // event type. Selecting by id alone is not reproducible — the
+        // fixture assigns ids in its own (varying) registration order, so
+        // "id 1" can be any event type and would drive a different
+        // dispatch arm from run to run.
         let first = store
             .data()
             .listeners
             .values()
+            .filter(|l| l.event_type == "mousemove")
             .min_by_key(|l| l.id)
             .cloned()
-            .unwrap();
+            .expect("the fixture registers a mousemove listener");
         store
             .data_mut()
             .enqueue_event(first.target, &first.event_type, 0.0, 0.0);
