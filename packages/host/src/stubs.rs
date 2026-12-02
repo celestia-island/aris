@@ -15,6 +15,9 @@ use wasmtime::component::Linker;
 // names. The bindgen generates them as CamelCase types; alias them so the
 // generated code resolves.
 use crate::bindings::tairitsu_browser::full::component_types::ContentEditableState as content_editable_state;
+// DomRect is generated per-interface (each `use`s the shared component-types
+// record); any namespace resolves to the same wasmtime type identity.
+use crate::bindings::tairitsu_browser::full::element::DomRect;
 use anyhow::Result;
 
 include!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
@@ -23,5 +26,15 @@ include!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
 /// wasmtime 48's Error is no longer anyhow::Error, so the generated stubs
 /// call this helper instead of anyhow::anyhow!.
 pub(crate) fn wasmtime_error_stub() -> wasmtime::Error {
+    wasmtime::Error::msg("Browser-only operation not available in aris-host")
+}
+
+/// Record which stubbed operation the guest called, then fail it.
+///
+/// The P3 static slice only guarantees the core DOM functions; every stub
+/// call is a discovery datum — it tells us which interface the component
+/// reaches next and therefore what to implement next.
+pub(crate) fn stub_error(interface: &str, function: &str) -> wasmtime::Error {
+    eprintln!("[host] STUB HIT: {interface}#{function}");
     wasmtime::Error::msg("Browser-only operation not available in aris-host")
 }

@@ -53,11 +53,53 @@ fn main() {
     .into_iter()
     .collect();
 
+    // Functions that aris-host implements manually in host.rs
+    // (register_core_dom): the stub generator skips these so the real
+    // handlers are the only registration (wasmtime rejects duplicates).
+    let manual_functions: std::collections::HashMap<&'static str, HashSet<&'static str>> = [
+        (
+            "document",
+            ["create-element", "create-text-node", "get-element-by-id", "get-body"]
+                .into_iter()
+                .collect(),
+        ),
+        (
+            "node",
+            ["append-child", "set-text-content", "get-text-content"]
+                .into_iter()
+                .collect(),
+        ),
+        ("element", ["set-attribute"].into_iter().collect()),
+        (
+            "parent-node",
+            ["append-child", "get-element-by-id", "query-selector"]
+                .into_iter()
+                .collect(),
+        ),
+        (
+            "element-css-inline-style",
+            ["set-property"].into_iter().collect(),
+        ),
+        (
+            "event-target",
+            [
+                "add-event-listener",
+                "remove-event-listener",
+                "prevent-default",
+                "stop-propagation",
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
     // Parse the WIT file to find all interfaces and their functions
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
-    let generated_code = generate_stubs(&interfaces);
+    let generated_code = generate_stubs(&interfaces, &manual_functions);
 
     // Write to the generated file
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
@@ -192,7 +234,7 @@ fn parse_function(line: &str) -> Option<WitFunction> {
 }
 
 /// Generate the stub implementations code
-fn generate_stubs(interfaces: &[WitInterface]) -> String {
+fn generate_stubs(interfaces: &[WitInterface], manual_functions: &std::collections::HashMap<&str, HashSet<&str>>) -> String {
     let mut code = String::new();
 
     code.push_str("// Auto-generated aris-host stub implementations\n");
@@ -206,7 +248,7 @@ fn generate_stubs(interfaces: &[WitInterface]) -> String {
 
     // Generate individual interface registration functions
     for interface in interfaces {
-        code.push_str(&generate_interface_registration(interface));
+        code.push_str(&generate_interface_registration(interface, manual_functions));
     }
 
     // Generate the top-level registration function
@@ -227,7 +269,7 @@ fn generate_stubs(interfaces: &[WitInterface]) -> String {
 }
 
 /// Generate registration function for a single interface
-fn generate_interface_registration(interface: &WitInterface) -> String {
+fn generate_interface_registration(interface: &WitInterface, manual_functions: &std::collections::HashMap<&str, HashSet<&str>>) -> String {
     let mut code = String::new();
     let fn_name = sanitize_identifier(&interface.name);
     let wit_name = &interface.name;
@@ -250,7 +292,13 @@ fn generate_interface_registration(interface: &WitInterface) -> String {
             wit_name
         ));
 
+        let skip = manual_functions.get(wit_name.as_str());
         for func in &interface.functions {
+            if let Some(skip_set) = skip {
+                if skip_set.contains(func.name.as_str()) {
+                    continue;
+                }
+            }
             code.push_str(&generate_function_stub(func, wit_name));
         }
 
@@ -263,7 +311,7 @@ fn generate_interface_registration(interface: &WitInterface) -> String {
 }
 
 /// Generate stub implementation for a single function
-fn generate_function_stub(func: &WitFunction, _interface_name: &str) -> String {
+fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
     let mut code = String::new();
     let func_name = &func.name;
 
@@ -312,7 +360,7 @@ fn generate_function_stub(func: &WitFunction, _interface_name: &str) -> String {
 
     // Generate the return value
     let return_stmt = if let Some(ret) = &func.return_type {
-        get_stub_return_value(ret)
+        get_stub_return_value(ret, interface_name, &func.name)
     } else {
         "Ok(())".to_string()
     };
@@ -428,7 +476,7 @@ fn map_wit_type_to_rust(wit_type: &str) -> String {
         // Handle custom handle types (e.g., mutation-record-handle -> u64)
         t if t.ends_with("-handle") => "u64".to_string(),
         // Handle common record types
-        "dom-rect" => "(f64, f64, f64, f64)".to_string(),
+                "dom-rect" => "DomRect".to_string(),
         "mouse-event-data" => "u64".to_string(), // Simplified for SSR
         "keyboard-event-data" => "u64".to_string(),
         "focus-event-data" => "u64".to_string(),
@@ -458,11 +506,11 @@ fn map_wit_type_to_rust(wit_type: &str) -> String {
 }
 
 /// Get stub return value for a return type
-fn get_stub_return_value(wit_type: &str) -> String {
+fn get_stub_return_value(wit_type: &str, interface_name: &str, func_name: &str) -> String {
     // wasmtime func_wrap expects Result<T, wasmtime::Error>
     // For WIT result<T, E> types, we always return an error
     if wit_type.starts_with("result<") {
-        return "Err(crate::stubs::wasmtime_error_stub())".to_string();
+        return format!("Err(crate::stubs::stub_error(\"{}\", \"{}\"))", interface_name, func_name);
     }
 
     if wit_type.starts_with("option<") {
@@ -479,7 +527,7 @@ fn get_stub_return_value(wit_type: &str) -> String {
         "char" => "Ok(('\\0',))".to_string(),
         "_" => "Ok(())".to_string(),
         // Handle common record types
-        "dom-rect" => "Ok((0.0, 0.0, 0.0, 0.0))".to_string(),
+                "dom-rect" => "Ok((DomRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },))".to_string(),
         t if t.starts_with("list<") => "Ok((Vec::new(),))".to_string(),
         t if t.starts_with('(') && t.ends_with(')') => {
             // Handle tuples (e.g., (f64, f64, f64, f64))
