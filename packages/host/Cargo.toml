@@ -12,5 +12,5 @@ anyhow.workspace = true
 tracing.workspace = true
 tairitsu = "0.6"
 tairitsu-browser-worlds = "0.6"
-wasmtime = "48"
-wasmtime-wasi = "48"
+wasmtime = { version = "48", features = ["component-model"] }
+wasmtime-wasi = { version = "48", features = ["default"] }
