@@ -1051,7 +1051,13 @@ mod p4_tests {
         // the real shape the component subscribed to. Bubble semantics may
         // add ancestor listeners of the same type; assert the original
         // listener is among the queued.
-        let first = store.data().listeners.values().next().cloned().unwrap();
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .min_by_key(|l| l.id)
+            .cloned()
+            .unwrap();
         eprintln!(
             "[p4] dispatching {} on target {} (listener {})",
             first.event_type, first.target, first.id
@@ -1109,7 +1115,13 @@ mod p4_tests {
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
 
-        let first = store.data().listeners.values().next().cloned().unwrap();
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .min_by_key(|l| l.id)
+            .cloned()
+            .unwrap();
         store
             .data_mut()
             .enqueue_event(first.target, &first.event_type, 0.0, 0.0);
