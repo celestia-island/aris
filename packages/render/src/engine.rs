@@ -105,6 +105,11 @@ impl EngineDocument {
         let (rejected, html) = crate::depth_guard::vet_before_scripts(html, |raw| raw.to_owned());
 
         let mut doc = HtmlDocument::from_html(&html, doc_config);
+        // A caller-supplied sheet is additive on top of the base one, so an
+        // embedder can extend the defaults without losing them.
+        doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(
+            crate::DEFAULT_UA_STYLESHEET,
+        ));
         if let Some(sheet) = ua_stylesheet {
             doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(&sheet));
         }

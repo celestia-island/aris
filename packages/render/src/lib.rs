@@ -15,7 +15,9 @@ pub use fbdev::FbDevBackend;
 #[cfg(feature = "winit")]
 pub mod winit_backend;
 
-#[cfg(feature = "winit")]
+// `browser` hosts the HTTP net provider used by both the winit browser and the
+// headless `web_benchmark`, so it is gated on either.
+#[cfg(any(feature = "winit", feature = "net"))]
 pub mod browser;
 
 #[cfg(feature = "js")]
@@ -174,6 +176,30 @@ impl Default for RenderConfig {
         }
     }
 }
+
+/// The user-agent stylesheet every render path injects before the page's own
+/// CSS.
+///
+/// Without it a document that ships no CSS of its own paints a *transparent*
+/// background, which a framebuffer or PNG then shows as black — a plain
+/// `<p>hello</p>` came out as white-on-black rather than the black-on-white a
+/// browser shows (measured with PR #209's benchmark: `sum` over the RGBA buffer
+/// was 71 531 for a 400x200 frame that should have been almost entirely white).
+///
+/// These are the load-bearing parts of a browser's default sheet, not a full
+/// one: canvas colour, default text colour, a readable base size, and the
+/// margins that keep text off the window edge. User-agent rules have the lowest
+/// priority, so any page CSS still overrides them.
+pub const DEFAULT_UA_STYLESHEET: &str = "\
+html, body { background-color: #ffffff; color: #000000; }\
+body { margin: 8px; font-family: sans-serif; font-size: 16px; line-height: 1.4; }\
+p, blockquote, figure { margin: 1em 0; }\
+h1 { font-size: 2em; margin: 0.67em 0; }\
+h2 { font-size: 1.5em; margin: 0.83em 0; }\
+h3 { font-size: 1.17em; margin: 1em 0; }\
+a { color: #0000ee; text-decoration: underline; }\
+img { max-width: 100%; }\
+";
 
 /// A rendered frame as an RGBA pixel buffer.
 #[derive(Debug)]
@@ -368,6 +394,9 @@ pub fn render_html_with_font(html: &str, config: &RenderConfig) -> anyhow::Resul
     };
 
     let mut doc = HtmlDocument::from_html(html, doc_config);
+    // Base document styling, so a page that ships no CSS is still black-on-white
+    // rather than transparent (see `DEFAULT_UA_STYLESHEET`).
+    doc.add_user_agent_stylesheet(blitz_dom::UserAgentStylesheet::parse(DEFAULT_UA_STYLESHEET));
     // Depth guard BEFORE resolve: past the bound the taffy block-layout
     // recursion inside resolve overflows the stack (process kill; see
     // depth_guard module docs). Refuse with an explicit error instead.

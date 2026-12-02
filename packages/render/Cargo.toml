@@ -104,6 +104,9 @@ js = ["render", "dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
 # PNG encoding/decoding only (for pre-rendered framebuffer assets, e.g. the
 # kei vtty console frame embedded by kei_tty).
 png = ["dep:png"]
+# Blocking HTTP(S) fetching for the headless page benchmark. Deliberately not
+# tied to `winit`: the benchmark renders offscreen and never opens a window.
+net = ["render", "dep:reqwest", "dep:bytes"]
 # Desktop browser output via winit + softbuffer (Windows/Linux/macOS), with
 # a full browser chrome: address bar, back/forward, HTTP networking.
 winit = [
@@ -270,3 +273,8 @@ required-features = ["winit", "js"]
 name = "wpt_runner"
 path = "src/bin/wpt_runner.rs"
 required-features = ["winit", "js"]
+
+[[bin]]
+name = "web_benchmark"
+path = "src/bin/web_benchmark.rs"
+required-features = ["net"]
