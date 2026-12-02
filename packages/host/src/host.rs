@@ -417,17 +417,6 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         },
     )?;
     document.func_wrap(
-        "get-element-by-id",
-        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (id,): (String,)|
-         -> Result<(Option<u64>,), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] get-element-by-id({id:?})"));
-            // Walk the tree looking for an element with a matching id
-            // attribute (the component looks up #app at start).
-            Ok((caller.data().dom.find_by_id(&id),))
-        },
-    )?;
-    document.func_wrap(
         "get-body",
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (): ()|
@@ -492,28 +481,10 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
     )?;
     drop(element);
 
-    // parent-node@0.2.0 — the guest's `append` path goes through here too.
+    // parent-node@0.2.0 — query-selector is this interface's function the
+    // fixture imports (append-child lives on `node`, the id lookup on
+    // `non-element-parent-node`).
     let mut parent = linker.instance("tairitsu-browser:full/parent-node@0.2.0")?;
-    parent.func_wrap(
-        "append-child",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_, child): (u64, u64)|
-         -> Result<(u64,), wasmtime::Error> {
-            Ok((caller
-                .data_mut()
-                .dom
-                .append_child(self_, child)
-                .unwrap_or(child),))
-        },
-    )?;
-    parent.func_wrap(
-        "get-element-by-id",
-        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_self, id): (u64, String)|
-         -> Result<(Option<u64>,), wasmtime::Error> {
-            Ok((caller.data().dom.find_by_id(&id),))
-        },
-    )?;
     parent.func_wrap(
         "query-selector",
         |caller: wasmtime::StoreContextMut<'_, HostDomState>,
@@ -696,16 +667,32 @@ mod run_tests {
                     }
                 }
                 eprintln!("[host] walk from body reached {walked} nodes");
+                // S0 regression guard: the component's output must be reachable
+                // from the root (a double seed would detach it again).
+                let mut from_root = vec![dom.doc.root_node().id];
+                let mut reached_root = 0usize;
+                while let Some(h) = from_root.pop() {
+                    if let Some(n) = dom.doc.get_node(h) {
+                        reached_root += 1;
+                        for c in &n.children {
+                            from_root.push(*c);
+                        }
+                    }
+                }
+                assert!(
+                    reached_root > 100,
+                    "the painted tree lost the component's content: root reaches {reached_root} nodes"
+                );
             } else {
                 eprintln!("[host] body handle no longer resolves!");
             }
         }
         eprintln!("[host] DOM after run: {nodes} nodes ({elements} elements)");
 
-        // The fixture carries a known guest bug: its own `#app` lookup panics
-        // (`examples/website/src/lib.rs:30`) on BOTH the ssr path and this one.
-        // Per the ssr contract that trap is tolerated: the DOM the component
-        // built before the panic is the render output.
+        // The ssr path carries a known guest panic (`#app element not found`,
+        // `examples/website/src/lib.rs:30`) because its virtual DOM lacks a
+        // body#app seed. The native path seeds it, so the lookup succeeds and
+        // `lifecycle::start` completes — see the outcome match below.
         match outcome {
             Ok(Ok(())) => eprintln!("[host] lifecycle::start returned Ok"),
             Ok(Err(e)) => eprintln!("[host] lifecycle::start returned guest Err: {e}"),
