@@ -46,10 +46,11 @@ fn main() {
             if red > 0 {
                 println!("OK: SVG image rendered with {} red pixels", red);
             } else {
-                // A blank frame is a REGRESSION, not a warning: exit nonzero so
-                // `cargo test --workspace` (and any CI) catches it (round-9 R3:
-                // this bin's only failure path was Err from render_html, so the
-                // detector never ran automatically).
+                // MUT:svg-blank — comment-gate-ok: this bin IS the detector for
+                // the SVG-blank regression; a blank frame is a failure, not a
+                // warning, so it must exit nonzero for any automation to catch
+                // it (round-9 R3: this bin's only failure path was Err from
+                // render_html, so the detector never ran automatically).
                 eprintln!("FAIL: no red pixels — the SVG image did not render");
                 std::process::exit(1);
             }
