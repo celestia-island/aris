@@ -35,8 +35,11 @@ fn main() {
     let manual_interfaces: HashSet<&'static str> = [
         // aris-host implements lifecycle manually (via bindgen traits).
         "lifecycle",
-        // Export-only in the browser-full world: the guest owns them, so
-        // the host must not register an instance for them.
+        // Guest-owned callback interfaces: the component implements these
+        // (13 of them are both imported and exported in the composed world;
+        // only web-socket-callbacks is export-only). The host must not
+        // register instances for them — a future guest that imports one of
+        // the 13 will fail instantiation until host callbacks land.
         "web-socket-callbacks",
         "timer-callbacks",
         "animation-callbacks",

@@ -261,10 +261,11 @@ impl HostDomState {
 // parser/font/metrics providers that are not `Send` — an over-approximation:
 // those providers are created and consumed on the constructing thread and
 // `HostDomState` exposes no accessor that hands a reference out to another
-// thread. Every entry point (the two bin targets and every test) creates the
-// store, drives it, and drops it on one thread, so the non-Send fields never
-// actually cross one. This impl asserts that confinement discipline; it is
-// load-bearing and must be revisited if the store ever moves across threads.
+// thread. Every entry point that exists today (tests only — the crate has
+// no bin targets) creates the store, drives it, and drops it on one thread,
+// so the non-Send fields never actually cross one. This impl asserts that
+// confinement discipline; it is load-bearing and must be revisited if the
+// store ever moves across threads.
 unsafe impl Send for HostDomState {}
 
 impl WasiView for HostDomState {
