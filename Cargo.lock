@@ -222,8 +222,6 @@ name = "aris-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "tairitsu",
- "tairitsu-browser-worlds",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",

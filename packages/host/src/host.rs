@@ -49,7 +49,6 @@ impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostState {
     }
 }
 
-
 // ── In-memory DOM for the native host ────────────────────────────────────
 // Slice 3 uses a lightweight in-memory DOM (matching tairitsu-ssr's
 // approach). BaseDocument connection is the next slice.
@@ -65,8 +64,13 @@ pub struct HostNode {
 
 #[derive(Debug, Clone)]
 pub enum NodeKind {
-    Element { tag: String, attributes: Vec<(String, String)> },
-    Text { data: String },
+    Element {
+        tag: String,
+        attributes: Vec<(String, String)>,
+    },
+    Text {
+        data: String,
+    },
 }
 
 /// In-memory DOM tree with handle-based access.
@@ -91,23 +95,34 @@ impl HostDom {
 
     pub fn create_element(&mut self, tag: &str) -> u64 {
         let h = self.alloc();
-        self.nodes.insert(h, HostNode {
-            handle: h,
-            kind: NodeKind::Element { tag: tag.to_owned(), attributes: Vec::new() },
-            children: Vec::new(),
-            parent: None,
-        });
+        self.nodes.insert(
+            h,
+            HostNode {
+                handle: h,
+                kind: NodeKind::Element {
+                    tag: tag.to_owned(),
+                    attributes: Vec::new(),
+                },
+                children: Vec::new(),
+                parent: None,
+            },
+        );
         h
     }
 
     pub fn create_text_node(&mut self, data: &str) -> u64 {
         let h = self.alloc();
-        self.nodes.insert(h, HostNode {
-            handle: h,
-            kind: NodeKind::Text { data: data.to_owned() },
-            children: Vec::new(),
-            parent: None,
-        });
+        self.nodes.insert(
+            h,
+            HostNode {
+                handle: h,
+                kind: NodeKind::Text {
+                    data: data.to_owned(),
+                },
+                children: Vec::new(),
+                parent: None,
+            },
+        );
         h
     }
 
@@ -122,7 +137,9 @@ impl HostDom {
 
     pub fn set_text_content(&mut self, handle: u64, text: &str) {
         if let Some(node) = self.nodes.get_mut(&handle) {
-            node.kind = NodeKind::Text { data: text.to_owned() };
+            node.kind = NodeKind::Text {
+                data: text.to_owned(),
+            };
         }
     }
 
@@ -136,8 +153,6 @@ impl HostDom {
 }
 
 // ── Wasmtime host state with the DOM ─────────────────────────────────────
-
-use wasmtime_wasi::WasiView as _;
 
 pub struct HostDomState {
     pub width: i32,
@@ -159,7 +174,8 @@ impl HostDomState {
         dom.root = Some(html);
         dom.body = Some(body);
         Ok(Self {
-            width, height,
+            width,
+            height,
             table: ResourceTable::new(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             dom,
@@ -169,7 +185,10 @@ impl HostDomState {
 
 impl WasiView for HostDomState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView { ctx: &mut self.wasi, table: &mut self.table }
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
@@ -181,7 +200,9 @@ impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
 }
 
 /// Build a wasmtime `Linker` with the browser-world interfaces registered.
-pub fn build_linker(engine: &wasmtime::Engine) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
+pub fn build_linker(
+    engine: &wasmtime::Engine,
+) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     use wasmtime::component::HasSelf;
 
     let mut linker = wasmtime::component::Linker::new(engine);
@@ -259,7 +280,8 @@ mod tests {
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
             wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state).unwrap();
+        >(&mut linker, |state| state)
+        .unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800).unwrap();
@@ -285,8 +307,6 @@ mod tests {
 /// first, real handlers second — wasmtime uses the last registration for a
 /// name).
 fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> anyhow::Result<()> {
-    use wasmtime::component::Linker as _;
-
     // document@0.2.0
     let mut document = linker.instance("tairitsu-browser:full/document@0.2.0")?;
     document.func_wrap(
@@ -334,9 +354,9 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
     )?;
     document.func_wrap(
         "get-body",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>, (): ()| -> Result<(Option<u64>,), wasmtime::Error> {
-            Ok((caller.data_mut().dom.body,))
-        },
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (): ()|
+         -> Result<(Option<u64>,), wasmtime::Error> { Ok((caller.data_mut().dom.body,)) },
     )?;
     drop(document);
 
@@ -347,7 +367,11 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_, child): (u64, u64)|
          -> Result<(u64,), wasmtime::Error> {
-            Ok((caller.data_mut().dom.append_child(self_, child).unwrap_or(child),))
+            Ok((caller
+                .data_mut()
+                .dom
+                .append_child(self_, child)
+                .unwrap_or(child),))
         },
     )?;
     node.func_wrap(
@@ -398,7 +422,11 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (self_, child): (u64, u64)|
          -> Result<(u64,), wasmtime::Error> {
-            Ok((caller.data_mut().dom.append_child(self_, child).unwrap_or(child),))
+            Ok((caller
+                .data_mut()
+                .dom
+                .append_child(self_, child)
+                .unwrap_or(child),))
         },
     )?;
     parent.func_wrap(
@@ -465,27 +493,25 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         "add-event-listener",
         |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_target, _event_type, _use_capture): (u64, String, bool)|
-         -> Result<(Result<u64, String>,), wasmtime::Error> {
-            Ok((Ok(0xfeed_u64),))
-        },
+         -> Result<(Result<u64, String>,), wasmtime::Error> { Ok((Ok(0xfeed_u64),)) },
     )?;
     event_target.func_wrap(
         "remove-event-listener",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>, (_target, _listener): (u64, u64)| -> Result<(Result<(), String>,), wasmtime::Error> {
-            Ok((Ok(()),))
-        },
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_target, _listener): (u64, u64)|
+         -> Result<(Result<(), String>,), wasmtime::Error> { Ok((Ok(()),)) },
     )?;
     event_target.func_wrap(
         "prevent-default",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>, (_event,): (u64,)| -> Result<(), wasmtime::Error> {
-            Ok(())
-        },
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_event,): (u64,)|
+         -> Result<(), wasmtime::Error> { Ok(()) },
     )?;
     event_target.func_wrap(
         "stop-propagation",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>, (_event,): (u64,)| -> Result<(), wasmtime::Error> {
-            Ok(())
-        },
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_event,): (u64,)|
+         -> Result<(), wasmtime::Error> { Ok(()) },
     )?;
     drop(event_target);
 
@@ -495,9 +521,7 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
         "set-property",
         |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_self_, _name, _value, _priority): (u64, String, String, Option<String>)|
-         -> Result<(), wasmtime::Error> {
-            Ok(())
-        },
+         -> Result<(), wasmtime::Error> { Ok(()) },
     )?;
     drop(style);
 
@@ -522,7 +546,8 @@ mod run_tests {
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
             wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state).unwrap();
+        >(&mut linker, |state| state)
+        .unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800).unwrap();

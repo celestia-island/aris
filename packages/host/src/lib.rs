@@ -1,3 +1,7 @@
+#![allow(clippy::collapsible_if)]
+#![allow(clippy::drop_non_drop)]
+#![allow(unused_variables)]
+#![allow(unused_mut)]
 //! aris-host — native WASM component host for the aris browser.
 //!
 //! Implements the browser-world interfaces directly against
@@ -15,4 +19,3 @@ pub mod bindings {
         world: "browser-full",
     });
 }
-

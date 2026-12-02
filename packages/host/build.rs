@@ -3,6 +3,8 @@
 //! This build script parses the WIT file and generates stub implementations
 //! for all browser interfaces that are not manually implemented.
 
+#![allow(clippy::collapsible_if)]
+
 use std::{collections::HashSet, fs::File, io::Write, path::Path};
 
 fn main() {
@@ -59,9 +61,14 @@ fn main() {
     let manual_functions: std::collections::HashMap<&'static str, HashSet<&'static str>> = [
         (
             "document",
-            ["create-element", "create-text-node", "get-element-by-id", "get-body"]
-                .into_iter()
-                .collect(),
+            [
+                "create-element",
+                "create-text-node",
+                "get-element-by-id",
+                "get-body",
+            ]
+            .into_iter()
+            .collect(),
         ),
         (
             "node",
@@ -234,7 +241,10 @@ fn parse_function(line: &str) -> Option<WitFunction> {
 }
 
 /// Generate the stub implementations code
-fn generate_stubs(interfaces: &[WitInterface], manual_functions: &std::collections::HashMap<&str, HashSet<&str>>) -> String {
+fn generate_stubs(
+    interfaces: &[WitInterface],
+    manual_functions: &std::collections::HashMap<&str, HashSet<&str>>,
+) -> String {
     let mut code = String::new();
 
     code.push_str("// Auto-generated aris-host stub implementations\n");
@@ -248,7 +258,10 @@ fn generate_stubs(interfaces: &[WitInterface], manual_functions: &std::collectio
 
     // Generate individual interface registration functions
     for interface in interfaces {
-        code.push_str(&generate_interface_registration(interface, manual_functions));
+        code.push_str(&generate_interface_registration(
+            interface,
+            manual_functions,
+        ));
     }
 
     // Generate the top-level registration function
@@ -269,7 +282,10 @@ fn generate_stubs(interfaces: &[WitInterface], manual_functions: &std::collectio
 }
 
 /// Generate registration function for a single interface
-fn generate_interface_registration(interface: &WitInterface, manual_functions: &std::collections::HashMap<&str, HashSet<&str>>) -> String {
+fn generate_interface_registration(
+    interface: &WitInterface,
+    manual_functions: &std::collections::HashMap<&str, HashSet<&str>>,
+) -> String {
     let mut code = String::new();
     let fn_name = sanitize_identifier(&interface.name);
     let wit_name = &interface.name;
@@ -476,7 +492,7 @@ fn map_wit_type_to_rust(wit_type: &str) -> String {
         // Handle custom handle types (e.g., mutation-record-handle -> u64)
         t if t.ends_with("-handle") => "u64".to_string(),
         // Handle common record types
-                "dom-rect" => "DomRect".to_string(),
+        "dom-rect" => "DomRect".to_string(),
         "mouse-event-data" => "u64".to_string(), // Simplified for SSR
         "keyboard-event-data" => "u64".to_string(),
         "focus-event-data" => "u64".to_string(),
@@ -510,7 +526,10 @@ fn get_stub_return_value(wit_type: &str, interface_name: &str, func_name: &str) 
     // wasmtime func_wrap expects Result<T, wasmtime::Error>
     // For WIT result<T, E> types, we always return an error
     if wit_type.starts_with("result<") {
-        return format!("Err(crate::stubs::stub_error(\"{}\", \"{}\"))", interface_name, func_name);
+        return format!(
+            "Err(crate::stubs::stub_error(\"{}\", \"{}\"))",
+            interface_name, func_name
+        );
     }
 
     if wit_type.starts_with("option<") {
@@ -527,7 +546,7 @@ fn get_stub_return_value(wit_type: &str, interface_name: &str, func_name: &str) 
         "char" => "Ok(('\\0',))".to_string(),
         "_" => "Ok(())".to_string(),
         // Handle common record types
-                "dom-rect" => "Ok((DomRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },))".to_string(),
+        "dom-rect" => "Ok((DomRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },))".to_string(),
         t if t.starts_with("list<") => "Ok((Vec::new(),))".to_string(),
         t if t.starts_with('(') && t.ends_with(')') => {
             // Handle tuples (e.g., (f64, f64, f64, f64))
