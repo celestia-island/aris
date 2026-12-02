@@ -21,8 +21,9 @@ aris-render = { path = "../render" }
 # DEFAULT_TIMEOUT 3 s, DEFAULT_MAX_MEMORY_BYTES 64 MiB, MAX_COMPONENT_BYTES 8 MiB
 # (a host-side input rejection with no override), plus a process-wide shared
 # engine and a 32-entry compiled-component cache. SsrConfig gains two tuning
-# fields (ssr_fuel, ssr_timeout_ms) — those, not a blanket `trusted()`, are how a
-# host raises the fuel or timeout bound (memory needs a hand-built `RenderOptions`); `new` and `render_to_html` keep their signatures, so the
+# fields (ssr_fuel, ssr_timeout_ms) — those, not a blanket `trusted()`, are how
+# a host raises the fuel or timeout bound (memory needs a hand-built
+# `RenderOptions`); `new` and `render_to_html` keep their signatures, so the
 # call sites here are unchanged, but every render is now bounded.
 # Local development override stays:
 #   [patch.crates-io]
