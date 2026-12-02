@@ -156,7 +156,7 @@ fn run_window_impl(
 struct Tab {
     state: Arc<BrowserState>,
     doc: Option<HtmlDocument>,
-    /// Source HTML of the current document (kept so a resize rebuild keeps it).
+    /// Source HTML of the current document (kept for reloads and new tabs).
     current_html: String,
     /// Canonical URL of the current document (base URL for relative resolution).
     current_url: Option<Url>,
@@ -471,6 +471,42 @@ impl App {
         )
     }
 
+    /// Push the current window geometry, scale, zoom and colour scheme into
+    /// the active tab's document WITHOUT rebuilding it: DOM state — input
+    /// values, scroll positions, registered script bindings — survives.
+    /// blitz-dom queues the device changes and flushes them on the next
+    /// resolve (which the render pass performs). Falls back to `build_doc`
+    /// when the tab has no document yet.
+    fn apply_viewport(&mut self) {
+        let (pw, ph) = self.phys_size;
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        if self.active_tab().doc.is_none() {
+            self.build_doc();
+            return;
+        }
+        let chrome_phys = (CHROME_HEIGHT_CSS * self.scale_factor as f32).round() as u32;
+        let page_h = ph.saturating_sub(chrome_phys).max(1);
+        let viewport = Viewport {
+            window_size: (pw, page_h),
+            hidpi_scale: self.scale_factor as f32,
+            zoom: self.active_tab().zoom,
+            color_scheme: if is_os_dark_mode() {
+                blitz_traits::shell::ColorScheme::Dark
+            } else {
+                blitz_traits::shell::ColorScheme::Light
+            },
+        };
+        let doc = self
+            .active_tab_mut()
+            .doc
+            .as_mut()
+            .expect("doc checked above");
+        doc.set_viewport(viewport);
+        self.active_tab_mut().needs_rerender = true;
+    }
+
     /// Build a fresh document from `current_html` / `current_url`.
     fn build_doc(&mut self) {
         let (pw, ph) = self.phys_size;
@@ -602,7 +638,7 @@ impl App {
                 .js
                 .get_or_insert_with(crate::js_runtime::JsRuntime::new);
             // This path runs the page's own <script> blocks, and it re-runs
-            // them on every resize / zoom / reload. `replay` makes a re-run
+            // them on every reload. `replay` makes a re-run
             // idempotent: identical addEventListener calls land on the same
             // global names, so the harvest collapses them instead of stacking
             // a duplicate and firing the handler N times after N re-runs.
@@ -1458,7 +1494,7 @@ impl ApplicationHandler for App {
                     .map(|w| w.scale_factor())
                     .unwrap_or(1.0);
                 self.phys_size = (size.width.max(1), size.height.max(1));
-                self.build_doc();
+                self.apply_viewport();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -1473,7 +1509,7 @@ impl ApplicationHandler for App {
                     let inner = w.inner_size();
                     self.phys_size = (inner.width.max(1), inner.height.max(1));
                 }
-                self.build_doc();
+                self.apply_viewport();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -1712,7 +1748,7 @@ impl ApplicationHandler for App {
                         )
                     {
                         self.active_tab_mut().zoom = (self.active_tab().zoom * 1.2).min(5.0);
-                        self.build_doc();
+                        self.apply_viewport();
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
@@ -1721,7 +1757,7 @@ impl ApplicationHandler for App {
                     if ctrl && matches!(&event.logical_key, Key::Character(c) if c.as_str() == "-")
                     {
                         self.active_tab_mut().zoom = (self.active_tab().zoom / 1.2).max(0.2);
-                        self.build_doc();
+                        self.apply_viewport();
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }
@@ -1730,7 +1766,7 @@ impl ApplicationHandler for App {
                     if ctrl && matches!(&event.logical_key, Key::Character(c) if c.as_str() == "0")
                     {
                         self.active_tab_mut().zoom = 1.0;
-                        self.build_doc();
+                        self.apply_viewport();
                         if let Some(w) = &self.window {
                             w.request_redraw();
                         }

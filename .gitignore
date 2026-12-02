@@ -52,3 +52,5 @@ tests/tests/
 /render_html.ppm
 # mimosa security-scan state
 .mimosa/
+# Frame dumps from the engine_host example (it writes into cwd).
+*.ppm
