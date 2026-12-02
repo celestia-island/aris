@@ -14,9 +14,9 @@ aris-render = { path = "../render" }
 # tairitsu-ssr provides render_to_html(): a synchronous, non-tokio host that
 # loads a WASM Component (wasm32-wasip2), instantiates it with the
 # tairitsu-browser:full WIT world, calls lifecycle::start, and returns the
-# rendered body HTML string. Published on crates.io since the 0.5 family line
-# (registry-first per workspace law); for local tairitsu development, override
-# in ~/.cargo/config.toml:
+# rendered body HTML string. 0.6 pins the tairitsu-browser world to 0.6 (the
+# 0.5 family pinned 0.5.26); the public API (SsrConfig, render_to_html) is
+# unchanged. Local development override stays:
 #   [patch.crates-io]
 #   tairitsu-ssr = { path = "<celestia>/tairitsu/packages/ssr" }
-tairitsu-ssr = "0.5"
+tairitsu-ssr = "0.6"
