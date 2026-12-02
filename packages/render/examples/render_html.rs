@@ -41,6 +41,7 @@ fn read(input: &OsString) -> String {
     }
 }
 
+#[cfg(feature = "render")]
 fn main() {
     // `args_os`: a path that is not valid UTF-8 is reported, not a panic.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -80,3 +81,6 @@ fn main() {
     }
     println!("{}x{} -> {output}", frame.width, frame.height);
 }
+
+#[cfg(not(feature = "render"))]
+fn main() {}

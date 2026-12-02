@@ -81,8 +81,11 @@ default = ["desktop", "render"]
 # Minimal framebuffer-only build: no Blitz/Vello, just Frame + FbDevBackend.
 # FbDevBackend is gated on unix, not on a feature, so this is simply:
 #   cargo build --no-default-features
+# The EngineDocument core: document model, input dispatch, the Frame type —
+# everything except the pixel painting. The facade and `render` build on it.
+core = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:parley", "dep:keyboard-types"]
 # HTML rendering engine (Blitz DOM + Vello CPU + parley fonts).
-render = [
+render = ["core", 
     "dep:blitz-dom",
     "dep:blitz-paint",
     "dep:blitz-traits",
@@ -97,13 +100,14 @@ render = [
 # Disable for musl cross-compile: cargo build --no-default-features
 desktop = ["blitz-dom/system-fonts", "blitz-dom/svg"]
 # Execute <script> blocks via Boa before rendering.
-js = ["dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
+js = ["render", "dep:aris-js", "dep:boa_engine", "dep:boa_gc"]
 # PNG encoding/decoding only (for pre-rendered framebuffer assets, e.g. the
 # kei vtty console frame embedded by kei_tty).
 png = ["dep:png"]
 # Desktop browser output via winit + softbuffer (Windows/Linux/macOS), with
 # a full browser chrome: address bar, back/forward, HTTP networking.
 winit = [
+    "render",
     "dep:winit",
     "dep:softbuffer",
     "dep:raw-window-handle",

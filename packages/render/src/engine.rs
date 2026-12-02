@@ -308,6 +308,7 @@ impl EngineDocument {
 
     /// Resolve layout and paint into `frame`, which must match the viewport
     /// size. Clears the redraw flag.
+    #[cfg(feature = "render")]
     pub fn render(&mut self, frame: &mut crate::Frame) {
         debug_assert_eq!(
             (frame.width, frame.height),
@@ -370,7 +371,6 @@ fn ssr_pre_pass(html: &str) -> String {
 
 /// The substitute document shown when a load breaches the nesting-depth bound
 /// (`crate::depth_guard`). Deliberately shallow — it must pass the same guard.
-#[cfg(feature = "render")]
 fn too_deep_error_page(depth: usize, max: usize) -> HtmlDocument {
     let config = DocumentConfig {
         font_ctx: Some(crate::new_embedded_font_context()),
