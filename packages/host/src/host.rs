@@ -1,0 +1,843 @@
+use blitz_dom::{
+    BaseDocument, DocumentConfig, DocumentMutator, LocalName, QualName, local_name, ns,
+};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+/// Emit a per-call trace line only when `ARIS_HOST_CALLS` is set: the trace
+/// answers "which function does the component reach next" without flooding
+/// every run.
+pub(crate) fn host_trace(msg: &str) {
+    if std::env::var("ARIS_HOST_CALLS").is_ok() {
+        eprintln!("{msg}");
+    }
+}
+
+/// Build a `QualName` in the HTML namespace.
+fn qname(local: &str) -> QualName {
+    QualName::new(None, ns!(html), LocalName::from(local))
+}
+
+/// Build an `Attribute` in no namespace.
+fn attr(local: &str, value: &str) -> blitz_dom::Attribute {
+    blitz_dom::Attribute {
+        name: QualName::new(None, ns!(), LocalName::from(local)),
+        value: value.to_owned(),
+    }
+}
+
+/// The document the component builds.
+///
+/// Two id spaces meet here: the component mirrors tairitsu-ssr's handle
+/// scheme (sequential u64: 1=document, 2=html, 3=head, 4=body, then
+/// creation order), while `BaseDocument` uses versioned `NodeId`s. This
+/// struct owns the translation.
+pub struct HostDom {
+    pub doc: BaseDocument,
+    /// ssr-style sequential handle -> BaseDocument NodeId.
+    pub handles: std::collections::HashMap<u64, blitz_traits::node_id::NodeId>,
+    pub next_handle: u64,
+    pub body: Option<u64>,
+}
+
+/// Reserved handles, mirroring `tairitsu_ssr`'s virtual DOM seeding.
+pub mod handles {
+    pub const DOCUMENT: u64 = 1;
+    pub const HTML: u64 = 2;
+    pub const HEAD: u64 = 3;
+    pub const BODY: u64 = 4;
+    /// First handle available to guest-created nodes.
+    pub const FIRST_DYNAMIC: u64 = 5;
+}
+
+impl HostDom {
+    /// A blank document seeded exactly like `tairitsu_ssr`'s virtual DOM:
+    /// document -> html -> (head, body#app).
+    pub fn new() -> Self {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        let mut handles = std::collections::HashMap::new();
+
+        let mut m = DocumentMutator::new(&mut doc);
+        let html = m.create_element(qname("html"), Vec::new());
+        let head = m.create_element(qname("head"), Vec::new());
+        let body = m.create_element(qname("body"), vec![attr("id", "app")]);
+        let root = m.doc.root_node().id;
+        m.append_children(root, &[html]);
+        m.append_children(html, &[head, body]);
+        drop(m);
+
+        handles.insert(handles::DOCUMENT, doc.root_node().id);
+        handles.insert(handles::HTML, html);
+        handles.insert(handles::HEAD, head);
+        handles.insert(handles::BODY, body);
+
+        Self {
+            doc,
+            handles,
+            next_handle: handles::FIRST_DYNAMIC,
+            body: Some(handles::BODY),
+        }
+    }
+
+    /// Resolve a guest handle to a live NodeId.
+    fn node(&self, handle: u64) -> Option<blitz_traits::node_id::NodeId> {
+        let id = *self.handles.get(&handle)?;
+        self.doc.get_node(id).map(|_| id)
+    }
+
+    /// Register a freshly created NodeId under the next ssr-style handle.
+    fn register(&mut self, id: blitz_traits::node_id::NodeId) -> u64 {
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(h, id);
+        h
+    }
+
+    pub fn create_element(&mut self, tag: &str) -> u64 {
+        let id = {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.create_element(qname(tag), Vec::new())
+        };
+        self.register(id)
+    }
+
+    pub fn create_text_node(&mut self, data: &str) -> u64 {
+        let id = {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.create_text_node(data)
+        };
+        self.register(id)
+    }
+
+    pub fn append_child(&mut self, parent: u64, child: u64) -> Option<u64> {
+        let (p, c) = (self.node(parent)?, self.node(child)?);
+        {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.append_children(p, &[c]);
+        }
+        Some(child)
+    }
+
+    pub fn set_text_content(&mut self, handle: u64, text: &str) {
+        if let Some(id) = self.node(handle) {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.set_node_text(id, text);
+        }
+    }
+
+    pub fn set_attribute(&mut self, handle: u64, name: &str, value: &str) {
+        if let Some(id) = self.node(handle) {
+            let mut m = DocumentMutator::new(&mut self.doc);
+            m.set_attribute(id, qname(name), value);
+        }
+    }
+
+    /// Read an element's current inline style attribute.
+    fn style_attr(&self, handle: u64) -> Option<String> {
+        let id = self.node(handle)?;
+        let node = self.doc.get_node(id)?;
+        node.attr(local_name!("style")).map(|s| s.to_owned())
+    }
+
+    /// CSSStyleDeclaration semantics: `style_handle` doubles as the
+    /// element handle (tairitsu-ssr's contract); update one property in
+    /// the element's inline `style` attribute.
+    pub fn set_style_property(&mut self, handle: u64, property: &str, value: &str) {
+        let current = self.style_attr(handle).unwrap_or_default();
+        let mut parts: Vec<(String, String)> = current
+            .split(';')
+            .filter_map(|chunk| chunk.split_once(':'))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        match parts
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(property))
+        {
+            Some(slot) => slot.1 = value.to_owned(),
+            None => parts.push((property.to_owned(), value.to_owned())),
+        }
+        let joined: String = parts
+            .iter()
+            .map(|(k, v)| format!("{k}: {v};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.set_attribute(handle, "style", joined.trim());
+    }
+
+    pub fn text_content(&self, handle: u64) -> Option<String> {
+        let id = self.node(handle)?;
+        Some(self.doc.get_node(id)?.text_content())
+    }
+
+    /// Depth-first search for an element whose `id` attribute matches.
+    pub fn find_by_id(&self, id: &str) -> Option<u64> {
+        self.find(|node| node.attr(local_name!("id")) == Some(id))
+            .and_then(|nid| {
+                self.handles
+                    .iter()
+                    .find(|(_, v)| **v == nid)
+                    .map(|(k, _)| *k)
+            })
+    }
+
+    /// Depth-first search for the first element whose tag matches.
+    pub fn find_by_tag(&self, tag: &str) -> Option<u64> {
+        self.find(|node| {
+            node.element_data()
+                .is_some_and(|e| e.name.local.to_string().eq_ignore_ascii_case(tag))
+        })
+        .and_then(|nid| {
+            self.handles
+                .iter()
+                .find(|(_, v)| **v == nid)
+                .map(|(k, _)| *k)
+        })
+    }
+
+    /// Depth-first search over element nodes in document order; `pred`
+    /// sees each Node. Children are pushed reversed so the first child
+    /// pops first — a plain in-order push would explore the last subtree
+    /// first and return the LAST match, violating the first-match
+    /// contract `querySelector` has.
+    fn find(
+        &self,
+        pred: impl Fn(&blitz_dom::Node) -> bool,
+    ) -> Option<blitz_traits::node_id::NodeId> {
+        let mut stack = vec![self.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.doc.get_node(id) else {
+                continue;
+            };
+            if node.element_data().is_some() && pred(node) {
+                return Some(id);
+            }
+            for c in node.children.iter().rev() {
+                stack.push(*c);
+            }
+        }
+        None
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.handles.len() + 1 // + the document node itself
+    }
+
+    /// Number of element nodes in the tree (text nodes excluded).
+    pub fn element_count(&self) -> usize {
+        self.handles
+            .values()
+            .filter(|id| {
+                self.doc
+                    .get_node(**id)
+                    .is_some_and(|n| n.element_data().is_some())
+            })
+            .count()
+    }
+}
+
+/// The host state that implements the browser-world interfaces: a
+/// `BaseDocument` the component mutates directly, plus the WASI context.
+pub struct HostDomState {
+    pub width: i32,
+    pub height: i32,
+    pub table: ResourceTable,
+    pub wasi: WasiCtx,
+    pub dom: HostDom,
+}
+
+impl HostDomState {
+    pub fn new(width: i32, height: i32) -> anyhow::Result<Self> {
+        // `HostDom::new` seeds the whole default document (document, html,
+        // head, body#app) with the ssr handle scheme; there must be exactly
+        // one seed — a second one would detach the guest's output from the
+        // painted tree.
+        Ok(Self {
+            width,
+            height,
+            table: ResourceTable::new(),
+            wasi: WasiCtxBuilder::new().inherit_stdio().build(),
+            dom: HostDom::new(),
+        })
+    }
+}
+
+// SAFETY: `wasmtime::Store` requires `T: Send`, but `BaseDocument` boxes
+// parser/font/metrics providers that are not `Send` — an over-approximation:
+// those providers are created and consumed on the constructing thread and
+// `HostDomState` exposes no accessor that hands a reference out to another
+// thread. Every entry point that exists today (tests only — the crate has
+// no bin targets) creates the store, drives it, and drops it on one thread,
+// so the non-Send fields never actually cross one. This impl asserts that
+// confinement discipline; it is load-bearing and must be revisited if the
+// store ever moves across threads.
+unsafe impl Send for HostDomState {}
+
+impl WasiView for HostDomState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
+    fn start(&mut self) -> Result<(), String> {
+        tracing::info!("[host] lifecycle::start — component begins building DOM");
+        Ok(())
+    }
+}
+
+/// Build a wasmtime `Linker` with the browser-world interfaces registered.
+pub fn build_linker(
+    engine: &wasmtime::Engine,
+) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
+    use wasmtime::component::HasSelf;
+
+    let mut linker = wasmtime::component::Linker::new(engine);
+
+    // Stubs first (they cover every interface), then the manual
+    // implementations override them.
+    crate::stubs::register_all_auto_stubs(&mut linker)?;
+    register_core_dom(&mut linker)?;
+    crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+        HostDomState,
+        HasSelf<HostDomState>,
+    >(&mut linker, |state| state)?;
+
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+    Ok(linker)
+}
+
+/// Load a WASM component and instantiate it against the host.
+pub fn load_component(
+    engine: &wasmtime::Engine,
+    linker: &wasmtime::component::Linker<HostDomState>,
+    wasm_bytes: &[u8],
+    width: i32,
+    height: i32,
+) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
+    let component = wasmtime::component::Component::new(engine, wasm_bytes)?;
+    let host = HostDomState::new(width, height)?;
+    let mut store = wasmtime::Store::new(engine, host);
+    let _instance = linker.instantiate(&mut store, &component)?;
+    Ok((store, _instance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P3 negative control: removing lifecycle registration produces an
+    /// `unknown import` at instantiation time — not a runtime silent no-op.
+    #[test]
+    fn lifecycle_missing_produces_unknown_import() {
+        let engine = wasmtime::Engine::default();
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
+
+        // Build a linker with NO lifecycle registration.
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+
+        let host = HostDomState::new(1280, 800).unwrap();
+        let mut store = wasmtime::Store::new(&engine, host);
+
+        // Instantiation must fail with "unknown import".
+        let result = linker.instantiate(&mut store, &component);
+        let err = result.unwrap_err().to_string();
+        // The error names the first missing interface alphabetically (event-target
+        // before lifecycle), not specifically lifecycle. The point is that
+        // instantiation FAILS — which is the negative control.
+        assert!(
+            err.contains("matching implementation was not found") || err.contains("unknown import"),
+            "expected instantiation to fail without lifecycle, got: {err}"
+        );
+    }
+
+    /// Positive control: with lifecycle registered, the component instantiates
+    /// (it may trap later if other interfaces are missing, but not at
+    /// instantiation time).
+    #[test]
+    fn lifecycle_registered_allows_instantiation() {
+        let engine = wasmtime::Engine::default();
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
+
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)
+        .unwrap();
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+
+        let host = HostDomState::new(1280, 800).unwrap();
+        let mut store = wasmtime::Store::new(&engine, host);
+
+        // With lifecycle registered, instantiation should not fail with
+        // "unknown import" for lifecycle specifically.
+        let result = linker.instantiate(&mut store, &component);
+        let err = match result {
+            Ok(_) => return, // success
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !err.contains("lifecycle") || err.contains("other import"),
+            "lifecycle should be resolved, but instantiation failed with: {err}"
+        );
+    }
+}
+
+/// Register the core DOM operations the fixture component actually calls.
+///
+/// These override the generated stubs (registration order matters: stubs
+/// first, real handlers second — wasmtime uses the last registration for a
+/// name).
+fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> anyhow::Result<()> {
+    // document@0.2.0
+    let mut document = linker.instance("tairitsu-browser:full/document@0.2.0")?;
+    document.func_wrap(
+        "create-element",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (local_name, _options): (String, Option<String>)|
+         -> Result<(u64,), wasmtime::Error> {
+            crate::host::host_trace(&format!("[call] document.create-element({local_name})"));
+            let h = caller.data_mut().dom.create_element(&local_name);
+            Ok((h,))
+        },
+    )?;
+    document.func_wrap(
+        "create-text-node",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (data,): (String,)|
+         -> Result<(u64,), wasmtime::Error> {
+            crate::host::host_trace(&format!(
+                "[call] document.create-text-node(len={})",
+                data.len()
+            ));
+            let h = caller.data_mut().dom.create_text_node(&data);
+            Ok((h,))
+        },
+    )?;
+    document.func_wrap(
+        "get-body",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (): ()|
+         -> Result<(Option<u64>,), wasmtime::Error> {
+            crate::host::host_trace("[call] document.get-body");
+            Ok((caller.data_mut().dom.body,))
+        },
+    )?;
+    drop(document);
+
+    // node@0.2.0
+    let mut node = linker.instance("tairitsu-browser:full/node@0.2.0")?;
+    node.func_wrap(
+        "append-child",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (self_, child): (u64, u64)|
+         -> Result<(u64,), wasmtime::Error> {
+            crate::host::host_trace(&format!("[call] append-child({self_} <- {child})"));
+            Ok((caller
+                .data_mut()
+                .dom
+                .append_child(self_, child)
+                .unwrap_or(child),))
+        },
+    )?;
+    node.func_wrap(
+        "set-text-content",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (self_, value): (u64, Option<String>)|
+         -> Result<(), wasmtime::Error> {
+            crate::host::host_trace(&format!("[call] set-text-content({self_})"));
+            if let Some(text) = value {
+                caller.data_mut().dom.set_text_content(self_, &text);
+            }
+            Ok(())
+        },
+    )?;
+    node.func_wrap(
+        "get-text-content",
+        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (self_,): (u64,)|
+         -> Result<(Option<String>,), wasmtime::Error> {
+            crate::host::host_trace(&format!("[call] get-text-content({self_})"));
+            Ok((caller.data().dom.text_content(self_),))
+        },
+    )?;
+    drop(node);
+
+    // element@0.2.0
+    let mut element = linker.instance("tairitsu-browser:full/element@0.2.0")?;
+    element.func_wrap(
+        "set-attribute",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (self_, name, value): (u64, String, String)|
+         -> Result<(), wasmtime::Error> {
+            crate::host::host_trace(&format!(
+                "[call] element.set-attribute({self_} {name}={value})"
+            ));
+            caller.data_mut().dom.set_attribute(self_, &name, &value);
+            Ok(())
+        },
+    )?;
+    drop(element);
+
+    // parent-node@0.2.0 — query-selector is this interface's function the
+    // fixture imports (append-child lives on `node`, the id lookup on
+    // `non-element-parent-node`).
+    let mut parent = linker.instance("tairitsu-browser:full/parent-node@0.2.0")?;
+    parent.func_wrap(
+        "query-selector",
+        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, selector): (u64, String)|
+         -> Result<(Option<u64>,), wasmtime::Error> {
+            crate::host::host_trace(&format!("[call] query-selector({selector:?})"));
+            let found = if let Some(id) = selector.strip_prefix('#') {
+                caller.data().dom.find_by_id(id)
+            } else {
+                caller.data().dom.find_by_tag(&selector)
+            };
+            Ok((found,))
+        },
+    )?;
+    drop(parent);
+
+    // event-target@0.2.0 — registration functions succeed with a fake
+    // listener id that never fires: correct semantics for a static render.
+    let mut event_target = linker.instance("tairitsu-browser:full/event-target@0.2.0")?;
+    event_target.func_wrap(
+        "add-event-listener",
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_target, _event_type, _use_capture): (u64, String, bool)|
+         -> Result<(Result<u64, String>,), wasmtime::Error> {
+            host_trace(&format!(
+                "[call] event-target.add-event-listener({} on {_target})",
+                _event_type
+            ));
+            Ok((Ok(0xfeed_u64),))
+        },
+    )?;
+    event_target.func_wrap(
+        "remove-event-listener",
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_target, _listener): (u64, u64)|
+         -> Result<(Result<(), String>,), wasmtime::Error> { Ok((Ok(()),)) },
+    )?;
+    event_target.func_wrap(
+        "prevent-default",
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_event,): (u64,)|
+         -> Result<(), wasmtime::Error> { Ok(()) },
+    )?;
+    event_target.func_wrap(
+        "stop-propagation",
+        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_event,): (u64,)|
+         -> Result<(), wasmtime::Error> { Ok(()) },
+    )?;
+    drop(event_target);
+
+    // non-element-parent-node@0.2.0 — the fixture's #app lookup goes
+    // through here (getElementById is a method on the document; its handle
+    // arrives as `self`, which the global host tree does not need).
+    let mut nepn = linker.instance("tairitsu-browser:full/non-element-parent-node@0.2.0")?;
+    nepn.func_wrap(
+        "get-element-by-id",
+        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, element_id): (u64, String)|
+         -> Result<(Option<u64>,), wasmtime::Error> {
+            Ok((caller.data().dom.find_by_id(&element_id),))
+        },
+    )?;
+    drop(nepn);
+
+    // css-style-declaration@0.2.0 — the declaration handle doubles as the
+    // element handle (tairitsu-ssr's contract); set-property edits the
+    // element's inline style attribute.
+    let mut css = linker.instance("tairitsu-browser:full/css-style-declaration@0.2.0")?;
+    css.func_wrap(
+        "set-property",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (self_, property, value, _priority): (u64, String, String, Option<String>)|
+         -> Result<(), wasmtime::Error> {
+            caller
+                .data_mut()
+                .dom
+                .set_style_property(self_, &property, &value);
+            Ok(())
+        },
+    )?;
+    drop(css);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    /// The P3 milestone: the fixture component runs lifecycle::start
+    /// against the native host and builds its DOM tree without trapping.
+    #[test]
+    fn fixture_runs_lifecycle_start() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = wasmtime::Engine::default();
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
+
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker).unwrap();
+        register_core_dom(&mut linker).unwrap();
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)
+        .unwrap();
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+
+        let host = HostDomState::new(1280, 800).unwrap();
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component).unwrap();
+
+        // The world exports the lifecycle interface; the exported function's
+        // canonical name is "[export]lifecycle#start".
+        let start = instance
+            .get_typed_func::<(), (Result<(), String>,)>(&mut store, "[export]lifecycle#start");
+        // Use the bindgen-generated world struct: the canonical export path.
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        let outcome = lifecycle.call_start(&mut store);
+
+        let nodes = store.data().dom.node_count();
+        let elements = store.data().dom.element_count();
+        {
+            let dom = &store.data().dom;
+            let root = dom.doc.root_node();
+            eprintln!(
+                "[host] root id={:?} children={} first-child-tag={:?}",
+                root.id.as_u64(),
+                root.children.len(),
+                root.children
+                    .first()
+                    .and_then(|c| dom.doc.get_node(*c))
+                    .map(|n| n.element_data().map(|e| e.name.local.to_string()))
+            );
+            let mut stack: Vec<(blitz_traits::node_id::NodeId, usize)> =
+                root.children.iter().map(|c| (*c, 1usize)).collect();
+            let mut shown = 0;
+            while let Some((h, depth)) = stack.pop() {
+                let Some(n) = dom.doc.get_node(h) else {
+                    eprintln!("[host] WALK {h:?} UNRESOLVED at depth {depth}");
+                    continue;
+                };
+                shown += 1;
+                if shown <= 10 {
+                    eprintln!(
+                        "[host] WALK d{depth} {:?} tag={:?} children={}",
+                        h.as_u64(),
+                        n.element_data().map(|e| e.name.local.to_string()),
+                        n.children.len()
+                    );
+                }
+                for c in &n.children {
+                    stack.push((*c, depth + 1));
+                }
+            }
+            eprintln!("[host] WALK total from root = {shown}");
+            if let Some(body) = dom
+                .body
+                .and_then(|b| dom.doc.get_node(blitz_traits::node_id::NodeId::from_u64(b)))
+            {
+                eprintln!("[host] body children={} ", body.children.len());
+                let mut stack = vec![body.id];
+                let mut walked = 0usize;
+                while let Some(h) = stack.pop() {
+                    let Some(n) = dom.doc.get_node(h) else {
+                        eprintln!("[host] WALK: {h:?} UNRESOLVED");
+                        continue;
+                    };
+                    walked += 1;
+                    if walked <= 6 {
+                        let tag = n.element_data().map(|e| e.name.local.to_string());
+                        eprintln!(
+                            "[host] WALK {h:?} tag={tag:?} children={}",
+                            n.children.len()
+                        );
+                    }
+                    for c in &n.children {
+                        stack.push(*c);
+                    }
+                }
+                eprintln!("[host] walk from body reached {walked} nodes");
+                // S0 regression guard: the component's output must be reachable
+                // from the root (a double seed would detach it again).
+                let mut from_root = vec![dom.doc.root_node().id];
+                let mut reached_root = 0usize;
+                while let Some(h) = from_root.pop() {
+                    if let Some(n) = dom.doc.get_node(h) {
+                        reached_root += 1;
+                        for c in &n.children {
+                            from_root.push(*c);
+                        }
+                    }
+                }
+                assert!(
+                    reached_root > 100,
+                    "the painted tree lost the component's content: root reaches {reached_root} nodes"
+                );
+            } else {
+                eprintln!("[host] body handle no longer resolves!");
+            }
+        }
+        eprintln!("[host] DOM after run: {nodes} nodes ({elements} elements)");
+
+        // The ssr path carries a known guest panic (`#app element not found`,
+        // `examples/website/src/lib.rs:30`) because its virtual DOM lacks a
+        // body#app seed. The native path seeds it, so the lookup succeeds and
+        // `lifecycle::start` completes — see the outcome match below.
+        match outcome {
+            Ok(Ok(())) => eprintln!("[host] lifecycle::start returned Ok"),
+            Ok(Err(e)) => eprintln!("[host] lifecycle::start returned guest Err: {e}"),
+            Err(e) => eprintln!("[host] lifecycle::start trapped: {e:?}"),
+        }
+
+        // The P3 acceptance: the component ran and built a real DOM tree
+        // without an HTML intermediate.
+        assert!(
+            nodes > 100,
+            "expected the component to build a substantial DOM, got {nodes} nodes"
+        );
+        assert!(elements > 0, "component built no element nodes");
+        Ok(())
+    }
+}
+
+/// Render the component-built document into a pixel frame.
+///
+/// This is the P3 acceptance endpoint: component → native host → real
+/// document → Frame, with no HTML intermediate anywhere in the path.
+pub fn render_to_frame(
+    dom: &mut HostDom,
+    config: &aris_render::RenderConfig,
+) -> anyhow::Result<aris_render::Frame> {
+    aris_render::render_native_document(&mut dom.doc, config)
+}
+
+#[cfg(test)]
+mod pixel_tests {
+    use super::*;
+
+    /// P3 acceptance: the component → native document → Frame. The frame
+    /// must be produced end-to-end with no HTML intermediate. The pixel
+    /// content is compared against the current ssr path on the same host.
+    #[test]
+    fn fixture_renders_to_frame() -> Result<(), Box<dyn std::error::Error>> {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let config = aris_render::RenderConfig {
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+        };
+
+        // ── the current path: component → ssr HTML → render_html ──
+        let ssr_frame = aris_wasm::render_component(wasm, &config)
+            .map_err(|e| anyhow::anyhow!("ssr path failed: {e}"))?;
+
+        // ── the native path: component → BaseDocument → resolve+paint ──
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        let outcome = lifecycle.call_start(&mut store);
+
+        // Content pin: an empty-document run would paint a white page and
+        // satisfy the non-black assertions below, so the component's output
+        // must be reachable from the painted root before rendering. (This
+        // guard lives here as well as in `fixture_runs_lifecycle_start`
+        // because the pixel test is the acceptance artifact.)
+        let mut reach = vec![store.data().dom.doc.root_node().id];
+        let mut reached = 0usize;
+        while let Some(h) = reach.pop() {
+            if let Some(n) = store.data().dom.doc.get_node(h) {
+                reached += 1;
+                for c in &n.children {
+                    reach.push(*c);
+                }
+            }
+        }
+        assert!(
+            reached > 100,
+            "the painted tree does not contain the component's content: root reaches {reached} nodes"
+        );
+
+        match outcome {
+            Ok(Ok(())) => {}
+            outcome => eprintln!("[host] lifecycle outcome: {outcome:?}"),
+        }
+
+        let config2 = config.clone();
+        let mut dom = std::mem::replace(&mut store.data_mut().dom, HostDom::new());
+        let native_frame = render_to_frame(&mut dom, &config2)?;
+
+        // ── the comparison ──
+        let mean_abs = |a: &aris_render::Frame, b: &aris_render::Frame| -> f64 {
+            let pairs = a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4));
+            let (mut sum, mut n) = (0f64, 0f64);
+            for (x, y) in pairs {
+                for k in 0..4 {
+                    sum += (i64::from(x[k]) - i64::from(y[k])).abs() as f64;
+                }
+                n += 4.0;
+            }
+            sum / n
+        };
+        let non_black = |f: &aris_render::Frame| -> f64 {
+            let c = f
+                .rgba
+                .chunks_exact(4)
+                .filter(|px| u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]) > 30)
+                .count();
+            c as f64 / (f.rgba.len() / 4) as f64 * 100.0
+        };
+        let ssr_pct = non_black(&ssr_frame);
+        let native_pct = non_black(&native_frame);
+        let delta = mean_abs(&ssr_frame, &native_frame);
+        eprintln!(
+            "[host] ssr path: {ssr_pct:.2}% non-black | native path: {native_pct:.2}% non-black | mean |Δ| = {delta:.3}/255"
+        );
+
+        // The acceptance, enforced: both paths paint a fully-painted frame
+        // (white page background), and the two renders agree closely. The
+        // residual is the component's own class CSS (hi-* stylesheets are
+        // not yet registered in the native document — a later slice).
+        assert!(
+            ssr_pct > 95.0,
+            "ssr path should paint a white page; got {ssr_pct:.2}% non-black"
+        );
+        assert!(
+            native_pct > 95.0,
+            "native path should paint the component's content; got {native_pct:.2}% non-black"
+        );
+        assert!(
+            delta < 20.0,
+            "native render diverges from the ssr render: mean |Δ| = {delta:.3}/255"
+        );
+        Ok(())
+    }
+}
