@@ -61,14 +61,9 @@ fn main() {
     let manual_functions: std::collections::HashMap<&'static str, HashSet<&'static str>> = [
         (
             "document",
-            [
-                "create-element",
-                "create-text-node",
-                "get-element-by-id",
-                "get-body",
-            ]
-            .into_iter()
-            .collect(),
+            ["create-element", "create-text-node", "get-body"]
+                .into_iter()
+                .collect(),
         ),
         (
             "node",
@@ -77,14 +72,13 @@ fn main() {
                 .collect(),
         ),
         ("element", ["set-attribute"].into_iter().collect()),
+        ("parent-node", ["query-selector"].into_iter().collect()),
         (
-            "parent-node",
-            ["append-child", "get-element-by-id", "query-selector"]
-                .into_iter()
-                .collect(),
+            "non-element-parent-node",
+            ["get-element-by-id"].into_iter().collect(),
         ),
         (
-            "element-css-inline-style",
+            "css-style-declaration",
             ["set-property"].into_iter().collect(),
         ),
         (
