@@ -1,0 +1,16 @@
+[package]
+name = "aris-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Native WASM component host for aris"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tairitsu = "0.6"
+tairitsu-browser-worlds = "0.6"
+wasmtime = "48"
+wasmtime-wasi = "48"
