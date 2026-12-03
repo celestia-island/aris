@@ -100,10 +100,23 @@ fn main() {
     .collect();
 
     // Parse the WIT file to find all interfaces and their functions
+    // Capability mapping (P5, deny-by-default): each interface that is NOT
+    // part of the always-registered core DOM surface requires its capability
+    // to be declared. Keyed by the WIT interface name.
+    let capability_of: std::collections::HashMap<&'static str, &'static str> = [
+        ("fetch-api", "fetch"),
+        ("fetch-later", "fetch"),
+        ("fetch-later-result", "fetch"),
+        ("async-fetch", "fetch"),
+        ("fetch-event", "fetch"),
+        ("fetch-callbacks", "fetch"),
+    ]
+    .into_iter()
+    .collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
-    let generated_code = generate_stubs(&interfaces, &manual_functions);
+    let generated_code = generate_stubs(&interfaces, &manual_functions, &capability_of);
 
     // Write to the generated file
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
@@ -241,6 +254,7 @@ fn parse_function(line: &str) -> Option<WitFunction> {
 fn generate_stubs(
     interfaces: &[WitInterface],
     manual_functions: &std::collections::HashMap<&str, HashSet<&str>>,
+    capability_of: &std::collections::HashMap<&str, &str>,
 ) -> String {
     let mut code = String::new();
 
@@ -258,18 +272,29 @@ fn generate_stubs(
         code.push_str(&generate_interface_registration(
             interface,
             manual_functions,
+            capability_of,
         ));
     }
 
-    // Generate the top-level registration function
-    code.push_str("\n/// Register all auto-generated stub implementations with the linker\n");
+    // Generate the top-level registration function. Capability-gated
+    // interfaces (network, storage — anything beyond the core DOM surface)
+    // are registered only when the host declares their capability
+    // (P5, deny-by-default).
+    code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
-        "pub fn register_all_auto_stubs(linker: &mut Linker<HostDomState>) -> Result<()> {\n",
+        "pub fn register_all_auto_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {\n",
     );
 
     for interface in interfaces {
         let fn_name = sanitize_identifier(&interface.name);
-        code.push_str(&format!("    register_{}_stubs(linker)?;\n", fn_name));
+        if capability_of.contains_key(interface.name.as_str()) {
+            code.push_str(&format!(
+                "    register_{}_stubs(linker, capabilities)?;\n",
+                fn_name
+            ));
+        } else {
+            code.push_str(&format!("    register_{}_stubs(linker)?;\n", fn_name));
+        }
     }
 
     code.push_str("    Ok(())\n");
@@ -282,6 +307,7 @@ fn generate_stubs(
 fn generate_interface_registration(
     interface: &WitInterface,
     manual_functions: &std::collections::HashMap<&str, HashSet<&str>>,
+    capability_of: &std::collections::HashMap<&str, &str>,
 ) -> String {
     let mut code = String::new();
     let fn_name = sanitize_identifier(&interface.name);
@@ -295,7 +321,37 @@ fn generate_interface_registration(
         ));
         code.push_str("    Ok(())\n");
         code.push_str("}\n\n");
+    } else if let Some(&cap) = capability_of.get(wit_name.as_str()) {
+        // Capability-gated interface: registration runs only when the host
+        // declares its capability (deny-by-default).
+        code.push_str(&format!(
+            "fn register_{}_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {{\n",
+            fn_name
+        ));
+        code.push_str(&format!(
+            "    if !capabilities.{} {{\n            return Ok(());\n        }}\n",
+            cap
+        ));
+        code.push_str(&format!(
+            "    let mut instance = linker.instance(\"tairitsu-browser:full/{}@0.2.0\")?;\n",
+            wit_name
+        ));
+
+        let skip = manual_functions.get(wit_name.as_str());
+        for func in &interface.functions {
+            if let Some(skip_set) = skip {
+                if skip_set.contains(func.name.as_str()) {
+                    continue;
+                }
+            }
+            code.push_str(&generate_function_stub(func, wit_name));
+        }
+
+        code.push_str("    let _ = instance;\n");
+        code.push_str("    Ok(())\n");
+        code.push_str("}\n\n");
     } else {
+        // Core-surface interface: normal registration, no capability guard.
         code.push_str(&format!(
             "fn register_{}_stubs(linker: &mut Linker<HostDomState>) -> Result<()> {{\n",
             fn_name
