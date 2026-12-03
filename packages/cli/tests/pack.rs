@@ -95,3 +95,59 @@ fn a_non_wasm_entry_fails() {
         "must reject non-WASM: {err}"
     );
 }
+
+#[test]
+fn a_declared_icon_is_packed_and_checksummed() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-icon");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.toml"),
+        "name = \"a\"\nversion = \"1\"\nentry = \"app.wasm\"\nicon = \"i.png\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+    std::fs::write(dir.join("i.png"), b"PNGDATA").unwrap();
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("out-icon");
+    pack(&dir, &out).unwrap();
+    assert!(out.join("i.png").exists());
+    let packed = std::fs::read_to_string(out.join("PACKED")).unwrap();
+    assert!(packed.contains("i.png"));
+}
+
+#[test]
+fn a_declared_but_missing_icon_fails() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-icon-miss");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.toml"),
+        "name = \"a\"\nversion = \"1\"\nentry = \"app.wasm\"\nicon = \"gone.png\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("out-icon-miss");
+    let err = pack(&dir, &out).unwrap_err();
+    assert!(
+        err.to_string().contains("does not exist"),
+        "must name the missing icon: {err}"
+    );
+}
+
+#[test]
+fn a_short_entry_fails_cleanly() {
+    // R2's S1: a <4-byte entry panicked with a slice-index panic; it must
+    // be a clean error naming the file.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-short");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.toml"),
+        "name = \"a\"\nversion = \"1\"\nentry = \"app.wasm\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.wasm"), b"asm").unwrap();
+    let out = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("out-short");
+    let err = pack(&dir, &out).unwrap_err();
+    assert!(
+        err.to_string().contains("not a WASM binary"),
+        "must be a clean error: {err}"
+    );
+}

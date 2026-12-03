@@ -30,7 +30,7 @@ pub mod pack_app {
             );
         }
         let entry_bytes = std::fs::read(&entry_path)?;
-        if &entry_bytes[..4] != b"\0asm" {
+        if entry_bytes.len() < 4 || &entry_bytes[..4] != b"\0asm" {
             bail!("entry `{}` is not a WASM binary", entry_path.display());
         }
 
