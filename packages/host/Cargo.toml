@@ -13,8 +13,15 @@ aris-render = { path = "../render", default-features = false, features = ["core"
 tracing.workspace = true
 blitz-dom = { version = "=0.3.0-beta.5", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.5" }
-wasmtime = { version = "48", features = ["component-model"] }
+wasmtime = { version = "48", features = ["component-model", "component-model-async"] }
 wasmtime-wasi = { version = "48", features = ["default"] }
 
 [dev-dependencies]
 aris-wasm = { path = "../wasm" }
+
+[features]
+# Gate for the async-flag acceptance test. NOTE: this feature does NOT gate
+# the proposal's compilation — wasmtime 48's own defaults already enable
+# component-model-async (CM_ASYNC), so every aris build compiles and serves
+# it. The feature exists only so the test module can be cfg-gated.
+component-model-async = ["wasmtime/component-model-async"]
