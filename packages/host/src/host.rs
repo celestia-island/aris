@@ -1538,8 +1538,6 @@ mod p7_wiring_tests {
         Ok(())
     }
 
-    /// P7: a manifest declaring fetch+clock+random produces a store with
-    /// those capabilities set (the positive arm of deny-by-default).
     /// P7: the one-call path — a manifest with no gated capabilities
     /// instantiates the fixture (which imports none of them) under
     /// deny-by-default, and the returned store carries the manifest's
@@ -1556,6 +1554,8 @@ mod p7_wiring_tests {
         Ok(())
     }
 
+    /// P7: the positive arm — declaring `random` admits a component
+    /// importing the gated crypto interface.
     #[test]
     fn a_random_capability_manifest_admits_the_crypto_component()
     -> Result<(), Box<dyn std::error::Error>> {
