@@ -3512,7 +3512,20 @@ fn install_class_name_accessor(
             let value = arg_string(args, 0);
             // Route through the real attribute write (the same op as
             // setAttribute('class', v)), so getAttribute / hasAttribute /
-            // querySelector('.cls') all agree.
+            // querySelector('.cls') all agree. setAttribute keeps a JS-side
+            // `class` data property as the mirror getAttribute reads — keep
+            // that in step too (R6: the accessor's op alone left it stale).
+            if let Some(o) = this.as_object() {
+                let _ = o.insert_property(
+                    boa_engine::js_string!("class"),
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(JsValue::from(boa_engine::js_string!(value.clone())))
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build(),
+                );
+            }
             if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
                 let mut bb = b.borrow_mut();
                 if let Some(snap) = bb.node_props.get_mut(&nid) {
@@ -35194,5 +35207,34 @@ mod p6_timer_tests {
         rt.poll_timers(&mut doc);
         assert!(!rt.fire_raf(&mut doc), "the cancelled rAF must not run");
         assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+    /// R6's S1: the discriminating proof for the accessor re-install. A
+    /// setAttribute('class') first, THEN a className write — the second
+    /// write must route through the re-installed accessor (real SetAttr
+    /// op, snapshot update), so className and getAttribute agree AND the
+    /// DOM attribute is updated (the pre-fix clobber made the second write
+    /// a mirror-only data property: className read back the new value but
+    /// getAttribute still returned the setAttribute value).
+    #[test]
+    fn class_name_write_after_a_class_attribute_stays_real() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('out');
+            d.setAttribute('class', 'first');
+            d.className = 'second';
+            document.getElementById('out').setText(
+                'cn=' + d.className +
+                ' get=' + d.getAttribute('class') +
+                ' q=' + (document.querySelector('.second') !== null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "cn=second get=second q=true",
+            "the className write after a class setAttribute must stay real (clobbered accessor: cn=second get=first q=false)"
+        );
     }
 }
