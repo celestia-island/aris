@@ -96,6 +96,8 @@ fn a_non_wasm_entry_fails() {
     );
 }
 
+// MUT: icon-packed-checksummed — a declared icon lands in the bundle and
+// PACKED names it (measured by the asserts below).
 #[test]
 fn a_declared_icon_is_packed_and_checksummed() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-icon");
@@ -114,6 +116,8 @@ fn a_declared_icon_is_packed_and_checksummed() {
     assert!(packed.contains("i.png"));
 }
 
+// MUT: icon-missing-named — a declared-but-missing icon fails with the
+// existence error naming it (does not silently skip).
 #[test]
 fn a_declared_but_missing_icon_fails() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-icon-miss");
@@ -135,7 +139,8 @@ fn a_declared_but_missing_icon_fails() {
 #[test]
 fn a_short_entry_fails_cleanly() {
     // R2's S1: a <4-byte entry panicked with a slice-index panic; it must
-    // be a clean error naming the file.
+    // be a clean error naming the file. MUT: short-entry-clean-error —
+    // measured by the assertion below (this is the R3 mutation evidence).
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("app-short");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
