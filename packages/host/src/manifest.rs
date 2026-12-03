@@ -52,7 +52,10 @@ impl AppManifest {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let mut capabilities = BTreeSet::new();
-        if let Some(caps) = value.get("capabilities").and_then(|v| v.as_array()) {
+        if let Some(caps_value) = value.get("capabilities") {
+            let caps = caps_value
+                .as_array()
+                .ok_or_else(|| "`capabilities` must be an array of strings".to_string())?;
             for cap in caps {
                 let name = cap
                     .as_str()
@@ -127,6 +130,23 @@ capabilities = ["fetch", "clock", "random"]
             err.contains("unknown capability `storage`"),
             "must name the offending capability: {err}"
         );
+    }
+
+    #[test]
+    fn a_wrong_typed_capabilities_field_fails() {
+        // R2's S2: a string / integer / table must NOT be silently parsed
+        // as an empty capability set.
+        for text in [
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = \"fetch\"\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = 3\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[capabilities]\nfetch = true\n",
+        ] {
+            let err = AppManifest::parse(text).unwrap_err();
+            assert!(
+                err.contains("`capabilities` must be an array"),
+                "wrong-typed capabilities must fail: {err}"
+            );
+        }
     }
 
     #[test]
