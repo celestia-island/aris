@@ -1257,3 +1257,69 @@ mod p4_tests {
         Ok(())
     }
 }
+
+/// P4 acceptance, item 3 (early p3-risk exposure): the same fixture flow
+/// runs with the component-model async proposal flag ENABLED. The fixture
+/// is a sync component, so enabling the flag must not change behavior —
+/// if it does (rejection at compile/instantiate, pump failure, lost
+/// events), that is exactly the risk this test exists to surface in CI
+/// rather than at integration time.
+#[cfg(all(test, feature = "component-model-async"))]
+mod async_flag_tests {
+    use super::*;
+
+    #[test]
+    fn sync_fixture_survives_component_model_async_enabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        // NOTE: the call below is a no-op against wasmtime 48's defaults —
+        // CM_ASYNC is already ON in every aris build (wasmtime's default
+        // features include component-model-async, and the Config default
+        // mirrors that feature). The test documents that the sync path
+        // works in exactly that default state; wasmtime self-declares the
+        // proposal "very incomplete".
+        config.wasm_component_model_async(true);
+        let engine = wasmtime::Engine::new(&config)?;
+
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        lifecycle.call_start(&mut store).ok();
+
+        // Same dispatch + pump shape as the sync test.
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .min_by_key(|l| l.id)
+            .cloned()
+            .unwrap();
+        store
+            .data_mut()
+            .enqueue_event(first.target, &first.event_type, 12.0, 34.0);
+        let queued = store.data().queue.len();
+        let pumped = pump_events(&mut store, &instance)?;
+        eprintln!(
+            "[p4-async] listeners={registered} queued={queued} pumped={pumped}",
+            registered = store.data().listeners.len(),
+        );
+        assert!(queued >= 1, "enqueue matched nothing with async enabled");
+        assert_eq!(pumped, queued, "pump lost events with async enabled");
+        Ok(())
+    }
+}
