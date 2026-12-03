@@ -459,12 +459,42 @@ pub fn load_component(
     wasm_bytes: &[u8],
     width: i32,
     height: i32,
+    capabilities: Capabilities,
 ) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
     let component = wasmtime::component::Component::new(engine, wasm_bytes)?;
-    let host = HostDomState::new(width, height, Capabilities::core_only())?;
+    let host = HostDomState::new(width, height, capabilities)?;
     let mut store = wasmtime::Store::new(engine, host);
     let _instance = linker.instantiate(&mut store, &component)?;
     Ok((store, _instance))
+}
+
+/// One-call app startup from a parsed manifest: build the linker for the
+/// manifest's declared capabilities, load the component, return the store.
+/// The engine is built here (a manifest-scoped engine has no reason to
+/// outlive the app); the width/height come from the embedder's viewport.
+pub fn start_app_from_manifest(
+    wasm_bytes: &[u8],
+    manifest: &crate::manifest::AppManifest,
+    width: i32,
+    height: i32,
+) -> anyhow::Result<(
+    wasmtime::Store<HostDomState>,
+    wasmtime::component::Instance,
+    wasmtime::component::Linker<HostDomState>,
+)> {
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let linker = build_linker(&engine, manifest.required_capabilities())?;
+    let (store, instance) = load_component(
+        &engine,
+        &linker,
+        wasm_bytes,
+        width,
+        height,
+        manifest.required_capabilities(),
+    )?;
+    Ok((store, instance, linker))
 }
 
 #[cfg(test)]
@@ -1463,5 +1493,84 @@ mod p5_tests {
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
         linker.instantiate(&mut store, &component).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod p7_wiring_tests {
+    use super::*;
+    use crate::manifest::AppManifest;
+
+    /// P7: the manifest is the single source for what the linker registers.
+    /// A manifest declaring no capabilities instantiates the fixture (which
+    /// imports none of the gated interfaces) under deny-by-default.
+    /// A minimal component importing the gated crypto interface — the
+    /// end-to-end probe that the repo's fixture cannot provide (it imports
+    /// no gated interface).
+    const CRYPTO_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/crypto@0.2.0" (instance $i
+    (export "random-uuid" (func (result string)))
+  ))
+)
+"#;
+
+    #[test]
+    fn deny_by_default_rejects_a_crypto_importing_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let caps = m.required_capabilities();
+        assert!(!caps.random);
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
+        let result = linker.instantiate_pre(&component);
+        let err = result
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("instantiate_pre must fail under deny-by-default")?;
+        assert!(
+            err.contains("crypto"),
+            "the failure must name the interface: {err}"
+        );
+        Ok(())
+    }
+
+    /// P7: the one-call path — a manifest with no gated capabilities
+    /// instantiates the fixture (which imports none of them) under
+    /// deny-by-default, and the returned store carries the manifest's
+    /// capability set.
+    #[test]
+    fn the_one_call_path_instantiates_the_fixture_under_deny_by_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let (store, _instance, _linker) = start_app_from_manifest(wasm, &m, 1280, 800)?;
+        assert!(!store.data().capabilities.fetch);
+        assert!(!store.data().capabilities.clock);
+        assert!(!store.data().capabilities.random);
+        Ok(())
+    }
+
+    /// P7: the positive arm — declaring `random` admits a component
+    /// importing the gated crypto interface.
+    #[test]
+    fn a_random_capability_manifest_admits_the_crypto_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"random\"]\n",
+        )?;
+        let caps = m.required_capabilities();
+        assert!(caps.random);
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
+        // The positive arm: with random declared, instantiation succeeds.
+        linker.instantiate_pre(&component)?;
+        Ok(())
     }
 }
