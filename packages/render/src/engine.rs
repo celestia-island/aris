@@ -302,7 +302,7 @@ impl EngineDocument {
         #[cfg(feature = "js")]
         {
             if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc)
-                && rt.poll_timers(doc)
+                && (rt.poll_timers(doc) || rt.fire_raf(doc))
             {
                 self.needs_redraw = true;
                 return true;

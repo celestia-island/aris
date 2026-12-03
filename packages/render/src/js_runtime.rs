@@ -11080,9 +11080,9 @@ fn install_dom_globals(ctx: &mut Context) {
             .configurable(true)
             .build()
     };
-    // P6 point 4: `performance.now()` is a real monotonic clock reading
-    // (milliseconds since the runtime's start), clamped to the 100 µs
-    // coarseness the spec mandates for cross-origin isolation reasons.
+    // P6 point 4: `performance.now()` is a real monotonic clock reading in
+    // milliseconds, process-scoped (OnceLock origin — a second bind does not
+    // rewind the clock). No 100 µs clamping: single-origin pages only.
     static PERF_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let perf_origin = *PERF_ORIGIN.get_or_init(std::time::Instant::now);
     let _ = perf_obj.insert_property(
@@ -17489,11 +17489,10 @@ fn make_element_handle(
                     }
                 } else if name == "class" {
                     // The className shortcut write + the snapshot sync.
-
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("className"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
+                    // P6 point 5: re-install the ACCESSOR (a data property
+                    // here would silently disable the real write channel
+                    // — the exact clobber L940 documented for id/textContent).
+                    install_class_name_accessor(&o, b, ctx);
                     // Keep the SNAPSHOT class_name in step too (round-2 S2 of
                     // PR #107): the getElementsByClassName filters read
                     // `node_props.class_name`, so a setAttribute('class')
@@ -17940,10 +17939,9 @@ fn make_element_handle(
                         .build()
                 };
                 if name == "class" {
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("className"),
-                        pd_clear(JsValue::from(boa_engine::js_string!(""))),
-                    );
+                    // P6 point 5: re-install the ACCESSOR (same clobber
+                    // rule as the setAttribute site).
+                    install_class_name_accessor(&o, b, ctx);
                     // Clear the direct class property set by setAttribute.
                     let _ = o.insert_property(
                         boa_engine::js_string!("class"),

@@ -1931,13 +1931,15 @@ impl ApplicationHandler for App {
                 }
             }
         }
-        // Poll JS timers (setTimeout/setInterval) for the active tab.
+        // Poll JS timers (setTimeout/setInterval) for the active tab, then
+        // fire the pending rAF callbacks (the render pass drains them right
+        // before painting — P6 point 3).
         #[cfg(feature = "js")]
         {
             let tab = self.tabs.get_mut(self.active);
             if let Some(tab) = tab
                 && let (Some(rt), Some(doc)) = (tab.js.as_mut(), tab.doc.as_mut())
-                && rt.poll_timers(doc)
+                && (rt.poll_timers(doc) || rt.fire_raf(doc))
             {
                 tab.needs_rerender = true;
                 if let Some(window) = &self.window {
