@@ -459,12 +459,37 @@ pub fn load_component(
     wasm_bytes: &[u8],
     width: i32,
     height: i32,
+    capabilities: Capabilities,
 ) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
     let component = wasmtime::component::Component::new(engine, wasm_bytes)?;
-    let host = HostDomState::new(width, height, Capabilities::core_only())?;
+    let host = HostDomState::new(width, height, capabilities)?;
     let mut store = wasmtime::Store::new(engine, host);
     let _instance = linker.instantiate(&mut store, &component)?;
     Ok((store, _instance))
+}
+
+/// One-call app startup from a parsed manifest: build the linker for the
+/// manifest's declared capabilities, load the component, return the store.
+/// The engine is built here (a manifest-scoped engine has no reason to
+/// outlive the app); the width/height come from the embedder's viewport.
+pub fn start_app_from_manifest(
+    wasm_bytes: &[u8],
+    manifest: &crate::manifest::AppManifest,
+    width: i32,
+    height: i32,
+) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let linker = build_linker(&engine, manifest.required_capabilities())?;
+    load_component(
+        &engine,
+        &linker,
+        wasm_bytes,
+        width,
+        height,
+        manifest.required_capabilities(),
+    )
 }
 
 #[cfg(test)]
@@ -1463,5 +1488,44 @@ mod p5_tests {
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
         linker.instantiate(&mut store, &component).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod p7_wiring_tests {
+    use super::*;
+    use crate::manifest::AppManifest;
+
+    /// P7: the manifest is the single source for what the linker registers.
+    /// A manifest declaring no capabilities instantiates the fixture (which
+    /// imports none of the gated interfaces) under deny-by-default.
+    #[test]
+    fn a_manifest_drives_the_linker_registration() -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let caps = m.required_capabilities();
+        assert!(!caps.fetch && !caps.clock && !caps.random);
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let (store, _instance) = start_app_from_manifest(wasm, &m, 1280, 800)?;
+        // lifecycle::start ran? No — start_app_from_manifest only instantiates;
+        // assert the store exists and the capability set matches the manifest.
+        assert!(!store.data().capabilities.fetch);
+        Ok(())
+    }
+
+    /// P7: a manifest declaring fetch+clock+random produces a store with
+    /// those capabilities set (the positive arm of deny-by-default).
+    #[test]
+    fn a_full_manifest_sets_all_three_capabilities() -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"fetch\", \"clock\", \"random\"]\n",
+        )?;
+        let caps = m.required_capabilities();
+        assert!(caps.fetch && caps.clock && caps.random);
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let (store, _instance) = start_app_from_manifest(wasm, &m, 1280, 800)?;
+        assert!(store.data().capabilities.fetch);
+        assert!(store.data().capabilities.clock);
+        assert!(store.data().capabilities.random);
+        Ok(())
     }
 }
