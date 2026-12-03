@@ -100,6 +100,10 @@ pub struct JsRuntime {
     timers: Vec<Timer>,
     /// Pending rAF callbacks harvested from the bridge (name, id).
     raf_queue: Vec<(String, u32)>,
+    /// Runtime-lifetime cleared rAF ids (accumulated from every
+    /// harvest; a cancelled rAF can never run even if the cancel lands
+    /// after the harvest moved it into the queue).
+    cleared_raf_ids: std::collections::HashSet<u32>,
     /// Runtime-lifetime cleared timer ids (accumulated from every harvest;
     /// a cleared id can never fire or reschedule).
     cleared_timer_ids: std::collections::HashSet<u32>,
@@ -489,6 +493,7 @@ impl JsRuntime {
             next_listener: 0,
             timers: Vec::new(),
             raf_queue: Vec::new(),
+            cleared_raf_ids: std::collections::HashSet::new(),
             cleared_timer_ids: std::collections::HashSet::new(),
             next_timer: 0,
             last_inner_hop_count: 0,
@@ -1465,10 +1470,11 @@ impl JsRuntime {
         }
         // rAF: move pending callbacks into the runtime queue (cancelled
         // ids dropped), mirroring the timer harvest.
-        let new_raf = std::mem::take(&mut self.bridge.borrow_mut().new_raf);
         let cancelled_raf = std::mem::take(&mut self.bridge.borrow_mut().cancelled_raf);
+        self.cleared_raf_ids.extend(&cancelled_raf);
+        let new_raf = std::mem::take(&mut self.bridge.borrow_mut().new_raf);
         for (name, id) in new_raf {
-            if !cancelled_raf.contains(&id) {
+            if !self.cleared_raf_ids.contains(&id) {
                 self.raf_queue.push((name, id));
             }
         }
@@ -1504,6 +1510,14 @@ impl JsRuntime {
             return false;
         }
         let queue = std::mem::take(&mut self.raf_queue);
+        // Cancels that landed after the harvest (a timer callback cancelling
+        // a pending rAF) still apply: mirror the timer asymmetry fix.
+        let cancelled_now = std::mem::take(&mut self.bridge.borrow_mut().cancelled_raf);
+        self.cleared_raf_ids.extend(&cancelled_now);
+        let queue: Vec<_> = queue
+            .into_iter()
+            .filter(|(_name, id)| !self.cleared_raf_ids.contains(id))
+            .collect();
         let started = std::time::Instant::now();
         let mut ran = false;
         for (name, _id) in queue {
@@ -3494,7 +3508,7 @@ fn install_class_name_accessor(
         Gc::clone(bridge),
     );
     let cn_set = NativeFunction::from_copy_closure_with_captures(
-        |this, args, b, ctx| {
+        |this, args, b, _ctx| {
             let value = arg_string(args, 0);
             // Route through the real attribute write (the same op as
             // setAttribute('class', v)), so getAttribute / hasAttribute /
@@ -11069,7 +11083,8 @@ fn install_dom_globals(ctx: &mut Context) {
     // P6 point 4: `performance.now()` is a real monotonic clock reading
     // (milliseconds since the runtime's start), clamped to the 100 µs
     // coarseness the spec mandates for cross-origin isolation reasons.
-    let perf_origin = std::time::Instant::now();
+    static PERF_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let perf_origin = *PERF_ORIGIN.get_or_init(std::time::Instant::now);
     let _ = perf_obj.insert_property(
         boa_engine::js_string!("now"),
         perf_pd(JsValue::from(
@@ -35155,5 +35170,31 @@ mod p6_timer_tests {
         assert!(red > 20_000, "the red block must render: {red}");
         assert!(blue > 20_000, "the timer-path block must render: {blue}");
         assert!(green > 20_000, "the rAF-path block must render: {green}");
+    }
+    /// R3's S2 proof: a rAF scheduled in the script turn and cancelled by a
+    /// TIMER callback (which runs at poll, after the harvest) must not run
+    /// at fire time.
+    #[test]
+    fn a_timer_callback_can_cancel_a_pending_raf() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__raf = requestAnimationFrame(function () {
+                document.getElementById('out').setText('RAF');
+            });
+            setTimeout(function () {
+                cancelAnimationFrame(window.__raf);
+            }, 1);
+            "#,
+        );
+        // The timer must actually RUN (sleep past its 1ms fire time) for
+        // the cancel to land; poll_timers then harvests BOTH queues — the
+        // rAF lands in the runtime queue; the timer's cancel follows it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.poll_timers(&mut doc);
+        assert!(!rt.fire_raf(&mut doc), "the cancelled rAF must not run");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
     }
 }
