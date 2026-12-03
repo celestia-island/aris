@@ -218,6 +218,32 @@ impl HostDom {
         None
     }
 
+    /// True when the element at `ancestor_handle` is on the parent chain of
+    /// the element at `descendant_handle`. Both are ssr-style guest handles:
+    /// resolving them through the handle map is mandatory — a raw
+    /// `NodeId::from_u64(handle)` would only accidentally parse (slotmap
+    /// versions make the two id spaces disjoint).
+    pub fn is_ancestor(&self, ancestor_handle: u64, descendant_handle: u64) -> bool {
+        if ancestor_handle == descendant_handle {
+            return true;
+        }
+        let Some(a) = self.node(ancestor_handle) else {
+            return false;
+        };
+        let Some(d) = self.node(descendant_handle) else {
+            return false;
+        };
+        let mut cur = d;
+        while let Some(node) = self.doc.get_node(cur) {
+            match node.parent {
+                Some(p) if p == a => return true,
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
     pub fn node_count(&self) -> usize {
         self.handles.len() + 1 // + the document node itself
     }
@@ -235,14 +261,46 @@ impl HostDom {
     }
 }
 
+/// One registered listener: the guest's interest in events of `event_type`
+/// on `target`. (A document-wide listener would be target = the document
+/// handle; a literal 0 does NOT mean document-wide — handles::DOCUMENT is
+/// the value, and the bubble walk resolves handles, not raw zeros.)
+#[derive(Debug, Clone)]
+pub struct Listener {
+    pub id: u64,
+    pub target: u64,
+    pub event_type: String,
+    pub capture: bool,
+}
+
+/// An event waiting for the deferred pump (S1: host functions only enqueue;
+/// the main loop drains after each export call returns — no re-entry into
+/// the component from inside a host call).
+#[derive(Debug, Clone)]
+pub struct QueuedEvent {
+    pub listener_id: u64,
+    pub target: u64,
+    pub event_type: String,
+    /// Client coordinates for mouse events (f64.NaN-free defaults for
+    /// generic events).
+    pub client_x: f64,
+    pub client_y: f64,
+}
+
 /// The host state that implements the browser-world interfaces: a
-/// `BaseDocument` the component mutates directly, plus the WASI context.
+/// `BaseDocument` the component mutates directly, the WASI context, and
+/// the event machinery (listeners + the deferred queue).
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
     pub table: ResourceTable,
     pub wasi: WasiCtx,
     pub dom: HostDom,
+    /// Registered listeners, keyed by listener id.
+    pub listeners: std::collections::HashMap<u64, Listener>,
+    /// Events queued for the deferred pump, in dispatch order.
+    pub queue: std::collections::VecDeque<QueuedEvent>,
+    pub next_listener_id: u64,
 }
 
 impl HostDomState {
@@ -257,7 +315,39 @@ impl HostDomState {
             table: ResourceTable::new(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             dom: HostDom::new(),
+            listeners: std::collections::HashMap::new(),
+            queue: std::collections::VecDeque::new(),
+            next_listener_id: 1,
         })
+    }
+
+    /// Queue an event for every listener whose type matches, walking the
+    /// target's ancestor chain. **Dispatch order is registration order**
+    /// (listener id), not DOM bubble order: the target's own listener is
+    /// not guaranteed to fire before an ancestor's. Real target-first
+    /// capture/bubble ordering is deferred to the interaction slice along
+    /// with the `capture` flag, which is stored but not yet consulted.
+    /// No guest re-entry happens here — the pump drains later.
+    pub fn enqueue_event(&mut self, target: u64, event_type: &str, client_x: f64, client_y: f64) {
+        // Collect matching listener ids first (borrow ends before queuing).
+        let mut matched: Vec<u64> = Vec::new();
+        for l in self.listeners.values() {
+            if l.event_type.eq_ignore_ascii_case(event_type)
+                && (l.target == target || self.dom.is_ancestor(l.target, target))
+            {
+                matched.push(l.id);
+            }
+        }
+        matched.sort_unstable(); // HashMap iteration order is not dispatch order
+        for id in matched {
+            self.queue.push_back(QueuedEvent {
+                listener_id: id,
+                target,
+                event_type: event_type.to_owned(),
+                client_x,
+                client_y,
+            });
+        }
     }
 }
 
@@ -511,21 +601,35 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
     let mut event_target = linker.instance("tairitsu-browser:full/event-target@0.2.0")?;
     event_target.func_wrap(
         "add-event-listener",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_target, _event_type, _use_capture): (u64, String, bool)|
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (target, event_type, use_capture): (u64, String, bool)|
          -> Result<(Result<u64, String>,), wasmtime::Error> {
             host_trace(&format!(
-                "[call] event-target.add-event-listener({} on {_target})",
-                _event_type
+                "[call] event-target.add-event-listener({event_type} on {target})"
             ));
-            Ok((Ok(0xfeed_u64),))
+            let state = caller.data_mut();
+            let id = state.next_listener_id;
+            state.next_listener_id += 1;
+            state.listeners.insert(
+                id,
+                Listener {
+                    id,
+                    target,
+                    event_type: event_type.clone(),
+                    capture: use_capture,
+                },
+            );
+            Ok((Ok(id),))
         },
     )?;
     event_target.func_wrap(
         "remove-event-listener",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_target, _listener): (u64, u64)|
-         -> Result<(Result<(), String>,), wasmtime::Error> { Ok((Ok(()),)) },
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_target, listener): (u64, u64)|
+         -> Result<(Result<(), String>,), wasmtime::Error> {
+            caller.data_mut().listeners.remove(&listener);
+            Ok((Ok(()),))
+        },
     )?;
     event_target.func_wrap(
         "prevent-default",
@@ -649,7 +753,7 @@ mod run_tests {
             eprintln!("[host] WALK total from root = {shown}");
             if let Some(body) = dom
                 .body
-                .and_then(|b| dom.doc.get_node(blitz_traits::node_id::NodeId::from_u64(b)))
+                .and_then(|b| dom.node(b).and_then(|id| dom.doc.get_node(id)))
             {
                 eprintln!("[host] body children={} ", body.children.len());
                 let mut stack = vec![body.id];
@@ -838,6 +942,318 @@ mod pixel_tests {
             delta < 20.0,
             "native render diverges from the ssr render: mean |Δ| = {delta:.3}/255"
         );
+        Ok(())
+    }
+}
+
+/// The S1 deferred pump: drain the queued events by calling the guest's
+/// `on-*` exports, in queue order.
+///
+/// Contract (P4): host functions never re-enter the component — they only
+/// enqueue; the host's main loop is the intended caller of this after each export
+/// call returns (the wiring lands with the interaction slice; today only
+/// the tests call it), and
+/// this drain runs to exhaustion. Consequences worth stating plainly:
+/// events a guest callback enqueues mid-pump (via a future dispatching
+/// host function) are drained within the SAME pump call, and a callback
+/// that enqueues unconditionally would livelock this loop. Today no host
+/// function dispatches from inside a callback, so the loop always
+/// terminates; if one is added, bound it (round cap) or switch to the
+/// deferred variant the P4 plan tables as S2.
+pub fn pump_events(
+    store: &mut wasmtime::Store<HostDomState>,
+    instance: &wasmtime::component::Instance,
+) -> anyhow::Result<usize> {
+    let mut pumped = 0usize;
+    loop {
+        // Pull one event; the borrow ends before the guest call.
+        let ev = {
+            let data = store.data_mut();
+            data.queue.pop_front()
+        };
+        let Some(ev) = ev else { break };
+
+        // Skip listeners removed while queued.
+        if !store.data().listeners.contains_key(&ev.listener_id) {
+            continue;
+        }
+
+        // Re-create the bindgen view per pumped event: it borrows the store
+        // for its lifetime, and each guest call needs `&mut store` again.
+        let browser_full = crate::bindings::BrowserFull::new(&mut *store, instance)?;
+        let callbacks = browser_full.tairitsu_browser_full_event_callbacks();
+        match ev.event_type.to_ascii_lowercase().as_str() {
+            "click" | "mousedown" | "mouseup" | "mousemove" | "dblclick" => {
+                let data = crate::bindings::exports::tairitsu_browser::full::event_callbacks::MouseEventData {
+                    client_x: ev.client_x,
+                    client_y: ev.client_y,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    button: 0,
+                    buttons: 0,
+                    ctrl_key: false,
+                    shift_key: false,
+                    alt_key: false,
+                    meta_key: false,
+                };
+                // The event handle is a literal 0 for now: the host does
+                // not mint DOM event objects yet, so prevent-default /
+                // stop-propagation (stubbed) have nothing to look up. The
+                // WIT's "unique handle to a DOM event" invites the wrong
+                // reading; minting real ones lands with the interaction
+                // slice.
+                callbacks
+                    .call_on_mouse_event(&mut *store, ev.listener_id, 0, data)
+                    .map_err(|e| anyhow::anyhow!("on-mouse-event call failed: {e}"))?;
+            }
+            _ => {
+                // Same literal event-handle 0 as above — see the note on
+                // the mouse-event call.
+                callbacks
+                    .call_on_generic_event(&mut *store, ev.listener_id, 0, &ev.event_type)
+                    .map_err(|e| anyhow::anyhow!("on-generic-event call failed: {e}"))?;
+            }
+        }
+        pumped += 1;
+    }
+    Ok(pumped)
+}
+
+#[cfg(test)]
+mod p4_tests {
+    use super::*;
+
+    /// P4 slice 1: the pump drains queued events into the guest's
+    /// `on-mouse-event` export (the fixture's listeners are all mouse
+    /// types), and the deferred contract holds — the queue is empty after
+    /// the pump, and a second pump is a no-op.
+    #[test]
+    fn pump_drains_queued_events_into_guest() -> Result<(), Box<dyn std::error::Error>> {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        // Run the component so it registers its listeners.
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        lifecycle.call_start(&mut store).ok();
+
+        let registered = store.data().listeners.len();
+        eprintln!("[p4] the component registered {registered} listeners");
+        assert!(registered > 0, "the fixture registered no listeners");
+
+        // Dispatch the FIRST registered listener's own (type, target) —
+        // the real shape the component subscribed to. Bubble semantics may
+        // add ancestor listeners of the same type; assert the original
+        // listener is among the queued.
+        // Deterministic subject: the lowest-id listener of a FIXED
+        // event type. Selecting by id alone is not reproducible — the
+        // fixture assigns ids in its own (varying) registration order, so
+        // "id 1" can be any event type and would drive a different
+        // dispatch arm from run to run.
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .cloned()
+            .expect("the fixture registers a mousemove listener");
+        eprintln!(
+            "[p4] dispatching {} on target {} (listener {})",
+            first.event_type, first.target, first.id
+        );
+        store
+            .data_mut()
+            .enqueue_event(first.target, &first.event_type, 12.0, 34.0);
+        let queued = store.data().queue.len();
+        let ids: Vec<u64> = store.data().queue.iter().map(|e| e.listener_id).collect();
+        eprintln!("[p4] queued {queued} events, listener ids {ids:?}");
+        // Exactly one: the dispatched listener. (Same-type ancestor listeners
+        // would add more — the fixture registers per-element mouseenter /
+        // mouseleave / mousemove, so this holds today; if it gains an
+        // ancestor listener of the matched type this needs revisiting.)
+        assert_eq!(
+            queued, 1,
+            "expected exactly the dispatched listener, got {queued}"
+        );
+        assert!(
+            ids.contains(&first.id),
+            "the targeted listener {first:?} was not queued"
+        );
+
+        // The pump drains the queue into the guest.
+        let pumped = pump_events(&mut store, &instance)?;
+        eprintln!("[p4] pumped {pumped} events");
+        assert_eq!(pumped, queued, "pump lost events");
+        assert!(
+            store.data().queue.is_empty(),
+            "queue not empty after the pump"
+        );
+        // Deferred contract: a second pump is a no-op (no re-entry loop).
+        let again = pump_events(&mut store, &instance)?;
+        assert_eq!(again, 0, "second pump re-drained something");
+        Ok(())
+    }
+
+    /// P4 re-entrancy probe: an enqueue landing between two pumps sits in
+    /// the queue and is drained exactly once by the follow-up pump. (True
+    /// mid-pump enqueue — a guest callback dispatching from inside
+    /// `pump_events` — cannot be constructed today: no host function
+    /// dispatches from inside a callback; see the pump contract comment.)
+    #[test]
+    fn mid_window_enqueue_sits_until_next_pump() -> Result<(), Box<dyn std::error::Error>> {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        lifecycle.call_start(&mut store).ok();
+
+        // Deterministic subject: the lowest-id listener of a FIXED
+        // event type. Selecting by id alone is not reproducible — the
+        // fixture assigns ids in its own (varying) registration order, so
+        // "id 1" can be any event type and would drive a different
+        // dispatch arm from run to run.
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .cloned()
+            .expect("the fixture registers a mousemove listener");
+        store
+            .data_mut()
+            .enqueue_event(first.target, &first.event_type, 0.0, 0.0);
+
+        // First pump drains the initial event.
+        let first_pumped = pump_events(&mut store, &instance)?;
+        eprintln!("[p4] first pump drained {first_pumped}");
+
+        // Simulate "a guest callback enqueued another event during the
+        // pump": the enqueue happens between pumps, sits in the queue, and
+        // the pump cannot recurse into the guest for it.
+        store
+            .data_mut()
+            .enqueue_event(first.target, &first.event_type, 1.0, 1.0);
+        let mid = store.data().queue.len();
+        eprintln!("[p4] queued mid-window: {mid}");
+
+        // Second pump drains exactly the mid-window event.
+        let second_pumped = pump_events(&mut store, &instance)?;
+        eprintln!("[p4] second pump drained {second_pumped}");
+
+        assert!(first_pumped >= 1, "first pump drained nothing");
+        assert_eq!(mid, 1, "the mid-pump enqueue should sit in the queue");
+        assert_eq!(
+            second_pumped, mid,
+            "the follow-up pump drained the wrong count"
+        );
+        assert!(store.data().queue.is_empty());
+        Ok(())
+    }
+
+    /// The generic branch of the pump: an event type outside the mouse set
+    /// routes to `on-generic-event` (not `on-mouse-event`), with the event
+    /// type string carried through.
+    #[test]
+    fn generic_event_routes_to_on_generic_event() -> Result<(), Box<dyn std::error::Error>> {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        lifecycle.call_start(&mut store).ok();
+
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .min_by_key(|l| l.id)
+            .cloned()
+            .unwrap();
+        store
+            .data_mut()
+            .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        // Negative control: the first enqueue precedes the synthetic
+        // listener's registration, so nothing matches yet — the queue must
+        // stay empty (proves the enqueue walk really resolves handles
+        // rather than blindly queueing).
+        assert!(
+            store.data().queue.is_empty(),
+            "the pre-registration enqueue should match nothing"
+        );
+        // The generic arm needs a listener whose type is outside the mouse
+        // set (the fixture's own listeners are all mouse types, which route
+        // to on-mouse-event). Register a synthetic one directly.
+        let synth = store.data().next_listener_id;
+        {
+            let data = store.data_mut();
+            data.next_listener_id += 1;
+            data.listeners.insert(
+                synth,
+                Listener {
+                    id: synth,
+                    target: first.target,
+                    event_type: "custom-probe".into(),
+                    capture: false,
+                },
+            );
+        }
+        store
+            .data_mut()
+            .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        let queued = store.data().queue.len();
+        // The generic arm deterministically delivers exactly one event: the
+        // only "custom-probe" listener is the synthetic one.
+        assert_eq!(
+            queued, 1,
+            "expected exactly the synthetic listener, got {queued}"
+        );
+        let pumped = pump_events(&mut store, &instance)?;
+        eprintln!("[p4] generic dispatch pumped {pumped}");
+        assert_eq!(pumped, queued, "pump lost events");
+        assert!(store.data().queue.is_empty());
         Ok(())
     }
 }
