@@ -140,6 +140,10 @@ pub(crate) struct Bridge {
     ids: HashMap<String, u64>,
     ops: Vec<Op>,
     next_pending: u32,
+    /// Cancelled timer ids (`clearTimeout`/`clearInterval` insert here). The
+    /// runtime drains this on harvest and drops matching pending timers; the
+    /// poll loop also checks it before rescheduling an interval.
+    cancelled_timers: std::collections::HashSet<u32>,
     pending: HashMap<u32, (String, String, Vec<(String, String)>)>,
     /// pending_id -> node id, filled the first time a createElement handle is
     /// materialized. A second write through the SAME handle must MOVE that
@@ -1431,9 +1435,32 @@ impl JsRuntime {
     /// Move pending timers from the bridge into self.timers, setting their fire
     /// time relative to now.
     fn harvest_timers(&mut self) {
+        // Drain cancellations first: a cleared timer's pending entry is
+        // dropped here (never fires), and the id stays cancelled so a later
+        // interval reschedule also skips it.
+        let cancelled = std::mem::take(&mut self.bridge.borrow_mut().cancelled_timers);
+        if !cancelled.is_empty() {
+            // source names embed the id: `__aris_timer_<id>`
+            self.timers.retain(|t| {
+                !t.source
+                    .strip_prefix("__aris_timer_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|id| cancelled.contains(&id))
+            });
+        }
         let new = std::mem::take(&mut self.bridge.borrow_mut().new_timers);
         let now = std::time::Instant::now();
         for (name, delay_ms, interval_ms) in new {
+            // A setTimeout immediately followed by clearTimeout in the same
+            // script run never reaches self.timers at all.
+            let id = name
+                .strip_prefix("__aris_timer_")
+                .and_then(|n| n.parse::<u32>().ok());
+            if let Some(id) = id
+                && self.bridge.borrow().cancelled_timers.contains(&id)
+            {
+                continue;
+            }
             let delay = std::time::Duration::from_millis(delay_ms);
             let interval = interval_ms.map(std::time::Duration::from_millis);
             self.timers.push(Timer {
@@ -1468,13 +1495,21 @@ impl JsRuntime {
                     let _ = func.call(&JsValue::undefined(), &[], &mut self.ctx);
                     fired = true;
                 }
-                // Reschedule if this was a setInterval.
+                // Reschedule if this was a setInterval (cancelled ids do
+                // not come back: clearInterval after firing still wins).
                 if let Some(interval) = timer.interval {
-                    reschedule.push(Timer {
-                        fire_at: now + interval,
-                        source: timer.source,
-                        interval: Some(interval),
-                    });
+                    let still_cancelled = timer
+                        .source
+                        .strip_prefix("__aris_timer_")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|id| self.bridge.borrow().cancelled_timers.contains(&id));
+                    if !still_cancelled {
+                        reschedule.push(Timer {
+                            fire_at: now + interval,
+                            source: timer.source,
+                            interval: Some(interval),
+                        });
+                    }
                 }
             } else {
                 i += 1;
@@ -4375,10 +4410,10 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                 .map(|n| n.max(0.0) as u64)
                 .unwrap_or(0);
             // Stash the callback as a named global so it survives past this call.
-            let name = {
+            let (name, id) = {
                 let mut bb = b.borrow_mut();
                 bb.next_pending += 1;
-                format!("__aris_timer_{}", bb.next_pending)
+                (format!("__aris_timer_{}", bb.next_pending), bb.next_pending)
             };
             let _ = ctx.global_object().insert_property(
                 boa_engine::js_string!(name.clone()),
@@ -4390,7 +4425,7 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                     .build(),
             );
             b.borrow_mut().new_timers.push((name, delay, None));
-            Ok(JsValue::from(0))
+            Ok(JsValue::from(id))
         },
         Gc::clone(bridge),
     );
@@ -4405,10 +4440,10 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                 .and_then(|v| v.as_number())
                 .map(|n| n.max(1.0) as u64)
                 .unwrap_or(1);
-            let name = {
+            let (name, id) = {
                 let mut bb = b.borrow_mut();
                 bb.next_pending += 1;
-                format!("__aris_timer_{}", bb.next_pending)
+                (format!("__aris_timer_{}", bb.next_pending), bb.next_pending)
             };
             let _ = ctx.global_object().insert_property(
                 boa_engine::js_string!(name.clone()),
@@ -4420,12 +4455,60 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                     .build(),
             );
             b.borrow_mut().new_timers.push((name, delay, Some(delay)));
-            Ok(JsValue::from(0))
+            Ok(JsValue::from(id))
         },
         Gc::clone(bridge),
     );
 
+    // ── clearTimeout / clearInterval (P6 point 2) ──
+    // Both share the id space and the cancelled set (the HTML spec keeps one
+    // map for both). Clearing an unknown id is a no-op.
     let global = ctx.global_object();
+    let clear_timer = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_timers.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = global.insert_property(
+        boa_engine::js_string!("clearTimeout"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), clear_timer).build())
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+    let clear_interval = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_timers.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = global.insert_property(
+        boa_engine::js_string!("clearInterval"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), clear_interval).build(),
+            )
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+
     let _ = global.insert_property(
         boa_engine::js_string!("setTimeout"),
         boa_engine::property::PropertyDescriptor::builder()
@@ -34591,5 +34674,123 @@ mod two_window_parent_surface_pin_tests {
             "window 1 itself must populate (got {w1}) — the counter or its \
              bump was disabled"
         );
+    }
+}
+
+/// P6 point 2: real timer ids + `clearTimeout` / `clearInterval`.
+#[cfg(test)]
+mod p6_timer_tests {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// Positive: `setTimeout` returns a NONZERO id (the old contract
+    /// returned 0 always, which made clearing impossible).
+    #[test]
+    fn set_timeout_returns_a_nonzero_id() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, "window.__id = setTimeout(function () {}, 5000);");
+        // read the id back through the runtime
+        let id = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__id"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert!(id > 0.0, "setTimeout must return a nonzero id, got {id}");
+    }
+
+    /// Negative control (the P6 point): `clearTimeout(id)` BEFORE the fire
+    /// time means the callback NEVER runs, even after polls.
+    #[test]
+    fn clear_timeout_prevents_the_callback_from_firing() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 5000);
+            clearTimeout(window.__id);
+            "#,
+        );
+        // Several polls across the (would-be) fire window: nothing fires.
+        let mut fired = false;
+        for _ in 0..3 {
+            fired |= rt.poll_timers(&mut doc);
+        }
+        assert!(!fired, "a cleared timeout must never fire");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+
+    /// `clearInterval` after the first fire stops the repetition.
+    #[test]
+    fn clear_interval_stops_the_repetition() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__n = 0;
+            window.__id = setInterval(function () {
+                window.__n += 1;
+                if (window.__n === 1) {
+                    clearInterval(window.__id);
+                }
+            }, 1);
+            "#,
+        );
+        // Poll far past the interval several times: the count must stay at 1.
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            rt.poll_timers(&mut doc);
+        }
+        let n = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__n"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert_eq!(n, 1.0, "clearInterval must stop the repetition, count={n}");
+    }
+
+    /// Clearing an unknown id is a no-op (the HTML spec: one map for both,
+    /// unknown ids ignored).
+    #[test]
+    fn clearing_an_unknown_id_is_a_noop() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            clearTimeout(999);
+            clearInterval(999);
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "an unrelated clear is a no-op");
+        assert_eq!(out_of(&doc), "FIRED");
     }
 }
