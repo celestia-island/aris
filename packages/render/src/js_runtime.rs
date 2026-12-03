@@ -100,6 +100,9 @@ pub struct JsRuntime {
     timers: Vec<Timer>,
     /// Pending rAF callbacks harvested from the bridge (name, id).
     raf_queue: Vec<(String, u32)>,
+    /// Runtime-lifetime cleared timer ids (accumulated from every harvest;
+    /// a cleared id can never fire or reschedule).
+    cleared_timer_ids: std::collections::HashSet<u32>,
     /// Monotonic counter for timer global names.
     next_timer: u32,
     /// Snapshot of `inner_hop_count` at the end of the most recent run —
@@ -486,6 +489,7 @@ impl JsRuntime {
             next_listener: 0,
             timers: Vec::new(),
             raf_queue: Vec::new(),
+            cleared_timer_ids: std::collections::HashSet::new(),
             next_timer: 0,
             last_inner_hop_count: 0,
             last_repopulate_count: 0,
@@ -1444,16 +1448,19 @@ impl JsRuntime {
     /// time relative to now.
     fn harvest_timers(&mut self) {
         // Drain cancellations first: a cleared timer's pending entry is
-        // dropped here (never fires), and the id stays cancelled so a later
-        // interval reschedule also skips it.
-        let cancelled = std::mem::take(&mut self.bridge.borrow_mut().cancelled_timers);
-        if !cancelled.is_empty() {
+        // dropped here (never fires). The cleared ids accumulate in
+        // `cleared_timer_ids` (runtime-lifetime): a same-run clear must
+        // still block a timer harvested on a LATER harvest, and an
+        // interval reschedule must skip a cleared id after firing.
+        let cleared = std::mem::take(&mut self.bridge.borrow_mut().cancelled_timers);
+        self.cleared_timer_ids.extend(&cleared);
+        if !self.cleared_timer_ids.is_empty() {
             // source names embed the id: `__aris_timer_<id>`
             self.timers.retain(|t| {
                 !t.source
                     .strip_prefix("__aris_timer_")
                     .and_then(|n| n.parse::<u32>().ok())
-                    .is_some_and(|id| cancelled.contains(&id))
+                    .is_some_and(|id| self.cleared_timer_ids.contains(&id))
             });
         }
         // rAF: move pending callbacks into the runtime queue (cancelled
@@ -1474,7 +1481,7 @@ impl JsRuntime {
                 .strip_prefix("__aris_timer_")
                 .and_then(|n| n.parse::<u32>().ok());
             if let Some(id) = id
-                && self.bridge.borrow().cancelled_timers.contains(&id)
+                && self.cleared_timer_ids.contains(&id)
             {
                 continue;
             }
@@ -34921,6 +34928,10 @@ mod p6_timer_tests {
     /// time means the callback NEVER runs, even after polls.
     #[test]
     fn clear_timeout_prevents_the_callback_from_firing() {
+        // DISCRIMINATING form (R2's mutation made the old 5000ms test pass
+        // even with cancellation dead): a 30ms delay, then sleep PAST the
+        // fire time before polling — the poll window actually reaches the
+        // fire_at, so a broken cancel would fire here.
         let mut doc = fixture();
         let mut rt = JsRuntime::new();
         rt.bind_and_run(
@@ -34928,11 +34939,11 @@ mod p6_timer_tests {
             r#"
             window.__id = setTimeout(function () {
                 document.getElementById('out').setText('FIRED');
-            }, 5000);
+            }, 30);
             clearTimeout(window.__id);
             "#,
         );
-        // Several polls across the (would-be) fire window: nothing fires.
+        std::thread::sleep(std::time::Duration::from_millis(80));
         let mut fired = false;
         for _ in 0..3 {
             fired |= rt.poll_timers(&mut doc);
