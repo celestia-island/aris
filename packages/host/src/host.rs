@@ -302,6 +302,10 @@ pub struct QueuedEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub fetch: bool,
+    /// The `performance` interface (now() / timeOrigin).
+    pub clock: bool,
+    /// The `crypto` interface (getRandomValues / randomUUID).
+    pub random: bool,
 }
 
 impl Capabilities {
@@ -311,12 +315,20 @@ impl Capabilities {
     /// call time rather than at link time. See the type doc for why the
     /// empty set is not yet "core DOM only".
     pub fn core_only() -> Self {
-        Self { fetch: false }
+        Self {
+            fetch: false,
+            clock: false,
+            random: false,
+        }
     }
 
     /// Core surface + fetch.
     pub fn with_fetch() -> Self {
-        Self { fetch: true }
+        Self {
+            fetch: true,
+            clock: false,
+            random: false,
+        }
     }
 }
 
@@ -1383,16 +1395,26 @@ mod p5_tests {
         assert_eq!(
             generated.matches("if !capabilities.fetch {").count(),
             2,
-            "both gated registrations must carry the fetch guard"
+            "both fetch-gated registrations must carry the fetch guard"
+        );
+        assert_eq!(
+            generated.matches("if !capabilities.clock {").count(),
+            1,
+            "the clock-gated registration must carry the clock guard"
+        );
+        assert_eq!(
+            generated.matches("if !capabilities.random {").count(),
+            1,
+            "the random-gated registration must carry the random guard"
         );
         // The top-level dispatch passes the capability set to gated fns.
         assert!(
             generated.contains("register_fetch_event_stubs(linker, capabilities)?"),
             "the gated dispatch must pass the capability set"
         );
-        // The OTHER gated interface must be pinned too — an earlier
-        // version of this test checked only fetch-event, so removing the
-        // fetch-later-result map entry would have gone unnoticed.
+        // The OTHER gated interfaces must be pinned too — an earlier
+        // version of this test checked only fetch-event, so removing a map
+        // entry would have gone unnoticed.
         assert!(
             generated.contains("fn register_fetch_later_result_stubs("),
             "fetch-later-result's gated registration must exist"
@@ -1400,6 +1422,15 @@ mod p5_tests {
         assert!(
             generated.contains("register_fetch_later_result_stubs(linker, capabilities)?"),
             "the gated dispatch must pass the capability set (fetch-later-result)"
+        );
+        // Slice 2: the clock and random interfaces joined the gated set.
+        assert!(
+            generated.contains("fn register_performance_stubs("),
+            "performance (clock) gated registration must exist"
+        );
+        assert!(
+            generated.contains("fn register_crypto_stubs("),
+            "crypto (random) gated registration must exist"
         );
         // The core DOM surface is always registered.
         assert!(

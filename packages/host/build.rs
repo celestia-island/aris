@@ -109,10 +109,14 @@ fn main() {
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
     // vendored WIT file.
-    let capability_of: std::collections::HashMap<&'static str, &'static str> =
-        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
-            .into_iter()
-            .collect();
+    let capability_of: std::collections::HashMap<&'static str, &'static str> = [
+        ("fetch-later-result", "fetch"),
+        ("fetch-event", "fetch"),
+        ("performance", "clock"),
+        ("crypto", "random"),
+    ]
+    .into_iter()
+    .collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
