@@ -292,13 +292,16 @@ pub struct QueuedEvent {
 /// fails instantiation with "matching implementation was not found" —
 /// naming the interface, aligned with tairitsu's capability semantics.
 ///
-/// Deny-by-default in the gated slice: the two fetch-family interfaces
-/// the generator sees carry the guard, so a fetch-importing guest fails
-/// instantiation naming the interface. Scope note (slice 1): only those
-/// two interfaces are gated — the other ~559 stub interfaces (including
+/// Deny-by-default in the gated slice: the four interfaces in the
+/// generator's map (the fetch pair, `performance` for clock, `crypto` for
+/// random) carry the guard, so a component importing one fails
+/// instantiation naming the interface. Scope note (slice 2): only those
+/// four are gated — the other ~557 stub interfaces (including
 /// request/response/headers and web-socket) remain un-gated until their
 /// capabilities are wired; the empty set therefore does NOT yet mean
-/// "core DOM only".
+/// "core DOM only". Note also: gating withholds the LINKER surface; a
+/// declared capability does not make the stubs functional (they still
+/// return defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub fetch: bool,
@@ -309,11 +312,10 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// No optional capability declared. Only the two gated interfaces are
-    /// withheld — the ~559 other stub interfaces (storage, request,
-    /// response, headers, web-socket, …) remain registered and fail at
-    /// call time rather than at link time. See the type doc for why the
-    /// empty set is not yet "core DOM only".
+    /// No optional capability declared. Only the four gated interfaces are
+    /// withheld — the ~557 other stub interfaces remain registered (call
+    /// results are defaults; only `result<>` stubs error). See the type
+    /// doc for why the empty set is not yet "core DOM only".
     pub fn core_only() -> Self {
         Self {
             fetch: false,
