@@ -276,10 +276,11 @@ fn generate_stubs(
         ));
     }
 
-    // Generate the top-level registration function. Capability-gated
-    // interfaces (network, storage — anything beyond the core DOM surface)
-    // are registered only when the host declares their capability
-    // (P5, deny-by-default).
+    // Generate the top-level registration function. The 2 interfaces in
+    // `capability_of` are gated (their registration takes the capability
+    // set and returns early when undeclared); the other 559 are registered
+    // unconditionally. This is NOT a general deny-by-default: storage,
+    // request/response/headers and web-socket remain linkable today.
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
         "pub fn register_all_auto_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {\n",
