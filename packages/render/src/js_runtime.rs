@@ -3530,6 +3530,14 @@ fn install_class_name_accessor(
                 let mut bb = b.borrow_mut();
                 if let Some(snap) = bb.node_props.get_mut(&nid) {
                     snap.class_name = value.clone();
+                    // Attribute-list parity (same rule as the id setter):
+                    // the mirror re-sync and the `[class]` selectors read
+                    // this list, so a className write must retire
+                    // `[class="old"]` / install `[class="new"]` here too.
+                    match snap.attrs.iter().position(|(n, _)| n == "class") {
+                        Some(i) => snap.attrs[i] = ("class".to_string(), value.clone()),
+                        None => snap.attrs.push(("class".to_string(), value.clone())),
+                    }
                 }
                 bb.ops.push(Op::SetAttr {
                     node_id: nid,
