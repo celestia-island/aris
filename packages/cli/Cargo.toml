@@ -1,0 +1,10 @@
+[package]
+name = "aris-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aris-host = { path = "../host" }
+anyhow = "1"
+sha2 = "0.10"
