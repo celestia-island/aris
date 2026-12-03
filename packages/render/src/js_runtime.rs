@@ -3864,6 +3864,7 @@ fn cached_element_handle_inner(
             // `id` was still a plain data property — the accessor never fired
             // on the dominant lookup path. Re-assert it on every surfacing.
             install_id_accessor(&h, bridge, ctx);
+            install_class_name_accessor(&h, &bridge, ctx);
             h
         }
         None => {
@@ -20584,6 +20585,11 @@ fn make_element_handle(
     // handles, the pending tuple for pending handles), never a data
     // property, so populate_props must not reinstall `id` as data.
     install_id_accessor(&obj, &bridge, ctx);
+    // P6 point 5 (R10's S1): the className accessor must be live on EVERY
+    // handle — pending (detached createElement) handles included — or the
+    // dominant build-then-append path keeps the mirror-only fake for
+    // className writes.
+    install_class_name_accessor(&obj, &bridge, ctx);
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
@@ -35323,6 +35329,36 @@ mod p6_timer_tests {
             out_of(&doc),
             "i",
             "the later rAF (cancelled by an earlier same-frame rAF) must not run"
+        );
+    }
+    /// R10's S1: a DETACHED createElement handle's className write must
+    /// reach the pending tuple (the dominant build-then-append path).
+    /// Before the accessor install, the write was a mirror-only data
+    /// property: className read back the new value but getAttribute stayed
+    /// empty and querySelector missed.
+    #[test]
+    fn a_detached_class_name_write_reaches_the_pending_tuple() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.createElement('div');
+            d.className = 'big';
+            document.getElementById('out').setText(
+                'cn=' + d.className +
+                ' get=' + d.getAttribute('class') +
+                ' q=' + (document.querySelector('.big') !== null));
+            "#,
+        );
+        // NOTE: `q=false` is SPEC-CORRECT here — document.querySelector
+        // never matches a DETACHED element (the fixture has no append in
+        // this test). The pending-tuple proof is get=big (the write reached
+        // the attribute list; the clobber left it "").
+        assert_eq!(
+            out_of(&doc),
+            "cn=big get=big q=false",
+            "the detached className write must reach the pending tuple (clobbered: get=)"
         );
     }
 }
