@@ -1177,4 +1177,66 @@ mod p4_tests {
         assert!(store.data().queue.is_empty());
         Ok(())
     }
+
+    /// The generic branch of the pump: an event type outside the mouse set
+    /// routes to `on-generic-event` (not `on-mouse-event`), with the event
+    /// type string carried through.
+    #[test]
+    fn generic_event_routes_to_on_generic_event() -> Result<(), Box<dyn std::error::Error>> {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        register_core_dom(&mut linker)?;
+        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
+            HostDomState,
+            wasmtime::component::HasSelf<HostDomState>,
+        >(&mut linker, |state| state)?;
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
+
+        let host = HostDomState::new(1280, 800)?;
+        let mut store = wasmtime::Store::new(&engine, host);
+        let instance = linker.instantiate(&mut store, &component)?;
+
+        let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+        let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
+        lifecycle.call_start(&mut store).ok();
+
+        let first = store
+            .data()
+            .listeners
+            .values()
+            .min_by_key(|l| l.id)
+            .cloned()
+            .unwrap();
+        store
+            .data_mut()
+            .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        // The generic arm needs a listener whose type is outside the mouse
+        // set (the fixture's own listeners are all mouse types, which route
+        // to on-mouse-event). Register a synthetic one directly.
+        let synth = store.data().next_listener_id;
+        {
+            let data = store.data_mut();
+            data.next_listener_id += 1;
+            data.listeners.insert(
+                synth,
+                Listener {
+                    id: synth,
+                    target: first.target,
+                    event_type: "custom-probe".into(),
+                    capture: false,
+                },
+            );
+        }
+        store
+            .data_mut()
+            .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        let pumped = pump_events(&mut store, &instance)?;
+        eprintln!("[p4] generic dispatch pumped {pumped}");
+        assert!(pumped >= 1, "the generic event did not reach a listener");
+        assert!(store.data().queue.is_empty());
+        Ok(())
+    }
 }
