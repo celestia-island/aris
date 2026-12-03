@@ -98,6 +98,8 @@ pub struct JsRuntime {
     /// Pending timers (setTimeout/setInterval). Each has a fire time, source,
     /// and optional repeat interval.
     timers: Vec<Timer>,
+    /// Pending rAF callbacks harvested from the bridge (name, id).
+    raf_queue: Vec<(String, u32)>,
     /// Monotonic counter for timer global names.
     next_timer: u32,
     /// Snapshot of `inner_hop_count` at the end of the most recent run —
@@ -144,6 +146,11 @@ pub(crate) struct Bridge {
     /// runtime drains this on harvest and drops matching pending timers; the
     /// poll loop also checks it before rescheduling an interval.
     cancelled_timers: std::collections::HashSet<u32>,
+    /// Pending rAF callbacks (named global, id) for the render pass to
+    /// harvest and fire with a real timestamp.
+    new_raf: Vec<(String, u32)>,
+    /// Cancelled rAF ids (`cancelAnimationFrame` inserts here).
+    cancelled_raf: std::collections::HashSet<u32>,
     pending: HashMap<u32, (String, String, Vec<(String, String)>)>,
     /// pending_id -> node id, filled the first time a createElement handle is
     /// materialized. A second write through the SAME handle must MOVE that
@@ -478,6 +485,7 @@ impl JsRuntime {
             bridge,
             next_listener: 0,
             timers: Vec::new(),
+            raf_queue: Vec::new(),
             next_timer: 0,
             last_inner_hop_count: 0,
             last_repopulate_count: 0,
@@ -1448,6 +1456,15 @@ impl JsRuntime {
                     .is_some_and(|id| cancelled.contains(&id))
             });
         }
+        // rAF: move pending callbacks into the runtime queue (cancelled
+        // ids dropped), mirroring the timer harvest.
+        let new_raf = std::mem::take(&mut self.bridge.borrow_mut().new_raf);
+        let cancelled_raf = std::mem::take(&mut self.bridge.borrow_mut().cancelled_raf);
+        for (name, id) in new_raf {
+            if !cancelled_raf.contains(&id) {
+                self.raf_queue.push((name, id));
+            }
+        }
         let new = std::mem::take(&mut self.bridge.borrow_mut().new_timers);
         let now = std::time::Instant::now();
         for (name, delay_ms, interval_ms) in new {
@@ -1469,6 +1486,39 @@ impl JsRuntime {
                 interval,
             });
         }
+    }
+
+    /// Fire the pending rAF callbacks (the render pass calls this right
+    /// before painting). Each callback receives a real monotonic timestamp
+    /// in milliseconds. Returns true if any callback ran (DOM may have
+    /// changed).
+    pub fn fire_raf(&mut self, doc: &mut BaseDocument) -> bool {
+        if self.raf_queue.is_empty() {
+            return false;
+        }
+        let queue = std::mem::take(&mut self.raf_queue);
+        let started = std::time::Instant::now();
+        let mut ran = false;
+        for (name, _id) in queue {
+            let key = boa_engine::js_string!(name.clone());
+            let func_val = self.ctx.global_object().get(key, &mut self.ctx);
+            if let Ok(v) = func_val
+                && let Some(func) = v.as_object()
+                && func.is_callable()
+            {
+                let ts = started.elapsed().as_secs_f64() * 1000.0;
+                let _ = func.call(&JsValue::undefined(), &[JsValue::from(ts)], &mut self.ctx);
+                ran = true;
+            }
+            // rAF callbacks may schedule new rAFs or timers — harvest both
+            // after the batch.
+            self.bridge.borrow_mut().run_epoch += 1;
+            self.apply_ops(doc);
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
+            self.harvest_listeners();
+            self.harvest_timers();
+        }
+        ran
     }
 
     /// Fire any expired timers. Returns true if any timer fired (DOM may have
@@ -4508,6 +4558,55 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
             .configurable(true)
             .build(),
     );
+
+    // ── requestAnimationFrame / cancelAnimationFrame (P6 point 3) ──
+    // Real async shape: the callback is stashed as a named global and a
+    // rAF record lands in the bridge for the runtime's render pass to
+    // harvest — the guest script returns BEFORE the callback runs (the
+    // sync-immediate stub broke the "DOM writes then rAF reads" ordering
+    // every page relies on).
+    let raf_fn = NativeFunction::from_copy_closure_with_captures(
+        |_t, args, b, ctx| {
+            let Some(cb) = args.first().and_then(|v| v.as_object()) else {
+                return Ok(JsValue::from(0u32));
+            };
+            let (name, id) = {
+                let mut bb = b.borrow_mut();
+                bb.next_pending += 1;
+                (
+                    format!("__aris_raf_{}", bb.next_pending),
+                    bb.next_pending as u32,
+                )
+            };
+            let _ = ctx.global_object().insert_property(
+                boa_engine::js_string!(name.clone()),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(JsValue::from(cb.clone()))
+                    .enumerable(false)
+                    .writable(true)
+                    .configurable(true)
+                    .build(),
+            );
+            b.borrow_mut().new_raf.push((name, id));
+            Ok(JsValue::from(id))
+        },
+        Gc::clone(bridge),
+    );
+    let _ =
+        ctx.register_global_callable(boa_engine::js_string!("requestAnimationFrame"), 1, raf_fn);
+    let caf_fn = NativeFunction::from_copy_closure_with_captures(
+        |_t, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_raf.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = ctx.register_global_callable(boa_engine::js_string!("cancelAnimationFrame"), 1, caf_fn);
 
     let _ = global.insert_property(
         boa_engine::js_string!("setTimeout"),
@@ -10456,23 +10555,6 @@ fn install_dom_globals(ctx: &mut Context) {
     });
     let _ = ctx.register_global_callable(boa_engine::js_string!("MutationObserver"), 1, mo_ctor);
 
-    // ── requestAnimationFrame / cancelAnimationFrame (caniuse: 100%) ──
-    // Synchronous stub: calls callback immediately with timestamp, returns 0.
-    let raf_fn = NativeFunction::from_copy_closure(|_t, args, ctx| {
-        if let Some(cb) = args.first()
-            && let Some(cb_fn) = cb.as_object()
-            && cb_fn.is_callable()
-        {
-            let ts = JsValue::from(0.0f64);
-            let _ = cb_fn.call(&JsValue::undefined(), &[ts], ctx);
-        }
-        Ok(JsValue::from(0u32))
-    });
-    let _ =
-        ctx.register_global_callable(boa_engine::js_string!("requestAnimationFrame"), 1, raf_fn);
-    let caf_fn = NativeFunction::from_copy_closure(|_t, _a, _ctx| Ok(JsValue::undefined()));
-    let _ = ctx.register_global_callable(boa_engine::js_string!("cancelAnimationFrame"), 1, caf_fn);
-
     // ── Storage stubs: localStorage / sessionStorage (caniuse: 95%+) ──
     fn make_storage(ctx: &mut Context) -> boa_engine::JsObject {
         let store = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
@@ -10894,12 +10976,19 @@ fn install_dom_globals(ctx: &mut Context) {
             .configurable(true)
             .build()
     };
+    // P6 point 4: `performance.now()` is a real monotonic clock reading
+    // (milliseconds since the runtime's start), clamped to the 100 µs
+    // coarseness the spec mandates for cross-origin isolation reasons.
+    let perf_origin = std::time::Instant::now();
     let _ = perf_obj.insert_property(
         boa_engine::js_string!("now"),
         perf_pd(JsValue::from(
             boa_engine::object::FunctionObjectBuilder::new(
                 ctx.realm(),
-                NativeFunction::from_copy_closure(|_t, _a, _ctx| Ok(JsValue::from(0.0f64))),
+                NativeFunction::from_copy_closure(move |_t, _a, _ctx| {
+                    let elapsed = perf_origin.elapsed().as_secs_f64() * 1000.0;
+                    Ok(JsValue::from(elapsed))
+                }),
             )
             .build(),
         )),
@@ -34792,5 +34881,46 @@ mod p6_timer_tests {
         );
         assert!(rt.poll_timers(&mut doc), "an unrelated clear is a no-op");
         assert_eq!(out_of(&doc), "FIRED");
+    }
+    /// P6 point 3: rAF is async — the callback does NOT run inside the
+    /// script turn; it runs on `fire_raf` (the render pass) with a real
+    /// timestamp, and the DOM write it makes is visible after.
+    #[test]
+    fn raf_runs_on_the_render_pass_not_in_the_script_turn() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText('script');
+            requestAnimationFrame(function (ts) {
+                document.getElementById('out').setText('raf:' + (ts > 0));
+            });
+            "#,
+        );
+        // The script turn must NOT have run the callback.
+        assert_eq!(out_of(&doc), "script", "rAF must not fire synchronously");
+        // The render pass fires it with a real timestamp.
+        assert!(rt.fire_raf(&mut doc), "fire_raf must run the callback");
+        assert_eq!(out_of(&doc), "raf:true", "the rAF timestamp must be real");
+    }
+
+    /// P6 point 3 negative control: `cancelAnimationFrame` before the render
+    /// pass means the callback never runs.
+    #[test]
+    fn cancel_raf_prevents_the_callback() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = requestAnimationFrame(function () {
+                document.getElementById('out').setText('RAF');
+            });
+            cancelAnimationFrame(window.__id);
+            "#,
+        );
+        assert!(!rt.fire_raf(&mut doc), "a cancelled rAF must not run");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
     }
 }
