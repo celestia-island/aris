@@ -8,7 +8,8 @@
 #![allow(unused_imports)]
 #![allow(dead_code)]
 
-use crate::host::HostDomState;
+use crate::host::{Capabilities, HostDomState};
+use anyhow::Result;
 use wasmtime::component::Linker;
 
 // The generated stubs reference WIT record types by their snake_case WIT
@@ -18,22 +19,17 @@ use crate::bindings::tairitsu_browser::full::component_types::ContentEditableSta
 // DomRect is generated per-interface (each `use`s the shared component-types
 // record); any namespace resolves to the same wasmtime type identity.
 use crate::bindings::tairitsu_browser::full::element::DomRect;
-use anyhow::Result;
 
 include!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
 
 /// Construct a wasmtime error for a stubbed (browser-only) operation.
-/// wasmtime 48's Error is no longer anyhow::Error, so the generated stubs
-/// call this helper instead of anyhow::anyhow!.
-pub(crate) fn wasmtime_error_stub() -> wasmtime::Error {
-    wasmtime::Error::msg("Browser-only operation not available in aris-host")
-}
-
-/// Record which stubbed operation the guest called, then fail it.
+/// wasmtime 48's Error is its own type, so the generated stubs call this
+/// helper rather than anyhow::anyhow!.
 ///
-/// The P3 static slice only guarantees the core DOM functions; every stub
-/// call is a discovery datum — it tells us which interface the component
-/// reaches next and therefore what to implement next.
+/// The STUB HIT line is deliberate telemetry: every stub call is a
+/// discovery datum — it names the interface the component reaches next,
+/// turning "which interface should I implement" from a guess into an
+/// observation.
 pub(crate) fn stub_error(interface: &str, function: &str) -> wasmtime::Error {
     eprintln!("[host] STUB HIT: {interface}#{function}");
     wasmtime::Error::msg("Browser-only operation not available in aris-host")

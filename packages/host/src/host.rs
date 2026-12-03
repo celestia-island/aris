@@ -287,6 +287,39 @@ pub struct QueuedEvent {
     pub client_y: f64,
 }
 
+/// Declared host capabilities (P5): an interface whose capability is NOT
+/// declared is not registered with the linker, so a component importing it
+/// fails instantiation with "matching implementation was not found" —
+/// naming the interface, aligned with tairitsu's capability semantics.
+///
+/// Deny-by-default in the gated slice: the two fetch-family interfaces
+/// the generator sees carry the guard, so a fetch-importing guest fails
+/// instantiation naming the interface. Scope note (slice 1): only those
+/// two interfaces are gated — the other ~559 stub interfaces (including
+/// request/response/headers and web-socket) remain un-gated until their
+/// capabilities are wired; the empty set therefore does NOT yet mean
+/// "core DOM only".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub fetch: bool,
+}
+
+impl Capabilities {
+    /// No optional capability declared. Only the two gated interfaces are
+    /// withheld — the ~559 other stub interfaces (storage, request,
+    /// response, headers, web-socket, …) remain registered and fail at
+    /// call time rather than at link time. See the type doc for why the
+    /// empty set is not yet "core DOM only".
+    pub fn core_only() -> Self {
+        Self { fetch: false }
+    }
+
+    /// Core surface + fetch.
+    pub fn with_fetch() -> Self {
+        Self { fetch: true }
+    }
+}
+
 /// The host state that implements the browser-world interfaces: a
 /// `BaseDocument` the component mutates directly, the WASI context, and
 /// the event machinery (listeners + the deferred queue).
@@ -296,6 +329,8 @@ pub struct HostDomState {
     pub table: ResourceTable,
     pub wasi: WasiCtx,
     pub dom: HostDom,
+    /// The declared capability set this host serves (P5).
+    pub capabilities: Capabilities,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
     /// Events queued for the deferred pump, in dispatch order.
@@ -304,7 +339,7 @@ pub struct HostDomState {
 }
 
 impl HostDomState {
-    pub fn new(width: i32, height: i32) -> anyhow::Result<Self> {
+    pub fn new(width: i32, height: i32, capabilities: Capabilities) -> anyhow::Result<Self> {
         // `HostDom::new` seeds the whole default document (document, html,
         // head, body#app) with the ssr handle scheme; there must be exactly
         // one seed — a second one would detach the guest's output from the
@@ -312,6 +347,7 @@ impl HostDomState {
         Ok(Self {
             width,
             height,
+            capabilities,
             table: ResourceTable::new(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             dom: HostDom::new(),
@@ -381,14 +417,16 @@ impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
 /// Build a wasmtime `Linker` with the browser-world interfaces registered.
 pub fn build_linker(
     engine: &wasmtime::Engine,
+    capabilities: Capabilities,
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     use wasmtime::component::HasSelf;
 
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // Stubs first (they cover every interface), then the manual
-    // implementations override them.
-    crate::stubs::register_all_auto_stubs(&mut linker)?;
+    // Stubs first (they cover every interface whose capability is declared
+    // in `capabilities` — deny-by-default), then the manual implementations
+    // override them.
+    crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
         HostDomState,
@@ -409,7 +447,7 @@ pub fn load_component(
     height: i32,
 ) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
     let component = wasmtime::component::Component::new(engine, wasm_bytes)?;
-    let host = HostDomState::new(width, height)?;
+    let host = HostDomState::new(width, height, Capabilities::core_only())?;
     let mut store = wasmtime::Store::new(engine, host);
     let _instance = linker.instantiate(&mut store, &component)?;
     Ok((store, _instance))
@@ -431,7 +469,7 @@ mod tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
-        let host = HostDomState::new(1280, 800).unwrap();
+        let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
 
         // Instantiation must fail with "unknown import".
@@ -463,7 +501,7 @@ mod tests {
         .unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
-        let host = HostDomState::new(1280, 800).unwrap();
+        let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
 
         // With lifecycle registered, instantiation should not fail with
@@ -693,7 +731,7 @@ mod run_tests {
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
 
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker).unwrap();
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only()).unwrap();
         register_core_dom(&mut linker).unwrap();
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -702,7 +740,7 @@ mod run_tests {
         .unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
-        let host = HostDomState::new(1280, 800).unwrap();
+        let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component).unwrap();
 
@@ -854,7 +892,7 @@ mod pixel_tests {
         let engine = wasmtime::Engine::default();
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -862,7 +900,7 @@ mod pixel_tests {
         >(&mut linker, |state| state)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
-        let host = HostDomState::new(1280, 800)?;
+        let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component)?;
 
@@ -1034,7 +1072,7 @@ mod p4_tests {
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
 
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -1042,7 +1080,7 @@ mod p4_tests {
         >(&mut linker, |state| state)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
-        let host = HostDomState::new(1280, 800)?;
+        let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component)?;
 
@@ -1120,7 +1158,7 @@ mod p4_tests {
         let engine = wasmtime::Engine::default();
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -1128,7 +1166,7 @@ mod p4_tests {
         >(&mut linker, |state| state)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
-        let host = HostDomState::new(1280, 800)?;
+        let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component)?;
 
@@ -1189,7 +1227,7 @@ mod p4_tests {
         let engine = wasmtime::Engine::default();
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -1197,7 +1235,7 @@ mod p4_tests {
         >(&mut linker, |state| state)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
-        let host = HostDomState::new(1280, 800)?;
+        let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component)?;
 
@@ -1285,7 +1323,7 @@ mod async_flag_tests {
         let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref())?;
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::stubs::register_all_auto_stubs(&mut linker)?;
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
         crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
             HostDomState,
@@ -1293,7 +1331,7 @@ mod async_flag_tests {
         >(&mut linker, |state| state)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
-        let host = HostDomState::new(1280, 800)?;
+        let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
         let mut store = wasmtime::Store::new(&engine, host);
         let instance = linker.instantiate(&mut store, &component)?;
 
@@ -1321,5 +1359,76 @@ mod async_flag_tests {
         assert!(queued >= 1, "enqueue matched nothing with async enabled");
         assert_eq!(pumped, queued, "pump lost events with async enabled");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p5_tests {
+    use super::*;
+
+    /// P5 slice 1: the generated registration functions for the gated
+    /// interfaces take the capability set and guard on it.
+    #[test]
+    fn gated_registration_takes_and_checks_the_capability_set() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
+        // The guard exists on both gated interfaces.
+        assert!(
+            generated.contains("fn register_fetch_event_stubs("),
+            "fetch-event's gated registration must exist"
+        );
+        // Count-bound, not contains-bound: deleting the guard from ONE of
+        // the two gated functions must fail here (a bare `contains` would
+        // still be satisfied by the other, and `-D warnings` cannot see
+        // the now-unused two-arg parameter because lib.rs allows it).
+        assert_eq!(
+            generated.matches("if !capabilities.fetch {").count(),
+            2,
+            "both gated registrations must carry the fetch guard"
+        );
+        // The top-level dispatch passes the capability set to gated fns.
+        assert!(
+            generated.contains("register_fetch_event_stubs(linker, capabilities)?"),
+            "the gated dispatch must pass the capability set"
+        );
+        // The OTHER gated interface must be pinned too — an earlier
+        // version of this test checked only fetch-event, so removing the
+        // fetch-later-result map entry would have gone unnoticed.
+        assert!(
+            generated.contains("fn register_fetch_later_result_stubs("),
+            "fetch-later-result's gated registration must exist"
+        );
+        assert!(
+            generated.contains("register_fetch_later_result_stubs(linker, capabilities)?"),
+            "the gated dispatch must pass the capability set (fetch-later-result)"
+        );
+        // The core DOM surface is always registered.
+        assert!(
+            generated.contains("fn register_document_stubs"),
+            "core DOM stubs must always be registered"
+        );
+    }
+
+    /// P5 slice 1: the fixture (which imports no fetch-family interface)
+    /// still instantiates under deny-by-default — the gating does not break
+    /// the core path.
+    #[test]
+    fn core_fixture_instantiates_under_deny_by_default() {
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let engine = wasmtime::Engine::default();
+        let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
+
+        // Core-only capabilities: the stub generator did not register the
+        // fetch family (asserted above), so a fetch-importing guest would
+        // fail. The fixture itself imports no fetch interface, so it must
+        // still instantiate — proving deny-by-default does not break the
+        // core path.
+        let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
+        crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only()).unwrap();
+        register_core_dom(&mut linker).unwrap();
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+
+        let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
+        let mut store = wasmtime::Store::new(&engine, host);
+        linker.instantiate(&mut store, &component).unwrap();
     }
 }
