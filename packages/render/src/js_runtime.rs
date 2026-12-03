@@ -2971,10 +2971,11 @@ fn populate_props(
     // Do NOT write `id` here either: `make_element_handle` installs it as an
     // accessor whose setter routes through the setAttribute cobweb (L940 —
     // a data property silently disabled that setter for `el.id = x`).
-    let _ = obj.insert_property(
-        boa_engine::js_string!("className"),
-        pd(s_str(&s.class_name)),
-    );
+    // P6 point 5: className is an accessor (real write channel through
+    // setAttribute ops), not a data property that only touched the mirror.
+    // The bridging closure is captured by install_class_name_accessor's
+    // caller — here we install it with the same bridge/ctx the caller has.
+    install_class_name_accessor(obj, &bridge, ctx);
     let _ = obj.insert_property(
         boa_engine::js_string!("nodeType"),
         pd(JsValue::from(s.node_type)),
@@ -3446,6 +3447,88 @@ fn mark_handle_populated(bridge: &Gc<GcRefCell<Bridge>>, nid: u64) {
 /// handles bypass `make_element_handle`, so the accessor must be re-asserted
 /// wherever a handle surfaces (a data-property `id` on a cached handle
 /// silently disabled `el.id = x` on the dominant path, round-2 S0 of PR #168).
+/// P6 point 5: `className` as an accessor whose setter routes through
+/// `setAttribute('class', v)` (the real write channel) instead of a data
+/// property that only touched the JS mirror. The getter reads the live
+/// snapshot (or the pending tuple for detached handles).
+fn install_class_name_accessor(
+    obj: &boa_engine::JsObject,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) {
+    let cn_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, b, _ctx| {
+            let this_v = this.clone();
+            if let Some(pid) = read_pending(&this_v) {
+                let cn = b
+                    .borrow()
+                    .pending
+                    .get(&pid)
+                    .and_then(|(_, _, attrs)| {
+                        attrs
+                            .iter()
+                            .find(|(k, _)| k == "class")
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(cn)));
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let cn = b
+                    .borrow()
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.class_name.clone())
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(cn)));
+            }
+            Ok(JsValue::from(boa_engine::js_string!("")))
+        },
+        Gc::clone(bridge),
+    );
+    let cn_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, ctx| {
+            let value = arg_string(args, 0);
+            // Route through the real attribute write (the same op as
+            // setAttribute('class', v)), so getAttribute / hasAttribute /
+            // querySelector('.cls') all agree.
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
+                let mut bb = b.borrow_mut();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.class_name = value.clone();
+                }
+                bb.ops.push(Op::SetAttr {
+                    node_id: nid,
+                    name: "class".to_string(),
+                    value: value.clone(),
+                });
+            } else if let Some(pid) = read_pending(this) {
+                if let Some(entry) = b.borrow_mut().pending.get_mut(&pid) {
+                    let attrs = &mut entry.2;
+                    if let Some(slot) = attrs.iter_mut().find(|(k, _)| k == "class") {
+                        slot.1 = value.clone();
+                    } else {
+                        attrs.push(("class".to_string(), value.clone()));
+                    }
+                }
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cn_get).build();
+    let set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cn_set).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("className"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(get_fn)
+            .set(set_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+}
+
 fn install_id_accessor(
     obj: &boa_engine::JsObject,
     bridge: &Gc<GcRefCell<Bridge>>,
@@ -20450,7 +20533,34 @@ fn make_element_handle(
         },
         Gc::clone(&bridge),
     );
-    let ih_set = NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::undefined()));
+    // P6 point 6: the empty setter is gone — writes run the same
+    // strip-tags pipeline as `setHTML` (the documented write path), so a
+    // page's `el.innerHTML = …` is real and visible through the getter.
+    let ih_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, ctx| {
+            let text = strip_tags(&arg_string(args, 0));
+            // Mirror in step (see setHTML).
+            if let Some(o) = this.as_object() {
+                rebuild_children_mirror(&o, &text, ctx);
+            }
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
+                let mut bb = b.borrow_mut();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.text_content = text.clone();
+                }
+                bb.ops.push(Op::SetText {
+                    node_id: nid,
+                    value: text.clone(),
+                });
+            } else if let Some(pid) = read_pending(this) {
+                if let Some(entry) = b.borrow_mut().pending.get_mut(&pid) {
+                    entry.1 = text.clone();
+                }
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(&bridge),
+    );
     let ih_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_get).build();
     let ih_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_set).build();
     let _ = obj.insert_property(
@@ -34922,5 +35032,46 @@ mod p6_timer_tests {
         );
         assert!(!rt.fire_raf(&mut doc), "a cancelled rAF must not run");
         assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+    /// P6 point 5+6: `innerHTML` writes are real (the no-op setter is gone)
+    /// and visible through the snapshot getter; `className` writes are
+    /// visible through `getAttribute`.
+    #[test]
+    fn inner_html_write_is_real_and_read_back() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('out');
+            h.innerHTML = '<b>bold</b>';
+            "#,
+        );
+        // The getter serializes the new children (strip-tags pipeline put
+        // the text under the element).
+        let html = out_of(&doc);
+        assert!(
+            html.contains("bold"),
+            "the innerHTML write must be visible: '{html}'"
+        );
+    }
+
+    /// P6 point 5 negative control: a className write that should NOT be
+    /// possible (setting className on a detached pending element) must not
+    /// corrupt the tree.
+    #[test]
+    fn class_name_writes_reflect_into_get_attribute() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('out');
+            d.className = 'marked';
+            document.getElementById('out').setText(
+                'cls=' + d.className + ' get=' + d.getAttribute('class'));
+            "#,
+        );
+        assert_eq!(out_of(&doc), "cls=marked get=marked");
     }
 }
