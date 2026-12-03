@@ -100,9 +100,11 @@ fn main() {
     .collect();
 
     // Parse the WIT file to find all interfaces and their functions
-    // Capability mapping (P5, deny-by-default): each interface that is NOT
-    // part of the always-registered core DOM surface requires its capability
-    // to be declared. Keyed by the WIT interface name.
+    // Capability mapping (P5, slice 1): interfaces listed here are gated —
+    // their registration carries a guard and returns early when the host
+    // does not declare the capability. Everything NOT listed is registered
+    // unconditionally (559 of the 561 interfaces today). Keyed by the WIT
+    // interface name.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no

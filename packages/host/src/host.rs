@@ -1376,9 +1376,14 @@ mod p5_tests {
             generated.contains("fn register_fetch_event_stubs("),
             "fetch-event's gated registration must exist"
         );
-        assert!(
-            generated.contains("if !capabilities.fetch {"),
-            "the guard must check capabilities.fetch"
+        // Count-bound, not contains-bound: deleting the guard from ONE of
+        // the two gated functions must fail here (a bare `contains` would
+        // still be satisfied by the other, and `-D warnings` cannot see
+        // the now-unused two-arg parameter because lib.rs allows it).
+        assert_eq!(
+            generated.matches("if !capabilities.fetch {").count(),
+            2,
+            "both gated registrations must carry the fetch guard"
         );
         // The top-level dispatch passes the capability set to gated fns.
         assert!(
@@ -1400,23 +1405,6 @@ mod p5_tests {
         assert!(
             generated.contains("fn register_document_stubs"),
             "core DOM stubs must always be registered"
-        );
-    }
-
-    /// P5 slice 1: the fetch-event interface IS capability-gated at the
-    /// generated-code level — its registration takes the capability set and
-    /// returns early when the fetch capability is undeclared (this crate's
-    /// compile-time set is core-only).
-    #[test]
-    fn fetch_event_registration_is_capability_gated() {
-        let generated = include_str!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
-        assert!(
-            generated.contains("fn register_fetch_event_stubs("),
-            "the gated registration function must exist"
-        );
-        assert!(
-            generated.contains("if !capabilities.fetch {"),
-            "the generated guard must check capabilities.fetch"
         );
     }
 

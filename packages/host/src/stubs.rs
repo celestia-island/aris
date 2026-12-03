@@ -25,6 +25,11 @@ include!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
 /// Construct a wasmtime error for a stubbed (browser-only) operation.
 /// wasmtime 48's Error is its own type, so the generated stubs call this
 /// helper rather than anyhow::anyhow!.
+///
+/// The STUB HIT line is deliberate telemetry: every stub call is a
+/// discovery datum — it names the interface the component reaches next,
+/// turning "which interface should I implement" from a guess into an
+/// observation.
 pub(crate) fn stub_error(interface: &str, function: &str) -> wasmtime::Error {
     eprintln!("[host] STUB HIT: {interface}#{function}");
     wasmtime::Error::msg("Browser-only operation not available in aris-host")
