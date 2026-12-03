@@ -1,0 +1,147 @@
+//! The `app.toml` application manifest (P7 slice 1).
+//!
+//! An app declares its identity (name / version), its entry (the component
+//! WASM path), the capabilities it needs (checked against the host's
+//! [`Capabilities`]), and an optional icon path. Parsing fails naming the
+//! first unknown capability — the same semantics as the capability gate:
+//! a component that imports an interface the host does not serve fails
+//! instantiation naming the interface.
+
+use crate::host::Capabilities;
+use std::collections::BTreeSet;
+
+/// The declared application, parsed from `app.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppManifest {
+    pub name: String,
+    pub version: String,
+    /// Path to the component WASM (relative to the manifest).
+    pub entry: String,
+    /// Declared capability names. Unknown names fail parsing.
+    pub capabilities: BTreeSet<String>,
+    /// Optional icon path.
+    pub icon: Option<String>,
+}
+
+/// Capability names this host understands.
+pub const KNOWN_CAPABILITIES: [&str; 3] = ["fetch", "clock", "random"];
+
+impl AppManifest {
+    /// Parse from TOML text. Unknown capability names are rejected with the
+    /// offending name in the error.
+    pub fn parse(toml_text: &str) -> Result<Self, String> {
+        let value: toml::Value =
+            toml::from_str(toml_text).map_err(|e| format!("invalid TOML: {e}"))?;
+        let name = value
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing `name`")?
+            .to_string();
+        let version = value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .ok_or("missing `version`")?
+            .to_string();
+        let entry = value
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .ok_or("missing `entry`")?
+            .to_string();
+        let icon = value
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut capabilities = BTreeSet::new();
+        if let Some(caps) = value.get("capabilities").and_then(|v| v.as_array()) {
+            for cap in caps {
+                let name = cap
+                    .as_str()
+                    .ok_or("capabilities[] entries must be strings")?;
+                if !KNOWN_CAPABILITIES.contains(&name) {
+                    return Err(format!(
+                        "unknown capability `{name}` (known: {})",
+                        KNOWN_CAPABILITIES.join(", ")
+                    ));
+                }
+                capabilities.insert(name.to_string());
+            }
+        }
+        Ok(Self {
+            name,
+            version,
+            entry,
+            capabilities,
+            icon,
+        })
+    }
+
+    /// The host capability set this manifest requires.
+    pub fn required_capabilities(&self) -> Capabilities {
+        Capabilities {
+            fetch: self.capabilities.contains("fetch"),
+            clock: self.capabilities.contains("clock"),
+            random: self.capabilities.contains("random"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_manifest_parses() {
+        let m = AppManifest::parse(
+            r#"
+name = "hello"
+version = "0.1.0"
+entry = "app.wasm"
+icon = "icon.png"
+capabilities = ["fetch", "clock", "random"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.name, "hello");
+        assert_eq!(m.version, "0.1.0");
+        assert_eq!(m.entry, "app.wasm");
+        assert_eq!(m.icon.as_deref(), Some("icon.png"));
+        let caps = m.required_capabilities();
+        assert!(caps.fetch && caps.clock && caps.random);
+    }
+
+    #[test]
+    fn an_empty_capability_list_maps_to_core_only() {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n").unwrap();
+        assert!(m.capabilities.is_empty());
+        let caps = m.required_capabilities();
+        assert!(!caps.fetch && !caps.clock && !caps.random);
+    }
+
+    #[test]
+    fn an_unknown_capability_fails_naming_it() {
+        let err = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"storage\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unknown capability `storage`"),
+            "must name the offending capability: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_fields_fail_naming_the_field() {
+        assert_eq!(
+            AppManifest::parse("version = \"1\"\nentry = \"a.wasm\"").unwrap_err(),
+            "missing `name`"
+        );
+        assert_eq!(
+            AppManifest::parse("name = \"a\"\nentry = \"a.wasm\"").unwrap_err(),
+            "missing `version`"
+        );
+        assert_eq!(
+            AppManifest::parse("name = \"a\"\nversion = \"1\"").unwrap_err(),
+            "missing `entry`"
+        );
+    }
+}

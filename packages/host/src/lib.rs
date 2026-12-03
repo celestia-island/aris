@@ -21,3 +21,5 @@ pub mod bindings {
         world: "browser-full",
     });
 }
+
+pub mod manifest;
