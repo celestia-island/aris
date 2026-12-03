@@ -477,19 +477,24 @@ pub fn start_app_from_manifest(
     manifest: &crate::manifest::AppManifest,
     width: i32,
     height: i32,
-) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
+) -> anyhow::Result<(
+    wasmtime::Store<HostDomState>,
+    wasmtime::component::Instance,
+    wasmtime::component::Linker<HostDomState>,
+)> {
     let mut config = wasmtime::Config::new();
     config.wasm_component_model(true);
     let engine = wasmtime::Engine::new(&config)?;
     let linker = build_linker(&engine, manifest.required_capabilities())?;
-    load_component(
+    let (store, instance) = load_component(
         &engine,
         &linker,
         wasm_bytes,
         width,
         height,
         manifest.required_capabilities(),
-    )
+    )?;
+    Ok((store, instance, linker))
 }
 
 #[cfg(test)]
@@ -1499,33 +1504,73 @@ mod p7_wiring_tests {
     /// P7: the manifest is the single source for what the linker registers.
     /// A manifest declaring no capabilities instantiates the fixture (which
     /// imports none of the gated interfaces) under deny-by-default.
+    /// A minimal component importing the gated crypto interface — the
+    /// end-to-end probe that the repo's fixture cannot provide (it imports
+    /// no gated interface).
+    const CRYPTO_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/crypto@0.2.0" (instance $i
+    (export "random-uuid" (func (result string)))
+  ))
+)
+"#;
+
     #[test]
-    fn a_manifest_drives_the_linker_registration() -> Result<(), Box<dyn std::error::Error>> {
+    fn deny_by_default_rejects_a_crypto_importing_component()
+    -> Result<(), Box<dyn std::error::Error>> {
         let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
         let caps = m.required_capabilities();
-        assert!(!caps.fetch && !caps.clock && !caps.random);
-        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
-        let (store, _instance) = start_app_from_manifest(wasm, &m, 1280, 800)?;
-        // lifecycle::start ran? No — start_app_from_manifest only instantiates;
-        // assert the store exists and the capability set matches the manifest.
-        assert!(!store.data().capabilities.fetch);
+        assert!(!caps.random);
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
+        let result = linker.instantiate_pre(&component);
+        let err = result
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("instantiate_pre must fail under deny-by-default")?;
+        assert!(
+            err.contains("crypto"),
+            "the failure must name the interface: {err}"
+        );
         Ok(())
     }
 
     /// P7: a manifest declaring fetch+clock+random produces a store with
     /// those capabilities set (the positive arm of deny-by-default).
+    /// P7: the one-call path — a manifest with no gated capabilities
+    /// instantiates the fixture (which imports none of them) under
+    /// deny-by-default, and the returned store carries the manifest's
+    /// capability set.
     #[test]
-    fn a_full_manifest_sets_all_three_capabilities() -> Result<(), Box<dyn std::error::Error>> {
+    fn the_one_call_path_instantiates_the_fixture_under_deny_by_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let (store, _instance, _linker) = start_app_from_manifest(wasm, &m, 1280, 800)?;
+        assert!(!store.data().capabilities.fetch);
+        assert!(!store.data().capabilities.clock);
+        assert!(!store.data().capabilities.random);
+        Ok(())
+    }
+
+    #[test]
+    fn a_random_capability_manifest_admits_the_crypto_component()
+    -> Result<(), Box<dyn std::error::Error>> {
         let m = AppManifest::parse(
-            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"fetch\", \"clock\", \"random\"]\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"random\"]\n",
         )?;
         let caps = m.required_capabilities();
-        assert!(caps.fetch && caps.clock && caps.random);
-        let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
-        let (store, _instance) = start_app_from_manifest(wasm, &m, 1280, 800)?;
-        assert!(store.data().capabilities.fetch);
-        assert!(store.data().capabilities.clock);
-        assert!(store.data().capabilities.random);
+        assert!(caps.random);
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
+        // The positive arm: with random declared, instantiation succeeds.
+        linker.instantiate_pre(&component)?;
         Ok(())
     }
 }
