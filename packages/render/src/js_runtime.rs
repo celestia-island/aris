@@ -35074,4 +35074,75 @@ mod p6_timer_tests {
         );
         assert_eq!(out_of(&doc), "cls=marked get=marked");
     }
+    /// P6 end-to-end acceptance: an HTML fragment + a script whose
+    /// post-processing runs through BOTH the timer path and the rAF path,
+    /// then the native pixel render. The pixels must reflect the scripted
+    /// content (large red block), not the pre-script DOM.
+    #[test]
+    fn scripted_dom_mutation_changes_the_rendered_pixels() {
+        let html = r#"<html><body style="margin:0"><div id="h"></div></body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var d = document.createElement('div');
+            d.setAttribute('style',
+                'width:300px;height:150px;background:#c00000;margin:10px');
+            h.appendChild(d);
+            // Post-processing on the timer path: second block appears only
+            // after poll_timers.
+            setTimeout(function () {
+                var d2 = document.createElement('div');
+                d2.setAttribute('style',
+                    'width:300px;height:150px;background:#0000c0;margin:10px');
+                h.appendChild(d2);
+            }, 0);
+            // Post-processing on the rAF path: third block appears only
+            // after fire_raf.
+            requestAnimationFrame(function (ts) {
+                var d3 = document.createElement('div');
+                d3.setAttribute('style',
+                    'width:300px;height:150px;background:#00c000;margin:10px');
+                h.appendChild(d3);
+            });
+            "#,
+        );
+        // Drive both async paths to quiescence.
+        rt.poll_timers(&mut doc);
+        rt.fire_raf(&mut doc);
+        rt.poll_timers(&mut doc);
+        rt.fire_raf(&mut doc);
+
+        // The native pixel render (the P3 funnel): HtmlDocument derefs mut
+        // to its BaseDocument.
+        let config = crate::RenderConfig {
+            width: 340,
+            height: 560,
+            scale: 1.0,
+        };
+        let frame = crate::render_native_document(&mut doc, &config).unwrap();
+        // Pixel assertions: red, blue and green blocks all present (each
+        // block is 300×150 of near-solid color; count exact channel maxima).
+        let px = &frame.rgba;
+        let (mut red, mut blue, mut green) = (0usize, 0usize, 0usize);
+        for px3 in px.chunks_exact(4) {
+            let (r, g, b) = (px3[0], px3[1], px3[2]);
+            if r > 180 && g < 60 && b < 60 {
+                red += 1;
+            }
+            if b > 180 && r < 60 && g < 60 {
+                blue += 1;
+            }
+            if g > 180 && r < 60 && b < 60 {
+                green += 1;
+            }
+        }
+        // Each block: 300×150 = 45000 px; margin-shrunk rendering still
+        // leaves thousands. Assert a floor, not an exact count.
+        assert!(red > 20_000, "the red block must render: {red}");
+        assert!(blue > 20_000, "the timer-path block must render: {blue}");
+        assert!(green > 20_000, "the rAF-path block must render: {green}");
+    }
 }
