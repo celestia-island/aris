@@ -1501,6 +1501,13 @@ impl JsRuntime {
         }
     }
 
+    /// Test hook: drain the bridge's pending rAF into the queue without
+    /// firing (the production path harvests inside the same loop).
+    #[cfg(test)]
+    pub fn harvest_timers_for_test(&mut self) {
+        self.harvest_timers();
+    }
+
     /// Fire the pending rAF callbacks (the render pass calls this right
     /// before painting). Each callback receives a real monotonic timestamp
     /// in milliseconds. Returns true if any callback ran (DOM may have
@@ -1520,7 +1527,14 @@ impl JsRuntime {
             .collect();
         let started = std::time::Instant::now();
         let mut ran = false;
-        for (name, _id) in queue {
+        for (name, id) in queue {
+            // Dispatch-time cancel re-check: an earlier rAF (or a timer it
+            // scheduled) may have cancelled this one mid-frame.
+            if self.cleared_raf_ids.contains(&id)
+                || self.bridge.borrow().cancelled_raf.contains(&id)
+            {
+                continue;
+            }
             let key = boa_engine::js_string!(name.clone());
             let func_val = self.ctx.global_object().get(key, &mut self.ctx);
             if let Ok(v) = func_val
@@ -1556,6 +1570,20 @@ impl JsRuntime {
         while i < self.timers.len() {
             if self.timers[i].fire_at <= now {
                 let timer = self.timers.remove(i);
+                // Dispatch-time cancel re-check (HTML spec: a cleared
+                // active schedule aborts — an earlier callback in this
+                // batch may have cleared a later co-due timer).
+                let id_now_cancelled = timer
+                    .source
+                    .strip_prefix("__aris_timer_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|id| {
+                        self.cleared_timer_ids.contains(&id)
+                            || self.bridge.borrow().cancelled_timers.contains(&id)
+                    });
+                if id_now_cancelled {
+                    continue;
+                }
                 // Look up and call the stashed global function.
                 let key = boa_engine::js_string!(timer.source.clone());
                 let func_val = self.ctx.global_object().get(key, &mut self.ctx);
@@ -35243,6 +35271,58 @@ mod p6_timer_tests {
             out_of(&doc),
             "cn=second get=second q=true",
             "the className write after a class setAttribute must stay real (clobbered accessor: cn=second get=first q=false)"
+        );
+    }
+    /// R8's S1: two co-due timers — the FIRST clears the SECOND (the classic
+    /// fast-path/fallback guard). The fallback must never run.
+    #[test]
+    fn a_co_due_timer_cleared_by_an_earlier_one_does_not_fire() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            setTimeout(function () {
+                clearTimeout(window.__later);
+            }, 0);
+            window.__later = setTimeout(function () {
+                document.getElementById('out').setText('FALLBACK-RAN');
+            }, 0);
+            "#,
+        );
+        // The clearer legitimately fires (fired=true is fine); the
+        // assertion is the OUTPUT: the fallback's write must never land.
+        for _ in 0..3 {
+            rt.poll_timers(&mut doc);
+        }
+        assert_eq!(out_of(&doc), "i", "the cleared fallback must not fire");
+    }
+
+    /// R8's S1 (rAF pair): an earlier rAF in the same frame cancels a later
+    /// one — the later one must not run.
+    #[test]
+    fn a_raf_cancelled_by_an_earlier_raf_in_the_same_frame_does_not_run() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            requestAnimationFrame(function () {
+                cancelAnimationFrame(window.__later);
+            });
+            window.__later = requestAnimationFrame(function () {
+                document.getElementById('out').setText('LATER-RAN');
+            });
+            "#,
+        );
+        rt.harvest_timers_for_test();
+        // The clearer rAF legitimately runs; the assertion is the OUTPUT:
+        // the cancelled later rAF's write must never land.
+        rt.fire_raf(&mut doc);
+        assert_eq!(
+            out_of(&doc),
+            "i",
+            "the later rAF (cancelled by an earlier same-frame rAF) must not run"
         );
     }
 }
