@@ -950,7 +950,9 @@ mod pixel_tests {
 /// `on-*` exports, in queue order.
 ///
 /// Contract (P4): host functions never re-enter the component — they only
-/// enqueue; the main loop calls this after each export call returns, and
+/// enqueue; the host's main loop is the intended caller of this after each export
+/// call returns (the wiring lands with the interaction slice; today only
+/// the tests call it), and
 /// this drain runs to exhaustion. Consequences worth stating plainly:
 /// events a guest callback enqueues mid-pump (via a future dispatching
 /// host function) are drained within the SAME pump call, and a callback
@@ -1213,6 +1215,14 @@ mod p4_tests {
         store
             .data_mut()
             .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        // Negative control: the first enqueue precedes the synthetic
+        // listener's registration, so nothing matches yet — the queue must
+        // stay empty (proves the enqueue walk really resolves handles
+        // rather than blindly queueing).
+        assert!(
+            store.data().queue.is_empty(),
+            "the pre-registration enqueue should match nothing"
+        );
         // The generic arm needs a listener whose type is outside the mouse
         // set (the fixture's own listeners are all mouse types, which route
         // to on-mouse-event). Register a synthetic one directly.
@@ -1233,9 +1243,16 @@ mod p4_tests {
         store
             .data_mut()
             .enqueue_event(first.target, "custom-probe", 0.0, 0.0);
+        let queued = store.data().queue.len();
+        // The generic arm deterministically delivers exactly one event: the
+        // only "custom-probe" listener is the synthetic one.
+        assert_eq!(
+            queued, 1,
+            "expected exactly the synthetic listener, got {queued}"
+        );
         let pumped = pump_events(&mut store, &instance)?;
         eprintln!("[p4] generic dispatch pumped {pumped}");
-        assert!(pumped >= 1, "the generic event did not reach a listener");
+        assert_eq!(pumped, queued, "pump lost events");
         assert!(store.data().queue.is_empty());
         Ok(())
     }
