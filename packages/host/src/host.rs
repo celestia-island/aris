@@ -261,8 +261,6 @@ impl HostDom {
     }
 }
 
-/// The host state that implements the browser-world interfaces: a
-/// `BaseDocument` the component mutates directly, plus the WASI context.
 /// One registered listener: the guest's interest in events of `event_type`
 /// on `target`. (A document-wide listener would be target = the document
 /// handle; a literal 0 does NOT mean document-wide — handles::DOCUMENT is
@@ -289,6 +287,9 @@ pub struct QueuedEvent {
     pub client_y: f64,
 }
 
+/// The host state that implements the browser-world interfaces: a
+/// `BaseDocument` the component mutates directly, the WASI context, and
+/// the event machinery (listeners + the deferred queue).
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
@@ -1021,8 +1022,9 @@ mod p4_tests {
     use super::*;
 
     /// P4 slice 1: the pump drains queued events into the guest's
-    /// `on-generic-event` export, and the deferred contract holds — the
-    /// queue is empty after the pump, and a second pump is a no-op.
+    /// `on-mouse-event` export (the fixture's listeners are all mouse
+    /// types), and the deferred contract holds — the queue is empty after
+    /// the pump, and a second pump is a no-op.
     #[test]
     fn pump_drains_queued_events_into_guest() -> Result<(), Box<dyn std::error::Error>> {
         let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
