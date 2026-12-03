@@ -287,9 +287,6 @@ pub struct QueuedEvent {
     pub client_y: f64,
 }
 
-/// The host state that implements the browser-world interfaces: a
-/// `BaseDocument` the component mutates directly, the WASI context, and
-/// the event machinery (listeners + the deferred queue).
 /// Declared host capabilities (P5): an interface whose capability is NOT
 /// declared is not registered with the linker, so a component importing it
 /// fails instantiation with "matching implementation was not found" —
@@ -308,8 +305,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// No optional capabilities: the component runs against the core DOM
-    /// surface only. Fetch/network and storage are denied.
+    /// No optional capability declared. Only the two gated interfaces are
+    /// withheld — the ~559 other stub interfaces (storage, request,
+    /// response, headers, web-socket, …) remain registered and fail at
+    /// call time rather than at link time. See the type doc for why the
+    /// empty set is not yet "core DOM only".
     pub fn core_only() -> Self {
         Self { fetch: false }
     }
@@ -320,6 +320,9 @@ impl Capabilities {
     }
 }
 
+/// The host state that implements the browser-world interfaces: a
+/// `BaseDocument` the component mutates directly, the WASI context, and
+/// the event machinery (listeners + the deferred queue).
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
@@ -1381,6 +1384,17 @@ mod p5_tests {
         assert!(
             generated.contains("register_fetch_event_stubs(linker, capabilities)?"),
             "the gated dispatch must pass the capability set"
+        );
+        // The OTHER gated interface must be pinned too — an earlier
+        // version of this test checked only fetch-event, so removing the
+        // fetch-later-result map entry would have gone unnoticed.
+        assert!(
+            generated.contains("fn register_fetch_later_result_stubs("),
+            "fetch-later-result's gated registration must exist"
+        );
+        assert!(
+            generated.contains("register_fetch_later_result_stubs(linker, capabilities)?"),
+            "the gated dispatch must pass the capability set (fetch-later-result)"
         );
         // The core DOM surface is always registered.
         assert!(
