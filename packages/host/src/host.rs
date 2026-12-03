@@ -295,9 +295,13 @@ pub struct QueuedEvent {
 /// fails instantiation with "matching implementation was not found" —
 /// naming the interface, aligned with tairitsu's capability semantics.
 ///
-/// Deny-by-default: the empty set registers only the core DOM surface
-/// (lifecycle, document, node, element, parent-node, event-target) and
-/// WASI.
+/// Deny-by-default in the gated slice: the two fetch-family interfaces
+/// the generator sees carry the guard, so a fetch-importing guest fails
+/// instantiation naming the interface. Scope note (slice 1): only those
+/// two interfaces are gated — the other ~559 stub interfaces (including
+/// request/response/headers and web-socket) remain un-gated until their
+/// capabilities are wired; the empty set therefore does NOT yet mean
+/// "core DOM only".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub fetch: bool,
@@ -1359,15 +1363,24 @@ mod async_flag_tests {
 mod p5_tests {
     use super::*;
 
-    /// P5 slice 1: the stub generator's capability gating — with the fetch
-    /// capability UNDECLARED, the generated registration contains no
-    /// fetch-api functions (deny-by-default at the source level).
+    /// P5 slice 1: the generated registration functions for the gated
+    /// interfaces take the capability set and guard on it.
     #[test]
-    fn fetch_stubs_absent_when_capability_undeclared() {
+    fn gated_registration_takes_and_checks_the_capability_set() {
         let generated = include_str!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
+        // The guard exists on both gated interfaces.
         assert!(
-            !generated.contains("fn register_fetch_api_stubs"),
-            "fetch-api must not be registered when the fetch capability is undeclared"
+            generated.contains("fn register_fetch_event_stubs("),
+            "fetch-event's gated registration must exist"
+        );
+        assert!(
+            generated.contains("if !capabilities.fetch {"),
+            "the guard must check capabilities.fetch"
+        );
+        // The top-level dispatch passes the capability set to gated fns.
+        assert!(
+            generated.contains("register_fetch_event_stubs(linker, capabilities)?"),
+            "the gated dispatch must pass the capability set"
         );
         // The core DOM surface is always registered.
         assert!(
@@ -1393,12 +1406,11 @@ mod p5_tests {
         );
     }
 
-    /// P5 slice 1: a component importing fetch-api (declared but
-    /// UNIMPLEMENTED in this host) fails instantiation naming the interface.
-    /// The fixture does not import fetch-api, so this exercises the linker
-    /// behavior directly with a synthetic import name registered absent.
+    /// P5 slice 1: the fixture (which imports no fetch-family interface)
+    /// still instantiates under deny-by-default — the gating does not break
+    /// the core path.
     #[test]
-    fn undeclared_capability_fails_instantiation() {
+    fn core_fixture_instantiates_under_deny_by_default() {
         let wasm = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
         let engine = wasmtime::Engine::default();
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();

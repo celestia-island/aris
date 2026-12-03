@@ -23,7 +23,7 @@ fn main() {
             let generated_path = Path::new(&out_dir).join("aris_host_stubs_gen.rs");
             let mut file = File::create(&generated_path).expect("Failed to create generated file");
             let minimal_code =
-                "// Minimal aris-host stubs (WIT file not found)\npub fn register_all_auto_stubs(_linker: &mut Linker<HostDomState>) -> Result<()> { Ok(()) }\n".to_string();
+                "// Minimal aris-host stubs (WIT file not found)\npub fn register_all_auto_stubs(_linker: &mut Linker<HostDomState>, _capabilities: &crate::host::Capabilities) -> Result<()> { Ok(()) }\n".to_string();
             file.write_all(minimal_code.as_bytes())
                 .expect("Failed to write generated code");
             println!("cargo:warning=Generated minimal stub implementations (WIT file not found)");
