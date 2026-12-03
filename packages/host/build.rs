@@ -103,16 +103,14 @@ fn main() {
     // Capability mapping (P5, deny-by-default): each interface that is NOT
     // part of the always-registered core DOM surface requires its capability
     // to be declared. Keyed by the WIT interface name.
-    let capability_of: std::collections::HashMap<&'static str, &'static str> = [
-        ("fetch-api", "fetch"),
-        ("fetch-later", "fetch"),
-        ("fetch-later-result", "fetch"),
-        ("async-fetch", "fetch"),
-        ("fetch-event", "fetch"),
-        ("fetch-callbacks", "fetch"),
-    ]
-    .into_iter()
-    .collect();
+    // Only interfaces the generator's input (browser-full.wit) actually
+    // declares — fetch-api/async-fetch live in wit/fetch.wit which this
+    // parser does not read, and fetch-later/fetch-callbacks exist in no
+    // vendored WIT file.
+    let capability_of: std::collections::HashMap<&'static str, &'static str> =
+        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
+            .into_iter()
+            .collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code

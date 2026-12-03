@@ -26,6 +26,6 @@ include!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
 /// wasmtime 48's Error is its own type, so the generated stubs call this
 /// helper rather than anyhow::anyhow!.
 pub(crate) fn stub_error(interface: &str, function: &str) -> wasmtime::Error {
-    let _ = (interface, function);
+    eprintln!("[host] STUB HIT: {interface}#{function}");
     wasmtime::Error::msg("Browser-only operation not available in aris-host")
 }
