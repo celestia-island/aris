@@ -2,9 +2,17 @@
 //! through `start_app_from_manifest`, run `lifecycle::start`, and render
 //! the resulting DOM to pixels through the native funnel.
 //!
-//! The event loop (timers + rAF) needs aris-render's `JsRuntime` composed
-//! with the host's DOM — recorded in P7-residual as the next slice's work;
-//! this binary proves the manifest → component → DOM → pixels pipeline.
+//! # Event loop
+//!
+//! After `lifecycle::start` the binary drives aris-render's `JsRuntime`
+//! against the host's own `BaseDocument`: each tick harvests the due timers
+//! and the pending rAF callbacks (BOTH drains unconditionally — see
+//! `engine.rs`'s `poll`), applies the resulting DOM ops, and re-renders. The
+//! loop stops when a tick produces no work (or the tick cap is hit), so a
+//! finished app exits promptly instead of spinning.
+//!
+//! Requires `--features js` (hand-written JS only; the component path — the
+//! one this binary exists for — never needs it).
 //!
 //! Usage: aris_app <app-dir> <out.rgba> [width] [height]
 
@@ -63,12 +71,43 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Render the resulting DOM through the native funnel.
     let config = aris_render::RenderConfig {
         width,
         height,
         scale: 1.0,
     };
+
+    // The event loop: drive the JS runtime against the host's DOM until a
+    // tick produces no work. `poll_timers` and `fire_raf` MUST both run every
+    // tick (the `||` short-circuit starves the rAF queue whenever a timer is
+    // due — pinned in engine.rs).
+    #[cfg(feature = "js")]
+    {
+        let mut rt = aris_render::js_runtime::JsRuntime::new();
+        // Bind the runtime to the component-produced DOM. An empty script
+        // still installs the globals (timers, rAF, classList, …).
+        rt.bind_and_run(aris_host::host_dom_mut(&mut store), "");
+        let mut ticks = 0u32;
+        loop {
+            let doc = aris_host::host_dom_mut(&mut store);
+            let timers = rt.poll_timers(doc);
+            let doc = aris_host::host_dom_mut(&mut store);
+            let raf = rt.fire_raf(doc);
+            if !timers && !raf {
+                break;
+            }
+            ticks += 1;
+            if ticks >= 1000 {
+                println!("[aris-app] tick cap reached ({ticks})");
+                break;
+            }
+        }
+        if ticks > 0 {
+            println!("[aris-app] event loop ran {ticks} tick(s)");
+        }
+    }
+
+    // Render the resulting DOM through the native funnel.
     let doc = aris_host::host_dom_mut(&mut store);
     let frame = aris_render::render_native_document(doc, &config)?;
     let non_white = frame

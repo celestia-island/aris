@@ -1583,3 +1583,74 @@ mod p7_wiring_tests {
         Ok(())
     }
 }
+
+/// The `aris_app` event loop's contract: with a `JsRuntime` bound to the
+/// HOST's own `BaseDocument`, a tick must drain BOTH the due timers and the
+/// pending rAF callbacks. Discriminating in both directions: a `||`
+/// short-circuit (the R16 bug) leaves the rAF callback unrun whenever a timer
+/// is due, and a loop that never drains leaves the DOM write absent.
+#[cfg(all(test, feature = "js"))]
+mod app_loop_tests {
+    use super::*;
+    use blitz_dom::{BaseDocument, DocumentConfig, DocumentMutator};
+
+    /// The host's own document shape (the same `DocumentMutator` seed
+    /// `HostDom::new` uses, with the fixture's element instead of `#app`).
+    fn host_doc() -> BaseDocument {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        {
+            let mut m = DocumentMutator::new(&mut doc);
+            let html = m.create_element(qname("html"), Vec::new());
+            let body = m.create_element(qname("body"), Vec::new());
+            let out = m.create_element(qname("div"), vec![attr("id", "out")]);
+            let text = m.create_text_node("i");
+            m.append_children(out, &[text]);
+            m.append_children(body, &[out]);
+            m.append_children(html, &[body]);
+            let root = m.doc.root_node().id;
+            m.append_children(root, &[html]);
+        }
+        doc
+    }
+
+    fn text_of(doc: &BaseDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .and_then(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+    }
+
+    /// One tick drains a due timer AND the queued rAF — both writes land.
+    #[test]
+    fn a_tick_drains_the_timer_and_the_raf_against_the_host_document() {
+        let mut doc = host_doc();
+        let mut rt = aris_render::js_runtime::JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            setTimeout(function () {
+                document.getElementById('out').setText('T');
+            }, 0);
+            requestAnimationFrame(function () {
+                var o = document.getElementById('out');
+                o.setText(o.textContent + 'R');
+            });
+            "#,
+        );
+        // EXACTLY ONE tick: the discriminating window. A `||` short-circuit
+        // skips the rAF drain whenever the timer is due, so the rAF write
+        // never lands; a second tick would mask it (poll_timers returns false
+        // on the next pass and fire_raf then runs), which is exactly why the
+        // loop-level assertion above cannot see the bug.
+        let timers = rt.poll_timers(&mut doc);
+        let raf = rt.fire_raf(&mut doc);
+        assert!(timers, "the due timer must be drained by the tick");
+        assert!(raf, "the pending rAF must be drained by the SAME tick");
+        let out = text_of(&doc);
+        assert!(
+            out.contains('T') && out.contains('R'),
+            "one tick must drain BOTH queues against the host document (got {out:?})"
+        );
+    }
+}

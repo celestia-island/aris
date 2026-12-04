@@ -21,6 +21,9 @@ wasmtime-wasi = { version = "48", features = ["default"] }
 aris-wasm = { path = "../wasm" }
 
 [features]
+# The js event loop (timers + rAF) needs aris-render's JsRuntime. Kept off by
+# default: the native host's component path never needs a JS engine.
+js = ["aris-render/js"]
 # Gate for the async-flag acceptance test. NOTE: this feature does NOT gate
 # the proposal's compilation — wasmtime 48's own defaults already enable
 # component-model-async (CM_ASYNC), so every aris build compiles and serves
