@@ -1924,7 +1924,7 @@ mod guest_timer_e2e {
     /// registration the production host uses) and the callback id reaches
     /// the host queue.
     #[test]
-    fn a_guest_set_timeout_fires_on_timeout_through_the_pump() {
+    fn a_guest_set_timeout_reaches_the_host_queue_and_the_callback_runs() {
         let (mut store, instance) = instantiate_guest().unwrap();
 
         // 1) The guest calls `set-timeout(42, 0)` via its exported `run`.
@@ -1951,12 +1951,12 @@ mod guest_timer_e2e {
             "the queued callback id must round-trip the guest's choice"
         );
 
-        // 3) The pump fires it → `on-timeout(42)` → the component flips
-        //    `ran`. The dispatch view is the full-world BrowserFull, which
-        //    the minimal fixture cannot provide; instead call the
-        //    component's `on-timeout` export directly with the callback id
-        //    the guest used (the same call pump_timers would make), and pin
-        //    the queue→id contract above.
+        // 3) The callback half: the dispatch view is the full-world
+        //    BrowserFull, which the minimal fixture cannot provide, so the
+        //    TEST calls the component's `on-timeout` export directly with
+        //    the queued callback id — the exact call pump_timers would
+        //    make. (The pump→dispatch leg needs a full-world fixture;
+        //    recorded in P7-residual.)
         let on_timeout = instance
             .get_typed_func::<(u64,), ()>(&mut store, "on-timeout")
             .expect("the fixture exports on-timeout");
