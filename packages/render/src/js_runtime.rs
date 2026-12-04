@@ -4673,8 +4673,16 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
     // map for both). Clearing an unknown id is a no-op.
     let global = ctx.global_object();
     let clear_timer = NativeFunction::from_copy_closure_with_captures(
-        |_this, args, b, _ctx| {
-            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+        |_this, args, b, ctx| {
+            // Spec: the id argument is ToNumber-coerced — `clearTimeout("3")`
+            // clears id 3; a non-numeric argument is a silent no-op.
+            let Some(id) = args.first().and_then(|v| {
+                v.as_number().or_else(|| {
+                    v.to_string(ctx)
+                        .ok()
+                        .and_then(|s| s.to_std_string_escaped().trim().parse::<f64>().ok())
+                })
+            }) else {
                 return Ok(JsValue::undefined());
             };
             if id > 0.0 {
@@ -35063,6 +35071,26 @@ mod p6_timer_tests {
 
     /// Clearing an unknown id is a no-op (the HTML spec: one map for both,
     /// unknown ids ignored).
+    /// Spec fidelity: `clearTimeout("3")` coerces and clears id 3
+    /// (ToNumber on the argument).
+    #[test]
+    fn a_string_id_is_coerced() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 30);
+            clearTimeout(String(window.__id));
+            "#,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        rt.poll_timers(&mut doc);
+        assert_eq!(out_of(&doc), "i", "a string id must coerce and clear");
+    }
+
     #[test]
     fn clearing_an_unknown_id_is_a_noop() {
         let mut doc = fixture();
