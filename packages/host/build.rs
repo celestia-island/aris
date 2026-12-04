@@ -432,6 +432,28 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
         "()".to_string()
     };
 
+    // Timers + animation frames are HOST state, not stubs. The old body was
+    // `Ok((0,))`, which threw the component's callback id away — a
+    // component's timers could never fire. These bodies delegate to the host
+    // queue (`crate::host::*`); `pump_timers` is what actually drains them.
+    // NOTE: registering them by hand in a SECOND `linker.instance(...)` call
+    // does NOT work — the second definition is silently discarded, so the
+    // generated body is the only place this can live.
+    if interface_name == "platform-helpers" {
+        if let Some(custom) = platform_helper_body(&func.name) {
+            code.push_str(&format!(
+                "    instance.func_wrap(\n\
+                  \"{}\",\n\
+                  |mut caller: wasmtime::StoreContextMut<'_, HostDomState>, {}: {}| -> Result<{}, wasmtime::Error> {{\n\
+                  {}\n\
+                  }},\n\
+                  )?;\n",
+                func_name, params_tuple, param_types_tuple, return_type, custom
+            ));
+            return code;
+        }
+    }
+
     // Generate the return value
     let return_stmt = if let Some(ret) = &func.return_type {
         get_stub_return_value(ret, interface_name, &func.name)
@@ -637,4 +659,35 @@ fn get_default_value(wit_type: &str) -> String {
 /// Sanitize an identifier for use as a Rust function name
 fn sanitize_identifier(name: &str) -> String {
     name.replace('-', "_")
+}
+
+/// Real bodies for the `platform-helpers` timer functions. Returning `None`
+/// means "fall back to the generic stub".
+fn platform_helper_body(name: &str) -> Option<String> {
+    let body = match name {
+        "set-timeout" => {
+            "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None),))"
+        }
+        "set-interval" => {
+            "let every = Some(std::time::Duration::from_millis(_ms.max(0) as u64));\n\
+             Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, every),))"
+        }
+        "clear-timeout" | "clear-interval" => {
+            "caller.data_mut().timers.retain(|t| t.id != _id);\n\
+             Ok(())"
+        }
+        "request-animation-frame" => {
+            "let d = caller.data_mut();\n\
+             let id = d.next_frame_id;\n\
+             d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
+             d.frames.push(crate::host::HostFrame { id, callback_id: _callback_id });\n\
+             Ok((id,))"
+        }
+        "cancel-animation-frame" => {
+            "caller.data_mut().frames.retain(|f| f.id != _id);\n\
+             Ok(())"
+        }
+        _ => return None,
+    };
+    Some(body.to_string())
 }
