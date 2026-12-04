@@ -3261,7 +3261,7 @@ fn populate_props(
                     set_populating(&bridge, s.parent_id, true);
                     populate_props(&h, &snap, Gc::clone(&bridge), ctx);
                     set_element_prototype(&h, &snap.tag_name, ctx);
-                    install_class_list(&h, ctx);
+                    install_class_list(&h, &bridge, ctx);
                     set_populating(&bridge, s.parent_id, false);
                     mark_handle_populated(&bridge, s.parent_id);
                     bridge
@@ -3979,7 +3979,7 @@ fn cached_element_handle_inner(
         // install. Without this, EVERY handle from `getElementById` /
         // `querySelector` / the collections lacked `classList` entirely and
         // `d.classList.length` threw TypeError (L940, PR #131).
-        install_class_list(&handle, ctx);
+        install_class_list(&handle, &bridge, ctx);
         // This pass IS the window's single populate for `nid` (top-level
         // refreshes re-run it, but the ancestor hop in `populate_props` no
         // longer re-runs it per descendant — see `populated_handles`).
@@ -16909,8 +16909,24 @@ fn rebuild_children_mirror(o: &JsObject, s: &str, ctx: &mut Context) {
 ///
 /// The token list reads `className` from `_element` on every access, so it
 /// stays live without needing to be rebuilt.
-fn install_class_list(handle: &boa_engine::object::JsObject, ctx: &mut Context) {
+fn install_class_list(
+    handle: &boa_engine::object::JsObject,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) {
     let cl_obj = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
+    // The closures read `this._element` to reach the element handle —
+    // install it here too (the createElement-branch installer at ~14392
+    // does the same for its own class_list instance).
+    let _ = cl_obj.insert_property(
+        boa_engine::js_string!("_element"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(JsValue::from(handle.clone()))
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
     let pd = |v: JsValue| {
         boa_engine::property::PropertyDescriptor::builder()
             .value(v)
