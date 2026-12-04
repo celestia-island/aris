@@ -567,4 +567,41 @@ mod depth_guard_funnel_tests {
              (post-parse re-vet); without it the process aborts in resolve()"
         );
     }
+    /// R17's S3: the dual-drain wiring — a tick that has BOTH a due timer and
+    /// a pending rAF must run BOTH. The bug this pins: `poll_timers() ||
+    /// fire_raf()` short-circuits, so the rAF never runs whenever a timer is
+    /// due (the queue then starves unbounded).
+    #[test]
+    fn a_tick_runs_both_the_timer_and_the_raf_drain() {
+        let html = r#"<html><body><div id="out">i</div>
+            <script>
+            setInterval(function () {
+                document.getElementById('out').setText(
+                    document.getElementById('out').textContent + 'T');
+            }, 0);
+            requestAnimationFrame(function () {
+                document.getElementById('out').setText(
+                    document.getElementById('out').textContent + 'R');
+            });
+            </script></body></html>"#;
+        let mut doc = EngineDocument::load(html, EngineOptions::default());
+        // Several ticks: an interval stays due every tick, so a short-
+        // circuiting wiring would never let the rAF fire.
+        let mut any = false;
+        for _ in 0..5 {
+            any |= doc.poll();
+        }
+        assert!(any, "the tick must report work");
+        let out: String = doc
+            .doc()
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .and_then(|(i, _)| doc.doc().get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default();
+        assert!(
+            out.contains('R'),
+            "the rAF drain must run even when a timer is due (got {out:?}) — `||` would starve it"
+        );
+    }
 }
