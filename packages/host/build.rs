@@ -691,9 +691,10 @@ fn sanitize_identifier(name: &str) -> String {
 /// means "fall back to the generic stub".
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The window-or-worker-global-scope variants take (self, handler,
-    // timeout: option<s32>, arguments: list<string>) and return nothing —
-    // same host queue; `_arguments` (WebIDL passthrough) is dropped, and the
-    // `self` handle is ignored (single HostDomState / single document).
+    // timeout: option<s32>, arguments: list<string>). The set pair returns
+    // the host timer id (s32); the clear pair returns nothing — same host
+    // queue either way. `_arguments` (WebIDL passthrough) is dropped, and
+    // the `self` handle is ignored (single HostDomState / single document).
     // This interface has NO rAF pair — the window-side rAF lives in
     // `animation-frame-provider` and remains a generic stub (recorded seam).
     if interface == "window-or-worker-global-scope" {
