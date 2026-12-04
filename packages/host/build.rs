@@ -384,8 +384,8 @@ fn generate_interface_registration(
     // Build-time guard (runs on every build): the window-variant timer
     // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
     // the interface has no rAF pair; the window-side rAF seam is
-    // animation-frame-provider, still a generic stub) MUST map to the real
-    // queue, not the old drop-the-id stubs. A regression fails the build.
+    // animation-frame-provider) MUST map to the real queue, not the old
+    // drop-the-id stubs. A regression fails the build.
     for (name, iface) in [
         ("set-timeout", "window-or-worker-global-scope"),
         ("set-interval", "window-or-worker-global-scope"),
@@ -692,9 +692,10 @@ fn sanitize_identifier(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// Real bodies for the timer functions of `platform-helpers` AND
-/// `window-or-worker-global-scope` (the seam this file wires). Returning
-/// `None` means "fall back to the generic stub".
+/// Real bodies for the timer/rAF functions of `platform-helpers`,
+/// `window-or-worker-global-scope` and `animation-frame-provider` (the
+/// seams this file wires). Returning `None` means "fall back to the
+/// generic stub".
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The animation-frame-provider variants take (self, callback) and
     // (self, handle) — same host frame queue as the platform-helpers pair.
@@ -721,7 +722,7 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // queue either way. `_arguments` (WebIDL passthrough) is dropped, and
     // the `self` handle is ignored (single HostDomState / single document).
     // This interface has NO rAF pair — the window-side rAF lives in
-    // `animation-frame-provider` and remains a generic stub (recorded seam).
+    // `animation-frame-provider` (wired in this file too).
     if interface == "window-or-worker-global-scope" {
         let body = match name {
             "set-timeout" => {
