@@ -381,6 +381,32 @@ fn generate_interface_registration(
         code.push_str("}\n\n");
     }
 
+    // Build-time guard (runs on every build): the six window-variant timer
+    // bodies MUST map to the real queue (schedule_timer / frames.retain),
+    // not the old drop-the-id stubs. A regression fails the build itself.
+    for name in [
+        "set-timeout",
+        "set-interval",
+        "clear-timeout",
+        "clear-interval",
+        "request-animation-frame",
+        "cancel-animation-frame",
+    ] {
+        let body = platform_helper_body(name, "window-or-worker-global-scope")
+            .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
+        assert!(
+            body.contains("schedule_timer")
+                || body.contains("frames.retain")
+                || body.contains("timers.retain")
+                || body.contains("frames.push"),
+            "build.rs: {name}'s window body must drive the host queue"
+        );
+        assert!(
+            !body.contains("Ok((0,))"),
+            "build.rs: {name}'s window body must not be the old drop-the-id stub"
+        );
+    }
+
     code
 }
 
@@ -439,8 +465,8 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
     // NOTE: registering them by hand in a SECOND `linker.instance(...)` call
     // does NOT work — the second definition is silently discarded, so the
     // generated body is the only place this can live.
-    if interface_name == "platform-helpers" {
-        if let Some(custom) = platform_helper_body(&func.name) {
+    if interface_name == "platform-helpers" || interface_name == "window-or-worker-global-scope" {
+        if let Some(custom) = platform_helper_body(&func.name, interface_name) {
             code.push_str(&format!(
                 "    instance.func_wrap(\n\
                   \"{}\",\n\
@@ -663,7 +689,73 @@ fn sanitize_identifier(name: &str) -> String {
 
 /// Real bodies for the `platform-helpers` timer functions. Returning `None`
 /// means "fall back to the generic stub".
-fn platform_helper_body(name: &str) -> Option<String> {
+#[cfg(test)]
+mod body_tests {
+    #[test]
+    fn window_timer_functions_map_to_real_queue_bodies() {
+        for name in [
+            "set-timeout",
+            "set-interval",
+            "clear-timeout",
+            "clear-interval",
+            "request-animation-frame",
+            "cancel-animation-frame",
+        ] {
+            let body = super::platform_helper_body(name, "window-or-worker-global-scope")
+                .unwrap_or_else(|| panic!("{name} must generate a body"));
+            assert!(
+                body.contains("schedule_timer") || body.contains("frames.retain"),
+                "{name}'s window body must drive the host queue"
+            );
+            assert!(
+                !body.contains("Ok((0,))"),
+                "{name}'s window body must not be the old drop-the-id stub"
+            );
+        }
+        assert!(
+            super::platform_helper_body("set-timeout", "platform-helpers")
+                .unwrap()
+                .contains("schedule_timer")
+        );
+    }
+}
+
+fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
+    // The window-or-worker-global-scope variants take (self, handler,
+    // timeout: option<s32>) and return nothing — same host queue, different
+    // parameter shapes.
+    if interface == "window-or-worker-global-scope" {
+        let body = match name {
+            "set-timeout" => {
+                "let ms = _timeout.unwrap_or(0).max(0);\n\
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None),))"
+            }
+            "set-interval" => {
+                "let ms = _timeout.unwrap_or(0).max(0);\n\
+                 let every = Some(std::time::Duration::from_millis(ms as u64));\n\
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every),))"
+            }
+            "clear-timeout" | "clear-interval" => {
+                "if let Some(id) = _id {\n\
+                     caller.data_mut().timers.retain(|t| t.id != id);\n\
+                 }\n\
+                 Ok(())"
+            }
+            "request-animation-frame" => {
+                "let d = caller.data_mut();\n\
+                 let id = d.next_frame_id;\n\
+                 d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
+                 d.frames.push(crate::host::HostFrame { id, callback_id: _handler });\n\
+                 Ok((id,))"
+            }
+            "cancel-animation-frame" => {
+                "caller.data_mut().frames.retain(|f| f.id != _id);\n\
+                 Ok(())"
+            }
+            _ => return None,
+        };
+        return Some(body.to_string());
+    }
     let body = match name {
         "set-timeout" => {
             "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None),))"
