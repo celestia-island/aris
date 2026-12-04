@@ -14820,9 +14820,16 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                                     .configurable(true)
                                     .build()
                             };
-                            let _ = el_obj.insert_property(
+                            // P6 residual: route through the className accessor on `this`
+                            // (cn_set pushes Op::SetAttr + snapshot + the JS mirror). A data
+                            // property here would clobber the accessor AND never reach a
+                            // created element (these closures read this._element, which
+                            // created handles do not carry).
+                            let _ = o.set(
                                 boa_engine::js_string!("className"),
-                                pd2(JsValue::from(boa_engine::js_string!(new_cn))),
+                                JsValue::from(boa_engine::js_string!(new_cn)),
+                                false,
+                                ctx,
                             );
                             return Ok(JsValue::from(true));
                         }
@@ -15289,9 +15296,16 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             .configurable(true)
                             .build()
                     };
-                    let _ = el.insert_property(
+                    // P6 residual: route through the className accessor on `this`
+                    // (cn_set pushes Op::SetAttr + snapshot + the JS mirror). A data
+                    // property here would clobber the accessor AND never reach a
+                    // created element (these closures read this._element, which
+                    // created handles do not carry).
+                    let _ = o.set(
                         boa_engine::js_string!("className"),
-                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                        JsValue::from(boa_engine::js_string!(nc)),
+                        false,
+                        ctx,
                     );
                 }
                 Ok(JsValue::undefined())
@@ -15337,9 +15351,16 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             .configurable(true)
                             .build()
                     };
-                    let _ = el.insert_property(
+                    // P6 residual: route through the className accessor on `this`
+                    // (cn_set pushes Op::SetAttr + snapshot + the JS mirror). A data
+                    // property here would clobber the accessor AND never reach a
+                    // created element (these closures read this._element, which
+                    // created handles do not carry).
+                    let _ = o.set(
                         boa_engine::js_string!("className"),
-                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                        JsValue::from(boa_engine::js_string!(nc)),
+                        false,
+                        ctx,
                     );
                 }
                 Ok(JsValue::undefined())
@@ -15387,9 +15408,16 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             .configurable(true)
                             .build()
                     };
-                    let _ = el.insert_property(
+                    // P6 residual: route through the className accessor on `this`
+                    // (cn_set pushes Op::SetAttr + snapshot + the JS mirror). A data
+                    // property here would clobber the accessor AND never reach a
+                    // created element (these closures read this._element, which
+                    // created handles do not carry).
+                    let _ = o.set(
                         boa_engine::js_string!("className"),
-                        pd2(JsValue::from(boa_engine::js_string!(nc))),
+                        JsValue::from(boa_engine::js_string!(nc)),
+                        false,
+                        ctx,
                     );
                     return Ok(JsValue::from(should_add));
                 }
@@ -15444,9 +15472,16 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                                 .configurable(true)
                                 .build()
                         };
-                        let _ = el.insert_property(
+                        // P6 residual: route through the className accessor on `this`
+                        // (cn_set pushes Op::SetAttr + snapshot + the JS mirror). A data
+                        // property here would clobber the accessor AND never reach a
+                        // created element (these closures read this._element, which
+                        // created handles do not carry).
+                        let _ = o.set(
                             boa_engine::js_string!("className"),
-                            pd2(JsValue::from(boa_engine::js_string!(nc))),
+                            JsValue::from(boa_engine::js_string!(nc)),
+                            false,
+                            ctx,
                         );
                         return Ok(JsValue::from(true));
                     }
