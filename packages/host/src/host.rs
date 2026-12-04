@@ -398,6 +398,16 @@ impl HostFrame {
     }
 }
 
+/// One pump processes at most this many callbacks: a guest that
+/// unconditionally re-enqueues (an on-frame re-requesting a frame, a
+/// self-rescheduling interval) would livelock an unbounded pump; the
+/// remainder stays queued for the next pump (the same guard `pump_events`
+/// documents).
+pub const PUMP_ROUND_CAP: usize = 1000;
+/// Browsers clamp nested timers to ~4 ms; without a floor, a guest
+/// self-rescheduling an `ms <= 0` interval would spin the pump forever.
+pub const MIN_INTERVAL_MS: u64 = 4;
+
 /// Register a timer and return its id. `ms <= 0` fires on the next pump.
 pub fn schedule_timer(
     data: &mut HostDomState,
@@ -407,11 +417,17 @@ pub fn schedule_timer(
 ) -> i32 {
     let id = data.next_timer_id;
     data.next_timer_id = data.next_timer_id.wrapping_add(1);
+    // Intervals get the browser-style clamp: an `ms <= 0` self-rescheduling
+    // interval would otherwise make fire_at == now and spin the pump.
+    let delay_ms = match every {
+        Some(_) => (ms.max(0) as u64).max(MIN_INTERVAL_MS),
+        None => ms.max(0) as u64,
+    };
     data.timers.push(HostTimer {
         id,
         callback_id,
-        fire_at: std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64),
-        every,
+        fire_at: std::time::Instant::now() + std::time::Duration::from_millis(delay_ms),
+        every: every.map(|d| d.max(std::time::Duration::from_millis(MIN_INTERVAL_MS))),
     });
     id
 }
@@ -1790,16 +1806,18 @@ mod timer_e2e {
         );
     }
 
-    /// An interval must fire AND reschedule (it stays queued).
+    /// An interval must fire (after its delay) AND reschedule (it stays
+    /// queued for the next pump).
     #[test]
     fn an_interval_fires_and_reschedules() {
         let (mut store, _instance) = instantiate().unwrap();
         schedule_timer(
             store.data_mut(),
             0,
-            0,
+            50,
             Some(std::time::Duration::from_millis(50)),
         );
+        std::thread::sleep(std::time::Duration::from_millis(60));
         let fired = pump_timers(&mut store, &_instance).unwrap();
         assert_eq!(fired, 1, "the interval must fire once");
         assert_eq!(
