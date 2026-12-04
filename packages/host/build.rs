@@ -687,8 +687,9 @@ fn sanitize_identifier(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// Real bodies for the `platform-helpers` timer functions. Returning `None`
-/// means "fall back to the generic stub".
+/// Real bodies for the timer functions of `platform-helpers` AND
+/// `window-or-worker-global-scope` (the seam this file wires). Returning
+/// `None` means "fall back to the generic stub".
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The window-or-worker-global-scope variants take (self, handler,
     // timeout: option<s32>, arguments: list<string>). The set pair returns
