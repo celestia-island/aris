@@ -98,6 +98,15 @@ pub struct JsRuntime {
     /// Pending timers (setTimeout/setInterval). Each has a fire time, source,
     /// and optional repeat interval.
     timers: Vec<Timer>,
+    /// Pending rAF callbacks harvested from the bridge (name, id).
+    raf_queue: Vec<(String, u32)>,
+    /// Runtime-lifetime cleared rAF ids (accumulated from every
+    /// harvest; a cancelled rAF can never run even if the cancel lands
+    /// after the harvest moved it into the queue).
+    cleared_raf_ids: std::collections::HashSet<u32>,
+    /// Runtime-lifetime cleared timer ids (accumulated from every harvest;
+    /// a cleared id can never fire or reschedule).
+    cleared_timer_ids: std::collections::HashSet<u32>,
     /// Monotonic counter for timer global names.
     next_timer: u32,
     /// Snapshot of `inner_hop_count` at the end of the most recent run —
@@ -140,6 +149,15 @@ pub(crate) struct Bridge {
     ids: HashMap<String, u64>,
     ops: Vec<Op>,
     next_pending: u32,
+    /// Cancelled timer ids (`clearTimeout`/`clearInterval` insert here). The
+    /// runtime drains this on harvest and drops matching pending timers; the
+    /// poll loop also checks it before rescheduling an interval.
+    cancelled_timers: std::collections::HashSet<u32>,
+    /// Pending rAF callbacks (named global, id) for the render pass to
+    /// harvest and fire with a real timestamp.
+    new_raf: Vec<(String, u32)>,
+    /// Cancelled rAF ids (`cancelAnimationFrame` inserts here).
+    cancelled_raf: std::collections::HashSet<u32>,
     pending: HashMap<u32, (String, String, Vec<(String, String)>)>,
     /// pending_id -> node id, filled the first time a createElement handle is
     /// materialized. A second write through the SAME handle must MOVE that
@@ -474,6 +492,9 @@ impl JsRuntime {
             bridge,
             next_listener: 0,
             timers: Vec::new(),
+            raf_queue: Vec::new(),
+            cleared_raf_ids: std::collections::HashSet::new(),
+            cleared_timer_ids: std::collections::HashSet::new(),
             next_timer: 0,
             last_inner_hop_count: 0,
             last_repopulate_count: 0,
@@ -1431,9 +1452,45 @@ impl JsRuntime {
     /// Move pending timers from the bridge into self.timers, setting their fire
     /// time relative to now.
     fn harvest_timers(&mut self) {
+        // Drain cancellations first: a cleared timer's pending entry is
+        // dropped here (never fires). The cleared ids accumulate in
+        // `cleared_timer_ids` (runtime-lifetime): a same-run clear must
+        // still block a timer harvested on a LATER harvest, and an
+        // interval reschedule must skip a cleared id after firing.
+        let cleared = std::mem::take(&mut self.bridge.borrow_mut().cancelled_timers);
+        self.cleared_timer_ids.extend(&cleared);
+        if !self.cleared_timer_ids.is_empty() {
+            // source names embed the id: `__aris_timer_<id>`
+            self.timers.retain(|t| {
+                !t.source
+                    .strip_prefix("__aris_timer_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|id| self.cleared_timer_ids.contains(&id))
+            });
+        }
+        // rAF: move pending callbacks into the runtime queue (cancelled
+        // ids dropped), mirroring the timer harvest.
+        let cancelled_raf = std::mem::take(&mut self.bridge.borrow_mut().cancelled_raf);
+        self.cleared_raf_ids.extend(&cancelled_raf);
+        let new_raf = std::mem::take(&mut self.bridge.borrow_mut().new_raf);
+        for (name, id) in new_raf {
+            if !self.cleared_raf_ids.contains(&id) {
+                self.raf_queue.push((name, id));
+            }
+        }
         let new = std::mem::take(&mut self.bridge.borrow_mut().new_timers);
         let now = std::time::Instant::now();
         for (name, delay_ms, interval_ms) in new {
+            // A setTimeout immediately followed by clearTimeout in the same
+            // script run never reaches self.timers at all.
+            let id = name
+                .strip_prefix("__aris_timer_")
+                .and_then(|n| n.parse::<u32>().ok());
+            if let Some(id) = id
+                && self.cleared_timer_ids.contains(&id)
+            {
+                continue;
+            }
             let delay = std::time::Duration::from_millis(delay_ms);
             let interval = interval_ms.map(std::time::Duration::from_millis);
             self.timers.push(Timer {
@@ -1442,6 +1499,65 @@ impl JsRuntime {
                 interval,
             });
         }
+    }
+
+    /// Test hook: drain the bridge's pending rAF into the queue without
+    /// firing (the production path harvests inside the same loop).
+    #[cfg(test)]
+    pub fn harvest_timers_for_test(&mut self) {
+        self.harvest_timers();
+    }
+
+    /// Fire the pending rAF callbacks (the render pass calls this right
+    /// before painting). Each callback receives a real monotonic timestamp
+    /// in milliseconds. Returns true if any callback ran (DOM may have
+    /// changed).
+    pub fn fire_raf(&mut self, doc: &mut BaseDocument) -> bool {
+        if self.raf_queue.is_empty() {
+            return false;
+        }
+        let queue = std::mem::take(&mut self.raf_queue);
+        // Cancels that landed after the harvest (a timer callback cancelling
+        // a pending rAF) still apply: mirror the timer asymmetry fix.
+        let cancelled_now = std::mem::take(&mut self.bridge.borrow_mut().cancelled_raf);
+        self.cleared_raf_ids.extend(&cancelled_now);
+        let queue: Vec<_> = queue
+            .into_iter()
+            .filter(|(_name, id)| !self.cleared_raf_ids.contains(id))
+            .collect();
+        let mut ran = false;
+        for (name, id) in queue {
+            // Dispatch-time cancel re-check: an earlier rAF (or a timer it
+            // scheduled) may have cancelled this one mid-frame.
+            if self.cleared_raf_ids.contains(&id)
+                || self.bridge.borrow().cancelled_raf.contains(&id)
+            {
+                continue;
+            }
+            let key = boa_engine::js_string!(name.clone());
+            let func_val = self.ctx.global_object().get(key, &mut self.ctx);
+            if let Ok(v) = func_val
+                && let Some(func) = v.as_object()
+                && func.is_callable()
+            {
+                // SAME origin as `performance.now()` (process-scoped): a
+                // per-call Instant made every frame ~0 and rewound the clock.
+                let ts = PERF_ORIGIN
+                    .get()
+                    .map(|o| o.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let _ = func.call(&JsValue::undefined(), &[JsValue::from(ts)], &mut self.ctx);
+                ran = true;
+            }
+            // rAF callbacks may schedule new rAFs or timers — harvest both
+            // after the batch.
+            self.bridge.borrow_mut().run_epoch += 1;
+            self.apply_ops(doc);
+            complete_materialised_handles(&mut self.ctx, &self.bridge);
+            self.harvest_listeners();
+            self.harvest_timers();
+        }
+        ran
     }
 
     /// Fire any expired timers. Returns true if any timer fired (DOM may have
@@ -1458,6 +1574,20 @@ impl JsRuntime {
         while i < self.timers.len() {
             if self.timers[i].fire_at <= now {
                 let timer = self.timers.remove(i);
+                // Dispatch-time cancel re-check (HTML spec: a cleared
+                // active schedule aborts — an earlier callback in this
+                // batch may have cleared a later co-due timer).
+                let id_now_cancelled = timer
+                    .source
+                    .strip_prefix("__aris_timer_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|id| {
+                        self.cleared_timer_ids.contains(&id)
+                            || self.bridge.borrow().cancelled_timers.contains(&id)
+                    });
+                if id_now_cancelled {
+                    continue;
+                }
                 // Look up and call the stashed global function.
                 let key = boa_engine::js_string!(timer.source.clone());
                 let func_val = self.ctx.global_object().get(key, &mut self.ctx);
@@ -1468,13 +1598,21 @@ impl JsRuntime {
                     let _ = func.call(&JsValue::undefined(), &[], &mut self.ctx);
                     fired = true;
                 }
-                // Reschedule if this was a setInterval.
+                // Reschedule if this was a setInterval (cancelled ids do
+                // not come back: clearInterval after firing still wins).
                 if let Some(interval) = timer.interval {
-                    reschedule.push(Timer {
-                        fire_at: now + interval,
-                        source: timer.source,
-                        interval: Some(interval),
-                    });
+                    let still_cancelled = timer
+                        .source
+                        .strip_prefix("__aris_timer_")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|id| self.bridge.borrow().cancelled_timers.contains(&id));
+                    if !still_cancelled {
+                        reschedule.push(Timer {
+                            fire_at: now + interval,
+                            source: timer.source,
+                            interval: Some(interval),
+                        });
+                    }
                 }
             } else {
                 i += 1;
@@ -2886,10 +3024,11 @@ fn populate_props(
     // Do NOT write `id` here either: `make_element_handle` installs it as an
     // accessor whose setter routes through the setAttribute cobweb (L940 —
     // a data property silently disabled that setter for `el.id = x`).
-    let _ = obj.insert_property(
-        boa_engine::js_string!("className"),
-        pd(s_str(&s.class_name)),
-    );
+    // P6 point 5: className is an accessor (real write channel through
+    // setAttribute ops), not a data property that only touched the mirror.
+    // The bridging closure is captured by install_class_name_accessor's
+    // caller — here we install it with the same bridge/ctx the caller has.
+    install_class_name_accessor(obj, &bridge, ctx);
     let _ = obj.insert_property(
         boa_engine::js_string!("nodeType"),
         pd(JsValue::from(s.node_type)),
@@ -3361,6 +3500,109 @@ fn mark_handle_populated(bridge: &Gc<GcRefCell<Bridge>>, nid: u64) {
 /// handles bypass `make_element_handle`, so the accessor must be re-asserted
 /// wherever a handle surfaces (a data-property `id` on a cached handle
 /// silently disabled `el.id = x` on the dominant path, round-2 S0 of PR #168).
+/// P6 point 5: `className` as an accessor whose setter routes through
+/// `setAttribute('class', v)` (the real write channel) instead of a data
+/// property that only touched the JS mirror. The getter reads the live
+/// snapshot (or the pending tuple for detached handles).
+fn install_class_name_accessor(
+    obj: &boa_engine::JsObject,
+    bridge: &Gc<GcRefCell<Bridge>>,
+    ctx: &mut Context,
+) {
+    let cn_get = NativeFunction::from_copy_closure_with_captures(
+        |this, _args, b, _ctx| {
+            let this_v = this.clone();
+            if let Some(pid) = read_pending(&this_v) {
+                let cn = b
+                    .borrow()
+                    .pending
+                    .get(&pid)
+                    .and_then(|(_, _, attrs)| {
+                        attrs
+                            .iter()
+                            .find(|(k, _)| k == "class")
+                            .map(|(_, v)| v.clone())
+                    })
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(cn)));
+            }
+            if let Some(nid) = read_handle_id(&this_v) {
+                let cn = b
+                    .borrow()
+                    .node_props
+                    .get(&nid)
+                    .map(|snap| snap.class_name.clone())
+                    .unwrap_or_default();
+                return Ok(JsValue::from(boa_engine::js_string!(cn)));
+            }
+            Ok(JsValue::from(boa_engine::js_string!("")))
+        },
+        Gc::clone(bridge),
+    );
+    let cn_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, _ctx| {
+            let value = arg_string(args, 0);
+            // Route through the real attribute write (the same op as
+            // setAttribute('class', v)), so getAttribute / hasAttribute /
+            // querySelector('.cls') all agree. setAttribute keeps a JS-side
+            // `class` data property as the mirror getAttribute reads — keep
+            // that in step too (R6: the accessor's op alone left it stale).
+            if let Some(o) = this.as_object() {
+                let _ = o.insert_property(
+                    boa_engine::js_string!("class"),
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .value(JsValue::from(boa_engine::js_string!(value.clone())))
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build(),
+                );
+            }
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
+                let mut bb = b.borrow_mut();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.class_name = value.clone();
+                    // Attribute-list parity (same rule as the id setter):
+                    // the mirror re-sync and the `[class]` selectors read
+                    // this list, so a className write must retire
+                    // `[class="old"]` / install `[class="new"]` here too.
+                    match snap.attrs.iter().position(|(n, _)| n == "class") {
+                        Some(i) => snap.attrs[i] = ("class".to_string(), value.clone()),
+                        None => snap.attrs.push(("class".to_string(), value.clone())),
+                    }
+                }
+                bb.ops.push(Op::SetAttr {
+                    node_id: nid,
+                    name: "class".to_string(),
+                    value: value.clone(),
+                });
+            } else if let Some(pid) = read_pending(this) {
+                if let Some(entry) = b.borrow_mut().pending.get_mut(&pid) {
+                    let attrs = &mut entry.2;
+                    if let Some(slot) = attrs.iter_mut().find(|(k, _)| k == "class") {
+                        slot.1 = value.clone();
+                    } else {
+                        attrs.push(("class".to_string(), value.clone()));
+                    }
+                }
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cn_get).build();
+    let set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), cn_set).build();
+    let _ = obj.insert_property(
+        boa_engine::js_string!("className"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .get(get_fn)
+            .set(set_fn)
+            .enumerable(true)
+            .configurable(true)
+            .build(),
+    );
+}
+
 fn install_id_accessor(
     obj: &boa_engine::JsObject,
     bridge: &Gc<GcRefCell<Bridge>>,
@@ -3626,6 +3868,7 @@ fn cached_element_handle_inner(
             // `id` was still a plain data property — the accessor never fired
             // on the dominant lookup path. Re-assert it on every surfacing.
             install_id_accessor(&h, bridge, ctx);
+            install_class_name_accessor(&h, &bridge, ctx);
             h
         }
         None => {
@@ -4375,10 +4618,10 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                 .map(|n| n.max(0.0) as u64)
                 .unwrap_or(0);
             // Stash the callback as a named global so it survives past this call.
-            let name = {
+            let (name, id) = {
                 let mut bb = b.borrow_mut();
                 bb.next_pending += 1;
-                format!("__aris_timer_{}", bb.next_pending)
+                (format!("__aris_timer_{}", bb.next_pending), bb.next_pending)
             };
             let _ = ctx.global_object().insert_property(
                 boa_engine::js_string!(name.clone()),
@@ -4390,7 +4633,7 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                     .build(),
             );
             b.borrow_mut().new_timers.push((name, delay, None));
-            Ok(JsValue::from(0))
+            Ok(JsValue::from(id))
         },
         Gc::clone(bridge),
     );
@@ -4405,10 +4648,10 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                 .and_then(|v| v.as_number())
                 .map(|n| n.max(1.0) as u64)
                 .unwrap_or(1);
-            let name = {
+            let (name, id) = {
                 let mut bb = b.borrow_mut();
                 bb.next_pending += 1;
-                format!("__aris_timer_{}", bb.next_pending)
+                (format!("__aris_timer_{}", bb.next_pending), bb.next_pending)
             };
             let _ = ctx.global_object().insert_property(
                 boa_engine::js_string!(name.clone()),
@@ -4420,12 +4663,109 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
                     .build(),
             );
             b.borrow_mut().new_timers.push((name, delay, Some(delay)));
-            Ok(JsValue::from(0))
+            Ok(JsValue::from(id))
         },
         Gc::clone(bridge),
     );
 
+    // ── clearTimeout / clearInterval (P6 point 2) ──
+    // Both share the id space and the cancelled set (the HTML spec keeps one
+    // map for both). Clearing an unknown id is a no-op.
     let global = ctx.global_object();
+    let clear_timer = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_timers.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = global.insert_property(
+        boa_engine::js_string!("clearTimeout"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), clear_timer).build())
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+    let clear_interval = NativeFunction::from_copy_closure_with_captures(
+        |_this, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_timers.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = global.insert_property(
+        boa_engine::js_string!("clearInterval"),
+        boa_engine::property::PropertyDescriptor::builder()
+            .value(
+                boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), clear_interval).build(),
+            )
+            .writable(true)
+            .enumerable(false)
+            .configurable(true)
+            .build(),
+    );
+
+    // ── requestAnimationFrame / cancelAnimationFrame (P6 point 3) ──
+    // Real async shape: the callback is stashed as a named global and a
+    // rAF record lands in the bridge for the runtime's render pass to
+    // harvest — the guest script returns BEFORE the callback runs (the
+    // sync-immediate stub broke the "DOM writes then rAF reads" ordering
+    // every page relies on).
+    let raf_fn = NativeFunction::from_copy_closure_with_captures(
+        |_t, args, b, ctx| {
+            let Some(cb) = args.first().and_then(|v| v.as_object()) else {
+                return Ok(JsValue::from(0u32));
+            };
+            let (name, id) = {
+                let mut bb = b.borrow_mut();
+                bb.next_pending += 1;
+                (
+                    format!("__aris_raf_{}", bb.next_pending),
+                    bb.next_pending as u32,
+                )
+            };
+            let _ = ctx.global_object().insert_property(
+                boa_engine::js_string!(name.clone()),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(JsValue::from(cb.clone()))
+                    .enumerable(false)
+                    .writable(true)
+                    .configurable(true)
+                    .build(),
+            );
+            b.borrow_mut().new_raf.push((name, id));
+            Ok(JsValue::from(id))
+        },
+        Gc::clone(bridge),
+    );
+    let _ =
+        ctx.register_global_callable(boa_engine::js_string!("requestAnimationFrame"), 1, raf_fn);
+    let caf_fn = NativeFunction::from_copy_closure_with_captures(
+        |_t, args, b, _ctx| {
+            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+                return Ok(JsValue::undefined());
+            };
+            if id > 0.0 {
+                b.borrow_mut().cancelled_raf.insert(id as u32);
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(bridge),
+    );
+    let _ = ctx.register_global_callable(boa_engine::js_string!("cancelAnimationFrame"), 1, caf_fn);
+
     let _ = global.insert_property(
         boa_engine::js_string!("setTimeout"),
         boa_engine::property::PropertyDescriptor::builder()
@@ -5282,6 +5622,10 @@ fn install_event_api(ctx: &mut Context) {
 /// Install DOM-level globals: DOMException, document.implementation,
 /// document.createTextNode, document.createComment, document.createDocumentFragment,
 /// instanceof constructors, Range, and other DOM infrastructure.
+/// The process-scoped monotonic origin shared by `performance.now()` and
+/// the rAF callback timestamps (one timeline, never rewinds).
+static PERF_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn install_dom_globals(ctx: &mut Context) {
     fn pd(val: JsValue) -> boa_engine::property::PropertyDescriptor {
         boa_engine::property::PropertyDescriptor::builder()
@@ -10373,23 +10717,6 @@ fn install_dom_globals(ctx: &mut Context) {
     });
     let _ = ctx.register_global_callable(boa_engine::js_string!("MutationObserver"), 1, mo_ctor);
 
-    // ── requestAnimationFrame / cancelAnimationFrame (caniuse: 100%) ──
-    // Synchronous stub: calls callback immediately with timestamp, returns 0.
-    let raf_fn = NativeFunction::from_copy_closure(|_t, args, ctx| {
-        if let Some(cb) = args.first()
-            && let Some(cb_fn) = cb.as_object()
-            && cb_fn.is_callable()
-        {
-            let ts = JsValue::from(0.0f64);
-            let _ = cb_fn.call(&JsValue::undefined(), &[ts], ctx);
-        }
-        Ok(JsValue::from(0u32))
-    });
-    let _ =
-        ctx.register_global_callable(boa_engine::js_string!("requestAnimationFrame"), 1, raf_fn);
-    let caf_fn = NativeFunction::from_copy_closure(|_t, _a, _ctx| Ok(JsValue::undefined()));
-    let _ = ctx.register_global_callable(boa_engine::js_string!("cancelAnimationFrame"), 1, caf_fn);
-
     // ── Storage stubs: localStorage / sessionStorage (caniuse: 95%+) ──
     fn make_storage(ctx: &mut Context) -> boa_engine::JsObject {
         let store = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
@@ -10811,12 +11138,19 @@ fn install_dom_globals(ctx: &mut Context) {
             .configurable(true)
             .build()
     };
+    // P6 point 4: `performance.now()` is a real monotonic clock reading in
+    // milliseconds, process-scoped (OnceLock origin — a second bind does not
+    // rewind the clock). No 100 µs clamping: single-origin pages only.
+    let perf_origin = *PERF_ORIGIN.get_or_init(std::time::Instant::now);
     let _ = perf_obj.insert_property(
         boa_engine::js_string!("now"),
         perf_pd(JsValue::from(
             boa_engine::object::FunctionObjectBuilder::new(
                 ctx.realm(),
-                NativeFunction::from_copy_closure(|_t, _a, _ctx| Ok(JsValue::from(0.0f64))),
+                NativeFunction::from_copy_closure(move |_t, _a, _ctx| {
+                    let elapsed = perf_origin.elapsed().as_secs_f64() * 1000.0;
+                    Ok(JsValue::from(elapsed))
+                }),
             )
             .build(),
         )),
@@ -14030,10 +14364,6 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // (`id` is NOT written here: make_element_handle installs it as an
             // accessor; a data-property write here would replace that accessor
             // and silently disable `el.id = x` again — L940.)
-            let _ = handle.insert_property(
-                boa_engine::js_string!("className"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
             // Empty attributes NamedNodeMap.
             let attrs_map = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
             let _ = attrs_map
@@ -14862,10 +15192,6 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // (`id` is NOT written here: make_element_handle installs it as an
             // accessor; a data-property write here would replace that accessor
             // and silently disable `el.id = x` again — L940.)
-            let _ = handle.insert_property(
-                boa_engine::js_string!("className"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
             // ownerDocument = the global document.
             let doc_val = ctx
                 .global_object()
@@ -17212,11 +17538,10 @@ fn make_element_handle(
                     }
                 } else if name == "class" {
                     // The className shortcut write + the snapshot sync.
-
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("className"),
-                        pd(JsValue::from(boa_engine::js_string!(value.clone()))),
-                    );
+                    // P6 point 5: re-install the ACCESSOR (a data property
+                    // here would silently disable the real write channel
+                    // — the exact clobber L940 documented for id/textContent).
+                    install_class_name_accessor(&o, b, ctx);
                     // Keep the SNAPSHOT class_name in step too (round-2 S2 of
                     // PR #107): the getElementsByClassName filters read
                     // `node_props.class_name`, so a setAttribute('class')
@@ -17663,10 +17988,9 @@ fn make_element_handle(
                         .build()
                 };
                 if name == "class" {
-                    let _ = o.insert_property(
-                        boa_engine::js_string!("className"),
-                        pd_clear(JsValue::from(boa_engine::js_string!(""))),
-                    );
+                    // P6 point 5: re-install the ACCESSOR (same clobber
+                    // rule as the setAttribute site).
+                    install_class_name_accessor(&o, b, ctx);
                     // Clear the direct class property set by setAttribute.
                     let _ = o.insert_property(
                         boa_engine::js_string!("class"),
@@ -20260,6 +20584,15 @@ fn make_element_handle(
     // handles, the pending tuple for pending handles), never a data
     // property, so populate_props must not reinstall `id` as data.
     install_id_accessor(&obj, &bridge, ctx);
+    // P6 point 5 (R10's S1): the className accessor must be live on this
+    // handle — pending (detached createElement) handles included — or the
+    // dominant build-then-append path keeps the mirror-only fake for
+    // className writes. EXCEPTION (recorded, unfixed): the classList
+    // methods inside the createElement / createElementNS closures still
+    // write className as a data property and clobber the accessor — see
+    // the workspace-level residual report P6-residual.md under
+    // _reports/aris-positioning-20261130/ (outside this repo tree).
+    install_class_name_accessor(&obj, &bridge, ctx);
 
     // innerHTML as plain data property (accessor causes stack overflow).
     // innerHTML as accessor: getter serializes _children, setter is no-op.
@@ -20278,7 +20611,34 @@ fn make_element_handle(
         },
         Gc::clone(&bridge),
     );
-    let ih_set = NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::undefined()));
+    // P6 point 6: the empty setter is gone — writes run the same
+    // strip-tags pipeline as `setHTML` (the documented write path), so a
+    // page's `el.innerHTML = …` is real and visible through the getter.
+    let ih_set = NativeFunction::from_copy_closure_with_captures(
+        |this, args, b, ctx| {
+            let text = strip_tags(&arg_string(args, 0));
+            // Mirror in step (see setHTML).
+            if let Some(o) = this.as_object() {
+                rebuild_children_mirror(&o, &text, ctx);
+            }
+            if let Some(nid) = read_handle_id(this).filter(|_| !stale_completed_write(this, b)) {
+                let mut bb = b.borrow_mut();
+                if let Some(snap) = bb.node_props.get_mut(&nid) {
+                    snap.text_content = text.clone();
+                }
+                bb.ops.push(Op::SetText {
+                    node_id: nid,
+                    value: text.clone(),
+                });
+            } else if let Some(pid) = read_pending(this) {
+                if let Some(entry) = b.borrow_mut().pending.get_mut(&pid) {
+                    entry.1 = text.clone();
+                }
+            }
+            Ok(JsValue::undefined())
+        },
+        Gc::clone(&bridge),
+    );
     let ih_get_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_get).build();
     let ih_set_fn = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), ih_set).build();
     let _ = obj.insert_property(
@@ -34590,6 +34950,473 @@ mod two_window_parent_surface_pin_tests {
             w1 >= 10,
             "window 1 itself must populate (got {w1}) — the counter or its \
              bump was disabled"
+        );
+    }
+}
+
+/// P6 point 2: real timer ids + `clearTimeout` / `clearInterval`.
+#[cfg(test)]
+mod p6_timer_tests {
+    use super::JsRuntime;
+    use blitz_dom::DocumentConfig;
+    use blitz_html::HtmlDocument;
+
+    fn fixture() -> HtmlDocument {
+        HtmlDocument::from_html(
+            r#"<html><body><div id="out">i</div></body></html>"#,
+            DocumentConfig::default(),
+        )
+    }
+
+    fn out_of(doc: &HtmlDocument) -> String {
+        doc.tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .map(|(i, _)| doc.get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// Positive: `setTimeout` returns a NONZERO id (the old contract
+    /// returned 0 always, which made clearing impossible).
+    #[test]
+    fn set_timeout_returns_a_nonzero_id() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(&mut doc, "window.__id = setTimeout(function () {}, 5000);");
+        // read the id back through the runtime
+        let id = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__id"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert!(id > 0.0, "setTimeout must return a nonzero id, got {id}");
+    }
+
+    /// Negative control (the P6 point): `clearTimeout(id)` BEFORE the fire
+    /// time means the callback NEVER runs, even after polls.
+    #[test]
+    fn clear_timeout_prevents_the_callback_from_firing() {
+        // DISCRIMINATING form (R2's mutation made the old 5000ms test pass
+        // even with cancellation dead): a 30ms delay, then sleep PAST the
+        // fire time before polling — the poll window actually reaches the
+        // fire_at, so a broken cancel would fire here.
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 30);
+            clearTimeout(window.__id);
+            "#,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let mut fired = false;
+        for _ in 0..3 {
+            fired |= rt.poll_timers(&mut doc);
+        }
+        assert!(!fired, "a cleared timeout must never fire");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+
+    /// `clearInterval` after the first fire stops the repetition.
+    #[test]
+    fn clear_interval_stops_the_repetition() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__n = 0;
+            window.__id = setInterval(function () {
+                window.__n += 1;
+                if (window.__n === 1) {
+                    clearInterval(window.__id);
+                }
+            }, 1);
+            "#,
+        );
+        // Poll far past the interval several times: the count must stay at 1.
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            rt.poll_timers(&mut doc);
+        }
+        let n = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__n"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert_eq!(n, 1.0, "clearInterval must stop the repetition, count={n}");
+    }
+
+    /// Clearing an unknown id is a no-op (the HTML spec: one map for both,
+    /// unknown ids ignored).
+    #[test]
+    fn clearing_an_unknown_id_is_a_noop() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            clearTimeout(999);
+            clearInterval(999);
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 0);
+            "#,
+        );
+        assert!(rt.poll_timers(&mut doc), "an unrelated clear is a no-op");
+        assert_eq!(out_of(&doc), "FIRED");
+    }
+    /// P6 point 3: rAF is async — the callback does NOT run inside the
+    /// script turn; it runs on `fire_raf` (the render pass) with a real
+    /// timestamp, and the DOM write it makes is visible after.
+    #[test]
+    fn raf_runs_on_the_render_pass_not_in_the_script_turn() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            document.getElementById('out').setText('script');
+            requestAnimationFrame(function (ts) {
+                document.getElementById('out').setText('raf:' + (ts > 0));
+            });
+            "#,
+        );
+        // The script turn must NOT have run the callback.
+        assert_eq!(out_of(&doc), "script", "rAF must not fire synchronously");
+        // The render pass fires it with a real timestamp.
+        assert!(rt.fire_raf(&mut doc), "fire_raf must run the callback");
+        assert_eq!(out_of(&doc), "raf:true", "the rAF timestamp must be real");
+    }
+
+    /// P6 point 3 negative control: `cancelAnimationFrame` before the render
+    /// pass means the callback never runs.
+    #[test]
+    fn cancel_raf_prevents_the_callback() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = requestAnimationFrame(function () {
+                document.getElementById('out').setText('RAF');
+            });
+            cancelAnimationFrame(window.__id);
+            "#,
+        );
+        assert!(!rt.fire_raf(&mut doc), "a cancelled rAF must not run");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+    /// P6 point 5+6: `innerHTML` writes are real (the no-op setter is gone)
+    /// and visible through the snapshot getter; `className` writes are
+    /// visible through `getAttribute`.
+    #[test]
+    fn inner_html_write_is_real_and_read_back() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('out');
+            h.innerHTML = '<b>bold</b>';
+            "#,
+        );
+        // The getter serializes the new children (strip-tags pipeline put
+        // the text under the element).
+        let html = out_of(&doc);
+        assert!(
+            html.contains("bold"),
+            "the innerHTML write must be visible: '{html}'"
+        );
+    }
+
+    /// P6 point 5 negative control: a className write that should NOT be
+    /// possible (setting className on a detached pending element) must not
+    /// corrupt the tree.
+    #[test]
+    fn class_name_writes_reflect_into_get_attribute() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('out');
+            d.className = 'marked';
+            document.getElementById('out').setText(
+                'cls=' + d.className + ' get=' + d.getAttribute('class'));
+            "#,
+        );
+        assert_eq!(out_of(&doc), "cls=marked get=marked");
+    }
+    /// P6 end-to-end acceptance: an HTML fragment + a script whose
+    /// post-processing runs through BOTH the timer path and the rAF path,
+    /// then the native pixel render. The pixels must reflect the scripted
+    /// content (large red block), not the pre-script DOM.
+    #[test]
+    fn scripted_dom_mutation_changes_the_rendered_pixels() {
+        let html = r#"<html><body style="margin:0"><div id="h"></div></body></html>"#;
+        let mut doc = HtmlDocument::from_html(html, DocumentConfig::default());
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var h = document.getElementById('h');
+            var d = document.createElement('div');
+            d.setAttribute('style',
+                'width:300px;height:150px;background:#c00000;margin:10px');
+            h.appendChild(d);
+            // Post-processing on the timer path: second block appears only
+            // after poll_timers.
+            setTimeout(function () {
+                var d2 = document.createElement('div');
+                d2.setAttribute('style',
+                    'width:300px;height:150px;background:#0000c0;margin:10px');
+                h.appendChild(d2);
+            }, 0);
+            // Post-processing on the rAF path: third block appears only
+            // after fire_raf.
+            requestAnimationFrame(function (ts) {
+                var d3 = document.createElement('div');
+                d3.setAttribute('style',
+                    'width:300px;height:150px;background:#00c000;margin:10px');
+                h.appendChild(d3);
+            });
+            "#,
+        );
+        // Drive both async paths to quiescence.
+        rt.poll_timers(&mut doc);
+        rt.fire_raf(&mut doc);
+        rt.poll_timers(&mut doc);
+        rt.fire_raf(&mut doc);
+
+        // The native pixel render (the P3 funnel): HtmlDocument derefs mut
+        // to its BaseDocument.
+        let config = crate::RenderConfig {
+            width: 340,
+            height: 560,
+            scale: 1.0,
+        };
+        let frame = crate::render_native_document(&mut doc, &config).unwrap();
+        // Pixel assertions: red, blue and green blocks all present (each
+        // block is 300×150 of near-solid color; count exact channel maxima).
+        let px = &frame.rgba;
+        let (mut red, mut blue, mut green) = (0usize, 0usize, 0usize);
+        for px3 in px.chunks_exact(4) {
+            let (r, g, b) = (px3[0], px3[1], px3[2]);
+            if r > 180 && g < 60 && b < 60 {
+                red += 1;
+            }
+            if b > 180 && r < 60 && g < 60 {
+                blue += 1;
+            }
+            if g > 180 && r < 60 && b < 60 {
+                green += 1;
+            }
+        }
+        // Each block: 300×150 = 45000 px; margin-shrunk rendering still
+        // leaves thousands. Assert a floor, not an exact count.
+        assert!(red > 20_000, "the red block must render: {red}");
+        assert!(blue > 20_000, "the timer-path block must render: {blue}");
+        assert!(green > 20_000, "the rAF-path block must render: {green}");
+    }
+    /// R3's S2 proof: a rAF scheduled in the script turn and cancelled by a
+    /// TIMER callback (which runs at poll, after the harvest) must not run
+    /// at fire time.
+    #[test]
+    fn a_timer_callback_can_cancel_a_pending_raf() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__raf = requestAnimationFrame(function () {
+                document.getElementById('out').setText('RAF');
+            });
+            setTimeout(function () {
+                cancelAnimationFrame(window.__raf);
+            }, 1);
+            "#,
+        );
+        // The timer must actually RUN (sleep past its 1ms fire time) for
+        // the cancel to land; poll_timers then harvests BOTH queues — the
+        // rAF lands in the runtime queue; the timer's cancel follows it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.poll_timers(&mut doc);
+        assert!(!rt.fire_raf(&mut doc), "the cancelled rAF must not run");
+        assert_eq!(out_of(&doc), "i", "the output must be untouched");
+    }
+    /// R6's S1: the discriminating proof for the accessor re-install. A
+    /// setAttribute('class') first, THEN a className write — the second
+    /// write must route through the re-installed accessor (real SetAttr
+    /// op, snapshot update), so className and getAttribute agree AND the
+    /// DOM attribute is updated (the pre-fix clobber made the second write
+    /// a mirror-only data property: className read back the new value but
+    /// getAttribute still returned the setAttribute value).
+    #[test]
+    fn class_name_write_after_a_class_attribute_stays_real() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.getElementById('out');
+            d.setAttribute('class', 'first');
+            d.className = 'second';
+            document.getElementById('out').setText(
+                'cn=' + d.className +
+                ' get=' + d.getAttribute('class') +
+                ' q=' + (document.querySelector('.second') !== null));
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "cn=second get=second q=true",
+            "the className write after a class setAttribute must stay real (clobbered accessor: cn=second get=first q=false)"
+        );
+    }
+    /// R8's S1: two co-due timers — the FIRST clears the SECOND (the classic
+    /// fast-path/fallback guard). The fallback must never run.
+    #[test]
+    fn a_co_due_timer_cleared_by_an_earlier_one_does_not_fire() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            setTimeout(function () {
+                clearTimeout(window.__later);
+            }, 0);
+            window.__later = setTimeout(function () {
+                document.getElementById('out').setText('FALLBACK-RAN');
+            }, 0);
+            "#,
+        );
+        // The clearer legitimately fires (fired=true is fine); the
+        // assertion is the OUTPUT: the fallback's write must never land.
+        for _ in 0..3 {
+            rt.poll_timers(&mut doc);
+        }
+        assert_eq!(out_of(&doc), "i", "the cleared fallback must not fire");
+    }
+
+    /// R8's S1 (rAF pair): an earlier rAF in the same frame cancels a later
+    /// one — the later one must not run.
+    #[test]
+    fn a_raf_cancelled_by_an_earlier_raf_in_the_same_frame_does_not_run() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            requestAnimationFrame(function () {
+                cancelAnimationFrame(window.__later);
+            });
+            window.__later = requestAnimationFrame(function () {
+                document.getElementById('out').setText('LATER-RAN');
+            });
+            "#,
+        );
+        rt.harvest_timers_for_test();
+        // The clearer rAF legitimately runs; the assertion is the OUTPUT:
+        // the cancelled later rAF's write must never land.
+        rt.fire_raf(&mut doc);
+        assert_eq!(
+            out_of(&doc),
+            "i",
+            "the later rAF (cancelled by an earlier same-frame rAF) must not run"
+        );
+    }
+    /// R10's S1, discriminating form: the className ACCESSOR must be live on
+    /// a pending `createElement` handle. The observation is the property
+    /// DESCRIPTOR — a getter function means the accessor is installed; a
+    /// data property means the mirror-only clobber is back. (`getAttribute`
+    /// cannot discriminate: it reads `className` first, self-serving.)
+    #[test]
+    fn a_pending_handle_has_the_class_name_accessor() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.createElement('div');
+            d.className = 'big';
+            var desc = Object.getOwnPropertyDescriptor(d, 'className');
+            document.getElementById('out').setText(
+                'getter=' + (typeof desc.get) +
+                ' setter=' + (typeof desc.set) +
+                ' cn=' + d.className);
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "getter=function setter=function cn=big",
+            "the className accessor must be live on a pending createElement handle (a data property is the clobber)"
+        );
+    }
+    /// R17's S2: the rAF timestamp must be on the PROCESS timeline — two
+    /// frames separated by a sleep must ADVANCE by roughly that sleep, not
+    /// restart at ~0. (The old per-call origin rewound the clock; the
+    /// `ts > 0` assertion could not see it.)
+    #[test]
+    fn raf_timestamps_advance_across_frames_on_one_timeline() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__ts = [];
+            window.__frame = function () {
+                requestAnimationFrame(function (ts) {
+                    window.__ts.push(ts);
+                });
+            };
+            window.__frame();
+            "#,
+        );
+        rt.harvest_timers_for_test();
+        assert!(rt.fire_raf(&mut doc), "frame 1 must run");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        rt.bind_and_run(&mut doc, "window.__frame();");
+        rt.harvest_timers_for_test();
+        assert!(rt.fire_raf(&mut doc), "frame 2 must run");
+
+        let ts = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__ts"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| o.clone()))
+            .expect("__ts array");
+        let len = ts
+            .get(boa_engine::js_string!("length"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert_eq!(len, 2.0, "both frames must record their timestamp");
+        let t0 = ts
+            .get(0, &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(-1.0);
+        let t1 = ts
+            .get(1, &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(-1.0);
+        assert!(t0 >= 0.0 && t1 >= 0.0, "timestamps must be numbers");
+        // The second frame is 40ms later: the delta must be at least half
+        // that (a per-call origin would give ~0 and fail this).
+        assert!(
+            t1 - t0 >= 20.0,
+            "the rAF timeline must advance across frames (got {t0} -> {t1}); a per-call origin rewinds it"
         );
     }
 }

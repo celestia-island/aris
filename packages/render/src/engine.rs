@@ -301,11 +301,15 @@ impl EngineDocument {
         self.doc.handle_messages();
         #[cfg(feature = "js")]
         {
-            if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc)
-                && rt.poll_timers(doc)
-            {
-                self.needs_redraw = true;
-                return true;
+            if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc) {
+                // Both MUST run each tick: `||` would short-circuit past
+                // fire_raf whenever a timer is due, starving the rAF queue.
+                let timers = rt.poll_timers(doc);
+                let raf = rt.fire_raf(doc);
+                if timers || raf {
+                    self.needs_redraw = true;
+                    return true;
+                }
             }
         }
         false
@@ -561,6 +565,47 @@ mod depth_guard_funnel_tests {
             doc.too_deep().is_some(),
             "a document that becomes deep after the SSR pass must be rejected \
              (post-parse re-vet); without it the process aborts in resolve()"
+        );
+    }
+    /// R17's S3: a WEAK guard for the dual-drain wiring — it proves the rAF
+    /// drain runs in a tick sequence that also has a recurring timer, but
+    /// NOT that both drains run in the SAME tick: measured, the rAF fires on
+    /// tick 1 while the interval is not yet due, so reverting to
+    /// `poll_timers() || fire_raf()` still passes. A discriminating form
+    /// needs a timer that is guaranteed due on the tick the rAF is queued
+    /// (a same-tick ordering control the EngineDocument harness does not
+    /// yet expose). Recorded rather than claimed as a pin.
+    #[test]
+    fn a_tick_runs_both_the_timer_and_the_raf_drain() {
+        let html = r#"<html><body><div id="out">i</div>
+            <script>
+            setInterval(function () {
+                document.getElementById('out').setText(
+                    document.getElementById('out').textContent + 'T');
+            }, 0);
+            requestAnimationFrame(function () {
+                document.getElementById('out').setText(
+                    document.getElementById('out').textContent + 'R');
+            });
+            </script></body></html>"#;
+        let mut doc = EngineDocument::load(html, EngineOptions::default());
+        // Several ticks: an interval stays due every tick, so a short-
+        // circuiting wiring would never let the rAF fire.
+        let mut any = false;
+        for _ in 0..5 {
+            any |= doc.poll();
+        }
+        assert!(any, "the tick must report work");
+        let out: String = doc
+            .doc()
+            .tree()
+            .iter()
+            .find(|(_, n)| n.attr(blitz_dom::local_name!("id")) == Some("out"))
+            .and_then(|(i, _)| doc.doc().get_node(i).map(|n| n.text_content()))
+            .unwrap_or_default();
+        assert!(
+            out.contains('R'),
+            "the rAF drain must run even when a timer is due (got {out:?}) — `||` would starve it"
         );
     }
 }
