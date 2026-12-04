@@ -1742,6 +1742,7 @@ pub fn pump_timers(
 /// `on-timeout`) needs a purpose-built fixture component and is recorded
 /// in P7-residual as the next slice's work — do not read this test as
 /// covering it.
+#[cfg(test)]
 mod timer_e2e {
     use super::*;
     use anyhow::Result;
