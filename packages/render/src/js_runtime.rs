@@ -35419,4 +35419,86 @@ mod p6_timer_tests {
             "the rAF timeline must advance across frames (got {t0} -> {t1}); a per-call origin rewinds it"
         );
     }
+    /// P5 验收补测：JS 侧 `fetch` 全局的面貌。宿主能力门控（P5 deny-by-default）
+    /// 与此正交——这里钉的是**页面脚本面**：js feature 开启时 `typeof fetch` 必须是
+    /// function 且调用返回 thenable（有 then / catch）。未钉则未来删 stub 时无人知晓。
+    mod js_fetch_surface_tests {
+        use super::JsRuntime;
+        use blitz_dom::DocumentConfig;
+        use blitz_html::HtmlDocument;
+
+        fn fixture() -> HtmlDocument {
+            HtmlDocument::from_html(
+                r#"<html><body><div id="out">i</div></body></html>"#,
+                DocumentConfig::default(),
+            )
+        }
+
+        fn eval(doc: &mut HtmlDocument, script: &str) -> String {
+            let mut rt = JsRuntime::new();
+            rt.bind_and_run(doc, script);
+            let val = rt
+                .ctx
+                .global_object()
+                .get(boa_engine::js_string!("__result"), &mut rt.ctx)
+                .ok()
+                .map(|v| {
+                    v.to_string(&mut rt.ctx)
+                        .ok()
+                        .map(|s| s.to_std_string_escaped())
+                })
+                .flatten()
+                .unwrap_or_default();
+            val
+        }
+
+        /// `typeof fetch === 'function'`——js feature 的页面脚本面必须有 fetch
+        /// （宿主能力门控决定它**能不能真的联网**，是另一层）。
+        #[test]
+        fn fetch_is_a_function_on_the_page_script_surface() {
+            let mut doc = fixture();
+            let out = eval(&mut doc, "window.__result = typeof fetch;");
+            assert_eq!(
+                out, "function",
+                "js feature must expose fetch to page scripts"
+            );
+        }
+
+        /// `fetch()` 返回 thenable（有 then / catch）——调用侧契约。
+        #[test]
+        fn fetch_returns_a_thenable() {
+            let mut doc = fixture();
+            let out = eval(
+                &mut doc,
+                r#"
+            var t = fetch('https://example.invalid/x');
+            window.__result = 'then=' + (typeof t.then) + ' catch=' + (typeof t.catch);
+            "#,
+            );
+            assert_eq!(out, "then=function catch=function");
+        }
+
+        /// 实测：stub thenable 的 then **同步立即**用占位响应调用回调（响应体
+        /// 是假引用，非真实网络结果）。这是**如实钉住现状**——js 面的 fetch 只到
+        /// 「调用返回 thenable、回调可挂」这一步，真实网络结果需要宿主
+        /// NetProvider（P5 残余，未实现）。此测试防止未来有人误以为本面能联网。
+        #[test]
+        fn the_then_callback_runs_synchronously_with_a_placeholder_response() {
+            let mut doc = fixture();
+            let out = eval(
+                &mut doc,
+                r#"
+            window.__ran = false;
+            fetch('https://example.invalid/x').then(function () {
+                window.__ran = true;
+            });
+            window.__result = String(window.__ran);
+            "#,
+            );
+            assert_eq!(
+                out, "true",
+                "measured: the stub then calls back synchronously with a placeholder (as-of-today truth)"
+            );
+        }
+    }
 }
