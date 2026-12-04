@@ -1936,11 +1936,19 @@ mod guest_timer_e2e {
             .expect("the fixture exports run");
         run_func.call(&mut store, ()).expect("run must succeed");
 
-        // 2) The guest's set-timeout must have queued a timer.
+        // 2) The guest's set-timeout must have queued a timer carrying the
+        //    callback id the guest chose (42). This is the round-trip
+        //    discriminator: a hostcall that dropped the id (the old
+        //    `Ok((0,))` stub) or corrupted it fails here.
         assert_eq!(
             store.data().timers.len(),
             1,
             "the guest's set-timeout must reach the host queue"
+        );
+        assert_eq!(
+            store.data().timers[0].callback_id,
+            42,
+            "the queued callback id must round-trip the guest's choice"
         );
 
         // 3) The pump fires it → `on-timeout(42)` → the component flips
