@@ -14825,12 +14825,19 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                             // property here would clobber the accessor AND never reach a
                             // created element (these closures read this._element, which
                             // created handles do not carry).
-                            let _ = o.set(
-                                boa_engine::js_string!("className"),
-                                JsValue::from(boa_engine::js_string!(new_cn)),
-                                false,
-                                ctx,
-                            );
+                            let _ = o
+                                .get(boa_engine::js_string!("_element"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_object())
+                                .map(|el| {
+                                    let _ = el.set(
+                                        boa_engine::js_string!("className"),
+                                        JsValue::from(boa_engine::js_string!(new_cn)),
+                                        false,
+                                        ctx,
+                                    );
+                                });
+
                             return Ok(JsValue::from(true));
                         }
                     }
@@ -15301,12 +15308,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     // property here would clobber the accessor AND never reach a
                     // created element (these closures read this._element, which
                     // created handles do not carry).
-                    let _ = o.set(
-                        boa_engine::js_string!("className"),
-                        JsValue::from(boa_engine::js_string!(nc)),
-                        false,
-                        ctx,
-                    );
+                    let _ = o
+                        .get(boa_engine::js_string!("_element"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_object())
+                        .map(|el| {
+                            let _ = el.set(
+                                boa_engine::js_string!("className"),
+                                JsValue::from(boa_engine::js_string!(nc)),
+                                false,
+                                ctx,
+                            );
+                        });
                 }
                 Ok(JsValue::undefined())
             });
@@ -15356,12 +15369,18 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     // property here would clobber the accessor AND never reach a
                     // created element (these closures read this._element, which
                     // created handles do not carry).
-                    let _ = o.set(
-                        boa_engine::js_string!("className"),
-                        JsValue::from(boa_engine::js_string!(nc)),
-                        false,
-                        ctx,
-                    );
+                    let _ = o
+                        .get(boa_engine::js_string!("_element"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_object())
+                        .map(|el| {
+                            let _ = el.set(
+                                boa_engine::js_string!("className"),
+                                JsValue::from(boa_engine::js_string!(nc)),
+                                false,
+                                ctx,
+                            );
+                        });
                 }
                 Ok(JsValue::undefined())
             });
@@ -15413,12 +15432,19 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                     // property here would clobber the accessor AND never reach a
                     // created element (these closures read this._element, which
                     // created handles do not carry).
-                    let _ = o.set(
-                        boa_engine::js_string!("className"),
-                        JsValue::from(boa_engine::js_string!(nc)),
-                        false,
-                        ctx,
-                    );
+                    let _ = o
+                        .get(boa_engine::js_string!("_element"), ctx)
+                        .ok()
+                        .and_then(|v| v.as_object())
+                        .map(|el| {
+                            let _ = el.set(
+                                boa_engine::js_string!("className"),
+                                JsValue::from(boa_engine::js_string!(nc)),
+                                false,
+                                ctx,
+                            );
+                        });
+
                     return Ok(JsValue::from(should_add));
                 }
                 Ok(JsValue::from(false))
@@ -15477,12 +15503,19 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
                         // property here would clobber the accessor AND never reach a
                         // created element (these closures read this._element, which
                         // created handles do not carry).
-                        let _ = o.set(
-                            boa_engine::js_string!("className"),
-                            JsValue::from(boa_engine::js_string!(nc)),
-                            false,
-                            ctx,
-                        );
+                        let _ = o
+                            .get(boa_engine::js_string!("_element"), ctx)
+                            .ok()
+                            .and_then(|v| v.as_object())
+                            .map(|el| {
+                                let _ = el.set(
+                                    boa_engine::js_string!("className"),
+                                    JsValue::from(boa_engine::js_string!(nc)),
+                                    false,
+                                    ctx,
+                                );
+                            });
+
                         return Ok(JsValue::from(true));
                     }
                 }
