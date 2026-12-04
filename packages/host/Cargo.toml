@@ -17,8 +17,6 @@ wasmtime = { version = "48", features = ["component-model", "component-model-asy
 toml = "0.9"
 wasmtime-wasi = { version = "48", features = ["default"] }
 
-wat = "1.263"
-
 [dev-dependencies]
 aris-wasm = { path = "../wasm" }
 

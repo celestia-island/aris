@@ -1876,20 +1876,22 @@ mod timer_e2e {
     }
 }
 
-/// The guest-half e2e: a purpose-built WAT component that imports
-/// `platform-helpers.set-timeout` and exports `timer-callbacks.on-timeout`.
-/// Proves the full contract: guest calls `set-timeout(cb, 0)` → host queues
-/// it → `pump_timers` fires → the component's `on-timeout` export runs (and
-/// records that it ran through an exported flag the test reads back).
+/// The guest-half fixture: a purpose-built WAT component that imports the
+/// REAL `platform-helpers.set-timeout` hostcall (bound by the same
+/// generated registration the production host uses) and exports a bare
+/// `on-timeout` (not the full `timer-callbacks` interface). This test
+/// proves the guest → hostcall → host-queue half; the dispatch half
+/// (pump_timers calling the component's export) is invoked by the test
+/// itself, because the dispatch view (`BrowserFull`) needs a full-world
+/// component (see the SCOPE NOTE below).
 #[cfg(all(test, feature = "component-model-async"))]
 mod guest_timer_e2e {
     use super::*;
     use anyhow::Result;
 
-    /// The WAT below is the component-model module form (a core module +
-    /// a canon wrapper would be longer; wasmtime accepts the component
-    /// text directly). It exports `on-timeout` which flips `ran` to 1,
-    /// and imports `set-timeout` + `timer-callbacks.on-timeout`.
+    /// The WAT is a hand-written component: it imports the REAL
+    /// platform-helpers set-timeout hostcall and exports a bare
+    /// `on-timeout` which increments an internal `ran` counter.
     const GUEST_WAT: &str = include_str!("guest_timer.wat");
 
     fn instantiate_guest() -> Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)>
