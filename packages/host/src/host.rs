@@ -468,8 +468,6 @@ pub fn load_component(
     Ok((store, _instance))
 }
 
-/// One-call app startup from a parsed manifest: build the linker for the
-/// manifest's declared capabilities, load the component, return the store.
 /// Read-only access to the live DOM (the app binary renders this).
 pub fn host_dom(store: &wasmtime::Store<HostDomState>) -> &blitz_dom::BaseDocument {
     &store.data().dom.doc
