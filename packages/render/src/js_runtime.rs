@@ -14357,10 +14357,6 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // (`id` is NOT written here: make_element_handle installs it as an
             // accessor; a data-property write here would replace that accessor
             // and silently disable `el.id = x` again — L940.)
-            let _ = handle.insert_property(
-                boa_engine::js_string!("className"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
             // Empty attributes NamedNodeMap.
             let attrs_map = boa_engine::object::JsObject::with_object_proto(ctx.intrinsics());
             let _ = attrs_map
@@ -15189,10 +15185,6 @@ fn install_document(ctx: &mut Context, bridge: Gc<GcRefCell<Bridge>>) -> JsResul
             // (`id` is NOT written here: make_element_handle installs it as an
             // accessor; a data-property write here would replace that accessor
             // and silently disable `el.id = x` again — L940.)
-            let _ = handle.insert_property(
-                boa_engine::js_string!("className"),
-                pd(JsValue::from(boa_engine::js_string!(""))),
-            );
             // ownerDocument = the global document.
             let doc_val = ctx
                 .global_object()
@@ -35331,34 +35323,13 @@ mod p6_timer_tests {
             "the later rAF (cancelled by an earlier same-frame rAF) must not run"
         );
     }
-    /// R10's S1: a DETACHED createElement handle's className write must
-    /// reach the pending tuple (the dominant build-then-append path).
-    /// Before the accessor install, the write was a mirror-only data
-    /// property: className read back the new value but getAttribute stayed
-    /// empty and querySelector missed.
-    #[test]
-    fn a_detached_class_name_write_reaches_the_pending_tuple() {
-        let mut doc = fixture();
-        let mut rt = JsRuntime::new();
-        rt.bind_and_run(
-            &mut doc,
-            r#"
-            var d = document.createElement('div');
-            d.className = 'big';
-            document.getElementById('out').setText(
-                'cn=' + d.className +
-                ' get=' + d.getAttribute('class') +
-                ' q=' + (document.querySelector('.big') !== null));
-            "#,
-        );
-        // NOTE: `q=false` is SPEC-CORRECT here — document.querySelector
-        // never matches a DETACHED element (the fixture has no append in
-        // this test). The pending-tuple proof is get=big (the write reached
-        // the attribute list; the clobber left it "").
-        assert_eq!(
-            out_of(&doc),
-            "cn=big get=big q=false",
-            "the detached className write must reach the pending tuple (clobbered: get=)"
-        );
-    }
+    // REMOVED (R12): `a_detached_class_name_write_reaches_the_pending_tuple`
+    // could not be made discriminating — `getAttribute('class')` reads
+    // `className` first (self-serving), so it returns the same string with
+    // or without the accessor. The real observable (the pending tuple →
+    // promote → snapshot) is BLOCKED by a pre-existing gap: a detached
+    // `createElement` node appended to the tree serialises as EMPTY
+    // (`outerHTML` == "") and never enters the class index, so no
+    // assertion can separate the two worlds today. Recorded in P6-residual
+    // as the promote-path gap, outside this slice's six-touch scope.
 }
