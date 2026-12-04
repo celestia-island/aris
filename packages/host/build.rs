@@ -384,15 +384,17 @@ fn generate_interface_registration(
     // Build-time guard (runs on every build): the window-variant timer
     // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
     // the interface has no rAF pair; the window-side rAF seam is
-    // animation-frame-provider, still a generic stub) MUST map to the real
-    // queue, not the old drop-the-id stubs. A regression fails the build.
-    for name in [
-        "set-timeout",
-        "set-interval",
-        "clear-timeout",
-        "clear-interval",
+    // animation-frame-provider) MUST map to the real queue, not the old
+    // drop-the-id stubs. A regression fails the build.
+    for (name, iface) in [
+        ("set-timeout", "window-or-worker-global-scope"),
+        ("set-interval", "window-or-worker-global-scope"),
+        ("clear-timeout", "window-or-worker-global-scope"),
+        ("clear-interval", "window-or-worker-global-scope"),
+        ("request-animation-frame", "animation-frame-provider"),
+        ("cancel-animation-frame", "animation-frame-provider"),
     ] {
-        let body = platform_helper_body(name, "window-or-worker-global-scope")
+        let body = platform_helper_body(name, iface)
             .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
         assert!(
             body.contains("schedule_timer")
@@ -465,7 +467,10 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
     // NOTE: registering them by hand in a SECOND `linker.instance(...)` call
     // does NOT work — the second definition is silently discarded, so the
     // generated body is the only place this can live.
-    if interface_name == "platform-helpers" || interface_name == "window-or-worker-global-scope" {
+    if matches!(
+        interface_name,
+        "platform-helpers" | "window-or-worker-global-scope" | "animation-frame-provider"
+    ) {
         if let Some(custom) = platform_helper_body(&func.name, interface_name) {
             code.push_str(&format!(
                 "    instance.func_wrap(\n\
@@ -687,17 +692,37 @@ fn sanitize_identifier(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// Real bodies for the timer functions of `platform-helpers` AND
-/// `window-or-worker-global-scope` (the seam this file wires). Returning
-/// `None` means "fall back to the generic stub".
+/// Real bodies for the timer/rAF functions of `platform-helpers`,
+/// `window-or-worker-global-scope` and `animation-frame-provider` (the
+/// seams this file wires). Returning `None` means "fall back to the
+/// generic stub".
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
+    // The animation-frame-provider variants take (self, callback) and
+    // (self, handle) — same host frame queue as the platform-helpers pair.
+    if interface == "animation-frame-provider" {
+        let body = match name {
+            "request-animation-frame" => {
+                "let d = caller.data_mut();\n\
+                 let id = d.next_frame_id;\n\
+                 d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
+                 d.frames.push(crate::host::HostFrame { id, callback_id: _callback });\n\
+                 Ok((id,))"
+            }
+            "cancel-animation-frame" => {
+                "caller.data_mut().frames.retain(|f| f.id != _handle);\n\
+                 Ok(())"
+            }
+            _ => return None,
+        };
+        return Some(body.to_string());
+    }
     // The window-or-worker-global-scope variants take (self, handler,
     // timeout: option<s32>, arguments: list<string>). The set pair returns
     // the host timer id (s32); the clear pair returns nothing — same host
     // queue either way. `_arguments` (WebIDL passthrough) is dropped, and
     // the `self` handle is ignored (single HostDomState / single document).
     // This interface has NO rAF pair — the window-side rAF lives in
-    // `animation-frame-provider` and remains a generic stub (recorded seam).
+    // `animation-frame-provider` (wired in this file too).
     if interface == "window-or-worker-global-scope" {
         let body = match name {
             "set-timeout" => {
