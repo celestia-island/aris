@@ -20583,7 +20583,8 @@ fn make_element_handle(
     // className writes. EXCEPTION (recorded, unfixed): the classList
     // methods inside the createElement / createElementNS closures still
     // write className as a data property and clobber the accessor — see
-    // _reports/aris-positioning-20261130/P6-residual.md.
+    // the workspace-level residual report P6-residual.md under
+    // _reports/aris-positioning-20261130/ (outside this repo tree).
     install_class_name_accessor(&obj, &bridge, ctx);
 
     // innerHTML as plain data property (accessor causes stack overflow).
