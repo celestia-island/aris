@@ -567,10 +567,14 @@ mod depth_guard_funnel_tests {
              (post-parse re-vet); without it the process aborts in resolve()"
         );
     }
-    /// R17's S3: the dual-drain wiring — a tick that has BOTH a due timer and
-    /// a pending rAF must run BOTH. The bug this pins: `poll_timers() ||
-    /// fire_raf()` short-circuits, so the rAF never runs whenever a timer is
-    /// due (the queue then starves unbounded).
+    /// R17's S3: a WEAK guard for the dual-drain wiring — it proves the rAF
+    /// drain runs in a tick sequence that also has a recurring timer, but
+    /// NOT that both drains run in the SAME tick: measured, the rAF fires on
+    /// tick 1 while the interval is not yet due, so reverting to
+    /// `poll_timers() || fire_raf()` still passes. A discriminating form
+    /// needs a timer that is guaranteed due on the tick the rAF is queued
+    /// (a same-tick ordering control the EngineDocument harness does not
+    /// yet expose). Recorded rather than claimed as a pin.
     #[test]
     fn a_tick_runs_both_the_timer_and_the_raf_drain() {
         let html = r#"<html><body><div id="out">i</div>
