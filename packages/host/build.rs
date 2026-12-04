@@ -381,9 +381,11 @@ fn generate_interface_registration(
         code.push_str("}\n\n");
     }
 
-    // Build-time guard (runs on every build): the six window-variant timer
-    // bodies MUST map to the real queue (schedule_timer / frames.retain),
-    // not the old drop-the-id stubs. A regression fails the build itself.
+    // Build-time guard (runs on every build): the window-variant timer
+    // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
+    // the interface has no rAF pair; the window-side rAF seam is
+    // animation-frame-provider, still a generic stub) MUST map to the real
+    // queue, not the old drop-the-id stubs. A regression fails the build.
     for name in [
         "set-timeout",
         "set-interval",
@@ -687,7 +689,6 @@ fn sanitize_identifier(name: &str) -> String {
 
 /// Real bodies for the `platform-helpers` timer functions. Returning `None`
 /// means "fall back to the generic stub".
-
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The window-or-worker-global-scope variants take (self, handler,
     // timeout: option<s32>, arguments: list<string>) and return nothing —
