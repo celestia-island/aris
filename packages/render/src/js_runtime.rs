@@ -1525,7 +1525,6 @@ impl JsRuntime {
             .into_iter()
             .filter(|(_name, id)| !self.cleared_raf_ids.contains(id))
             .collect();
-        let started = std::time::Instant::now();
         let mut ran = false;
         for (name, id) in queue {
             // Dispatch-time cancel re-check: an earlier rAF (or a timer it
@@ -1541,7 +1540,12 @@ impl JsRuntime {
                 && let Some(func) = v.as_object()
                 && func.is_callable()
             {
-                let ts = started.elapsed().as_secs_f64() * 1000.0;
+                // SAME origin as `performance.now()` (process-scoped): a
+                // per-call Instant made every frame ~0 and rewound the clock.
+                let ts = PERF_ORIGIN
+                    .get()
+                    .map(|o| o.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
                 let _ = func.call(&JsValue::undefined(), &[JsValue::from(ts)], &mut self.ctx);
                 ran = true;
             }
@@ -5618,6 +5622,10 @@ fn install_event_api(ctx: &mut Context) {
 /// Install DOM-level globals: DOMException, document.implementation,
 /// document.createTextNode, document.createComment, document.createDocumentFragment,
 /// instanceof constructors, Range, and other DOM infrastructure.
+/// The process-scoped monotonic origin shared by `performance.now()` and
+/// the rAF callback timestamps (one timeline, never rewinds).
+static PERF_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn install_dom_globals(ctx: &mut Context) {
     fn pd(val: JsValue) -> boa_engine::property::PropertyDescriptor {
         boa_engine::property::PropertyDescriptor::builder()
@@ -11133,7 +11141,6 @@ fn install_dom_globals(ctx: &mut Context) {
     // P6 point 4: `performance.now()` is a real monotonic clock reading in
     // milliseconds, process-scoped (OnceLock origin — a second bind does not
     // rewind the clock). No 100 µs clamping: single-origin pages only.
-    static PERF_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let perf_origin = *PERF_ORIGIN.get_or_init(std::time::Instant::now);
     let _ = perf_obj.insert_property(
         boa_engine::js_string!("now"),

@@ -1939,11 +1939,16 @@ impl ApplicationHandler for App {
             let tab = self.tabs.get_mut(self.active);
             if let Some(tab) = tab
                 && let (Some(rt), Some(doc)) = (tab.js.as_mut(), tab.doc.as_mut())
-                && (rt.poll_timers(doc) || rt.fire_raf(doc))
             {
-                tab.needs_rerender = true;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                // Both MUST run each tick: `||` would short-circuit past
+                // fire_raf whenever a timer is due, starving the rAF queue.
+                let timers = rt.poll_timers(doc);
+                let raf = rt.fire_raf(doc);
+                if timers || raf {
+                    tab.needs_rerender = true;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
         }

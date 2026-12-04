@@ -301,11 +301,15 @@ impl EngineDocument {
         self.doc.handle_messages();
         #[cfg(feature = "js")]
         {
-            if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc)
-                && (rt.poll_timers(doc) || rt.fire_raf(doc))
-            {
-                self.needs_redraw = true;
-                return true;
+            if let (Some(rt), doc) = (self.js.as_mut(), &mut self.doc) {
+                // Both MUST run each tick: `||` would short-circuit past
+                // fire_raf whenever a timer is due, starving the rAF queue.
+                let timers = rt.poll_timers(doc);
+                let raf = rt.fire_raf(doc);
+                if timers || raf {
+                    self.needs_redraw = true;
+                    return true;
+                }
             }
         }
         false
