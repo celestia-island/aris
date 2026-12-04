@@ -35323,13 +35323,31 @@ mod p6_timer_tests {
             "the later rAF (cancelled by an earlier same-frame rAF) must not run"
         );
     }
-    // REMOVED (R12): `a_detached_class_name_write_reaches_the_pending_tuple`
-    // could not be made discriminating — `getAttribute('class')` reads
-    // `className` first (self-serving), so it returns the same string with
-    // or without the accessor. The real observable (the pending tuple →
-    // promote → snapshot) is BLOCKED by a pre-existing gap: a detached
-    // `createElement` node appended to the tree serialises as EMPTY
-    // (`outerHTML` == "") and never enters the class index, so no
-    // assertion can separate the two worlds today. Recorded in P6-residual
-    // as the promote-path gap, outside this slice's six-touch scope.
+    /// R10's S1, discriminating form: the className ACCESSOR must be live on
+    /// a pending `createElement` handle. The observation is the property
+    /// DESCRIPTOR — a getter function means the accessor is installed; a
+    /// data property means the mirror-only clobber is back. (`getAttribute`
+    /// cannot discriminate: it reads `className` first, self-serving.)
+    #[test]
+    fn a_pending_handle_has_the_class_name_accessor() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            var d = document.createElement('div');
+            d.className = 'big';
+            var desc = Object.getOwnPropertyDescriptor(d, 'className');
+            document.getElementById('out').setText(
+                'getter=' + (typeof desc.get) +
+                ' setter=' + (typeof desc.set) +
+                ' cn=' + d.className);
+            "#,
+        );
+        assert_eq!(
+            out_of(&doc),
+            "getter=function setter=function cn=big",
+            "the className accessor must be live on a pending createElement handle (a data property is the clobber)"
+        );
+    }
 }
