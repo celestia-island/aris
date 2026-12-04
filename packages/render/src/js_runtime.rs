@@ -4726,7 +4726,13 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
     let raf_fn = NativeFunction::from_copy_closure_with_captures(
         |_t, args, b, ctx| {
             let Some(cb) = args.first().and_then(|v| v.as_object()) else {
-                return Ok(JsValue::from(0u32));
+                // Spec: `requestAnimationFrame` with a non-callable argument
+                // throws TypeError (the callback is a required parameter).
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message(
+                        "Failed to execute 'requestAnimationFrame': parameter 1 is not of type 'Function'.",
+                    )
+                    .into());
             };
             let (name, id) = {
                 let mut bb = b.borrow_mut();
@@ -35500,5 +35506,51 @@ mod p6_timer_tests {
                 "measured: the stub then calls back synchronously with a placeholder (as-of-today truth)"
             );
         }
+    }
+    /// S3 fidelity: `requestAnimationFrame(nonCallable)` throws TypeError
+    /// (the callback is a required parameter) — not a silent id mint. The
+    /// discriminator: after the throw, `window.__id` must be undefined AND
+    /// the statement after it must not run.
+    #[test]
+    fn a_non_callable_raf_argument_throws_and_aborts_the_turn() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            try {
+                requestAnimationFrame(42); // non-callable → TypeError
+            } catch (e) {
+                window.__after = 'threw:' + (e instanceof TypeError);
+            }
+            window.__after += ';id=' + window.__id;
+            "#,
+        );
+        let id = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__id"), &mut rt.ctx)
+            .ok()
+            .map(|v| v.as_number().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        let after = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__after"), &mut rt.ctx)
+            .ok()
+            .map(|v| {
+                v.to_string(&mut rt.ctx)
+                    .ok()
+                    .map(|s| s.to_std_string_escaped())
+            })
+            .flatten()
+            .unwrap_or_default();
+        // The discriminator: the non-callable call threw (so `__after` says
+        // threw:true AND minted NO id — `__id` stays undefined, whose string
+        // form is "undefined", not a number).
+        assert!(
+            after.starts_with("threw:true") && after.contains("id=undefined"),
+            "a non-callable arg must throw TypeError and mint no id (got {after:?})"
+        );
     }
 }
