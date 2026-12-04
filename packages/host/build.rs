@@ -381,6 +381,32 @@ fn generate_interface_registration(
         code.push_str("}\n\n");
     }
 
+    // Build-time guard (runs on every build): the window-variant timer
+    // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
+    // the interface has no rAF pair; the window-side rAF seam is
+    // animation-frame-provider, still a generic stub) MUST map to the real
+    // queue, not the old drop-the-id stubs. A regression fails the build.
+    for name in [
+        "set-timeout",
+        "set-interval",
+        "clear-timeout",
+        "clear-interval",
+    ] {
+        let body = platform_helper_body(name, "window-or-worker-global-scope")
+            .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
+        assert!(
+            body.contains("schedule_timer")
+                || body.contains("frames.retain")
+                || body.contains("timers.retain")
+                || body.contains("frames.push"),
+            "build.rs: {name}'s window body must drive the host queue"
+        );
+        assert!(
+            !body.contains("Ok((0,))"),
+            "build.rs: {name}'s window body must not be the old drop-the-id stub"
+        );
+    }
+
     code
 }
 
@@ -439,8 +465,8 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
     // NOTE: registering them by hand in a SECOND `linker.instance(...)` call
     // does NOT work — the second definition is silently discarded, so the
     // generated body is the only place this can live.
-    if interface_name == "platform-helpers" {
-        if let Some(custom) = platform_helper_body(&func.name) {
+    if interface_name == "platform-helpers" || interface_name == "window-or-worker-global-scope" {
+        if let Some(custom) = platform_helper_body(&func.name, interface_name) {
             code.push_str(&format!(
                 "    instance.func_wrap(\n\
                   \"{}\",\n\
@@ -661,9 +687,39 @@ fn sanitize_identifier(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// Real bodies for the `platform-helpers` timer functions. Returning `None`
-/// means "fall back to the generic stub".
-fn platform_helper_body(name: &str) -> Option<String> {
+/// Real bodies for the timer functions of `platform-helpers` AND
+/// `window-or-worker-global-scope` (the seam this file wires). Returning
+/// `None` means "fall back to the generic stub".
+fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
+    // The window-or-worker-global-scope variants take (self, handler,
+    // timeout: option<s32>, arguments: list<string>). The set pair returns
+    // the host timer id (s32); the clear pair returns nothing — same host
+    // queue either way. `_arguments` (WebIDL passthrough) is dropped, and
+    // the `self` handle is ignored (single HostDomState / single document).
+    // This interface has NO rAF pair — the window-side rAF lives in
+    // `animation-frame-provider` and remains a generic stub (recorded seam).
+    if interface == "window-or-worker-global-scope" {
+        let body = match name {
+            "set-timeout" => {
+                "let ms = _timeout.unwrap_or(0).max(0);\n\
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None),))"
+            }
+            "set-interval" => {
+                "let ms = _timeout.unwrap_or(0).max(0);\n\
+                 let every = Some(std::time::Duration::from_millis(ms as u64));\n\
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every),))"
+            }
+            "clear-timeout" | "clear-interval" => {
+                "if let Some(id) = _id {\n\
+                     caller.data_mut().timers.retain(|t| t.id != id);\n\
+                 }\n\
+                 Ok(())"
+            }
+
+            _ => return None,
+        };
+        return Some(body.to_string());
+    }
     let body = match name {
         "set-timeout" => {
             "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None),))"
