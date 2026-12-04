@@ -380,9 +380,21 @@ pub struct HostFrame {
     pub requested_at: std::time::Instant,
 }
 
+/// The host's frame timeline origin. One process-lifetime instant, so every
+/// `on-frame` timestamp is ms since the SAME origin and therefore
+/// non-decreasing across pumps (the spec's DOMHighResTimeStamp shape). A
+/// per-document navigation start is not tracked yet (recorded in the host's
+/// residual); this is the honest stand-in.
+static FRAME_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn frame_origin() -> std::time::Instant {
+    *FRAME_ORIGIN.get_or_init(std::time::Instant::now)
+}
+
 impl HostFrame {
+    /// DOMHighResTimeStamp-style milliseconds since the process frame origin.
     fn timestamp_ms(&self) -> f64 {
-        self.requested_at.elapsed().as_secs_f64() * 1000.0
+        frame_origin().elapsed().as_secs_f64() * 1000.0
     }
 }
 
@@ -1652,26 +1664,10 @@ pub fn pump_timers(
     instance: &wasmtime::component::Instance,
 ) -> anyhow::Result<usize> {
     let mut fired = 0usize;
-    let now = std::time::Instant::now();
-    // Intervals reschedule relative to the pump entry (a slow pump does not
-    // queue up a burst of catch-up fires).
-    {
-        let data = store.data_mut();
-        let mut reschedule = Vec::new();
-        data.timers.retain(|t| {
-            if t.fire_at > now {
-                return true;
-            }
-            if let Some(every) = t.every {
-                reschedule.push(HostTimer {
-                    fire_at: now + every,
-                    ..*t
-                });
-            }
-            false
-        });
-        data.timers.extend(reschedule);
-    }
+    // NO entry pre-pass: an earlier revision drained the due set here first,
+    // which left the loop below with nothing to find — the pump fired ZERO
+    // timers forever. The drain loop owns the due-set membership; rescheduling
+    // happens per fire (see the interval branch).
 
     // Drain ONE AT A TIME (the crate's own pump contract, `pump_events`):
     // pop → release the borrow → guest call → repeat. A callback that
@@ -1773,6 +1769,44 @@ mod timer_e2e {
             }
         }
         Ok((store, instance))
+    }
+
+    /// THE discriminating test: a queued due timer MUST fire. The previous
+    /// revision had an entry pre-pass that dropped every due timer before the
+    /// drain loop, so the pump fired ZERO — and the old test asserted
+    /// `fired == 0`, i.e. it pinned the bug. This one asserts a non-zero
+    /// fire over a live component instance.
+    #[test]
+    fn a_queued_due_timer_fires() {
+        let (mut store, _instance) = instantiate().unwrap();
+        // Queue a timer host-side (same path the guest's set-timeout takes).
+        schedule_timer(store.data_mut(), 0, 0, None);
+        assert_eq!(store.data().timers.len(), 1, "the timer must be queued");
+        let fired = pump_timers(&mut store, &_instance).unwrap();
+        assert_eq!(fired, 1, "a due timer must fire exactly once");
+        assert!(
+            store.data().timers.is_empty(),
+            "a one-shot must leave the queue after firing"
+        );
+    }
+
+    /// An interval must fire AND reschedule (it stays queued).
+    #[test]
+    fn an_interval_fires_and_reschedules() {
+        let (mut store, _instance) = instantiate().unwrap();
+        schedule_timer(
+            store.data_mut(),
+            0,
+            0,
+            Some(std::time::Duration::from_millis(50)),
+        );
+        let fired = pump_timers(&mut store, &_instance).unwrap();
+        assert_eq!(fired, 1, "the interval must fire once");
+        assert_eq!(
+            store.data().timers.len(),
+            1,
+            "an interval stays queued for the next pump"
+        );
     }
 
     #[test]
