@@ -20577,10 +20577,13 @@ fn make_element_handle(
     // handles, the pending tuple for pending handles), never a data
     // property, so populate_props must not reinstall `id` as data.
     install_id_accessor(&obj, &bridge, ctx);
-    // P6 point 5 (R10's S1): the className accessor must be live on EVERY
+    // P6 point 5 (R10's S1): the className accessor must be live on this
     // handle — pending (detached createElement) handles included — or the
     // dominant build-then-append path keeps the mirror-only fake for
-    // className writes.
+    // className writes. EXCEPTION (recorded, unfixed): the classList
+    // methods inside the createElement / createElementNS closures still
+    // write className as a data property and clobber the accessor — see
+    // _reports/aris-positioning-20261130/P6-residual.md.
     install_class_name_accessor(&obj, &bridge, ctx);
 
     // innerHTML as plain data property (accessor causes stack overflow).
