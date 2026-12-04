@@ -472,6 +472,20 @@ pub fn load_component(
 /// manifest's declared capabilities, load the component, return the store.
 /// The engine is built here (a manifest-scoped engine has no reason to
 /// outlive the app); the width/height come from the embedder's viewport.
+/// Read-only access to the live DOM (the app binary renders this).
+pub fn host_dom(
+    store: &wasmtime::Store<HostDomState>,
+) -> &blitz_dom::BaseDocument {
+    &store.data().dom.doc
+}
+
+/// Mutable access to the live DOM (for the render pass).
+pub fn host_dom_mut(
+    store: &mut wasmtime::Store<HostDomState>,
+) -> &mut blitz_dom::BaseDocument {
+    &mut store.data_mut().dom.doc
+}
+
 pub fn start_app_from_manifest(
     wasm_bytes: &[u8],
     manifest: &crate::manifest::AppManifest,
