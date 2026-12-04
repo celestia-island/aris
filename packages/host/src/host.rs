@@ -374,10 +374,6 @@ pub struct HostTimer {
 pub struct HostFrame {
     pub id: u32,
     pub callback_id: u64,
-    /// Request instant — the base for the DOMHighResTimeStamp handed to
-    /// `on-frame` (ms, monotonic). The document's navigation start is not
-    /// tracked yet; recorded in P7-residual.
-    pub requested_at: std::time::Instant,
 }
 
 /// The host's frame timeline origin. One process-lifetime instant, so every
@@ -1719,6 +1715,9 @@ pub fn pump_timers(
                     .map_err(|e| anyhow::anyhow!("on-timeout call failed: {e}"))?;
             }
             fired += 1;
+            if fired >= PUMP_ROUND_CAP {
+                break;
+            }
             continue;
         }
 
@@ -1739,6 +1738,9 @@ pub fn pump_timers(
                 .call_on_frame(&mut *store, f.callback_id, ts)
                 .map_err(|e| anyhow::anyhow!("on-frame call failed: {e}"))?;
             fired += 1;
+            if fired >= PUMP_ROUND_CAP {
+                break;
+            }
             continue;
         }
         break;
