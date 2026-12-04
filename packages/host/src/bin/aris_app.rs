@@ -70,7 +70,9 @@ fn main() -> anyhow::Result<()> {
     let frame = aris_render::render_native_document(doc, &config)?;
     let non_white = frame
         .rgba
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| !(px[0] == 255 && px[1] == 255 && px[2] == 255))
         .count();
     println!(
