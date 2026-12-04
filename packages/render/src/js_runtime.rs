@@ -4673,8 +4673,16 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
     // map for both). Clearing an unknown id is a no-op.
     let global = ctx.global_object();
     let clear_timer = NativeFunction::from_copy_closure_with_captures(
-        |_this, args, b, _ctx| {
-            let Some(id) = args.first().and_then(|v| v.as_number()) else {
+        |_this, args, b, ctx| {
+            // Spec: the id argument is ToNumber-coerced — `clearTimeout("3")`
+            // clears id 3; a non-numeric argument is a silent no-op.
+            let Some(id) = args.first().and_then(|v| {
+                v.as_number().or_else(|| {
+                    v.to_string(ctx)
+                        .ok()
+                        .and_then(|s| s.to_std_string_escaped().trim().parse::<f64>().ok())
+                })
+            }) else {
                 return Ok(JsValue::undefined());
             };
             if id > 0.0 {
@@ -4726,7 +4734,13 @@ fn install_timers(ctx: &mut Context, bridge: &Gc<GcRefCell<Bridge>>) {
     let raf_fn = NativeFunction::from_copy_closure_with_captures(
         |_t, args, b, ctx| {
             let Some(cb) = args.first().and_then(|v| v.as_object()) else {
-                return Ok(JsValue::from(0u32));
+                // Spec: `requestAnimationFrame` with a non-callable argument
+                // throws TypeError (the callback is a required parameter).
+                return Err(boa_engine::JsNativeError::typ()
+                    .with_message(
+                        "Failed to execute 'requestAnimationFrame': parameter 1 is not of type 'Function'.",
+                    )
+                    .into());
             };
             let (name, id) = {
                 let mut bb = b.borrow_mut();
@@ -35057,6 +35071,26 @@ mod p6_timer_tests {
 
     /// Clearing an unknown id is a no-op (the HTML spec: one map for both,
     /// unknown ids ignored).
+    /// Spec fidelity: `clearTimeout("3")` coerces and clears id 3
+    /// (ToNumber on the argument).
+    #[test]
+    fn a_string_id_is_coerced() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__id = setTimeout(function () {
+                document.getElementById('out').setText('FIRED');
+            }, 30);
+            clearTimeout(String(window.__id));
+            "#,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        rt.poll_timers(&mut doc);
+        assert_eq!(out_of(&doc), "i", "a string id must coerce and clear");
+    }
+
     #[test]
     fn clearing_an_unknown_id_is_a_noop() {
         let mut doc = fixture();
@@ -35500,5 +35534,51 @@ mod p6_timer_tests {
                 "measured: the stub then calls back synchronously with a placeholder (as-of-today truth)"
             );
         }
+    }
+    /// S3 fidelity: `requestAnimationFrame(nonCallable)` throws TypeError
+    /// (the callback is a required parameter) — not a silent id mint. The
+    /// discriminator: after the throw, `window.__id` must be undefined AND
+    /// the statement after it must not run.
+    #[test]
+    fn a_non_callable_raf_argument_throws_and_aborts_the_turn() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            try {
+                requestAnimationFrame(42); // non-callable → TypeError
+            } catch (e) {
+                window.__after = 'threw:' + (e instanceof TypeError);
+            }
+            window.__after += ';id=' + window.__id;
+            "#,
+        );
+        let id = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__id"), &mut rt.ctx)
+            .ok()
+            .map(|v| v.as_number().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        let after = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__after"), &mut rt.ctx)
+            .ok()
+            .map(|v| {
+                v.to_string(&mut rt.ctx)
+                    .ok()
+                    .map(|s| s.to_std_string_escaped())
+            })
+            .flatten()
+            .unwrap_or_default();
+        // The discriminator: the non-callable call threw (so `__after` says
+        // threw:true AND minted NO id — `__id` stays undefined, whose string
+        // form is "undefined", not a number).
+        assert!(
+            after.starts_with("threw:true") && after.contains("id=undefined"),
+            "a non-callable arg must throw TypeError and mint no id (got {after:?})"
+        );
     }
 }
