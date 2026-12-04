@@ -1787,6 +1787,34 @@ mod timer_e2e {
         Ok((store, instance))
     }
 
+    /// THE cap test: re-enqueueing work (the rAF idiom) must NOT livelock —
+    /// the pump stops at `PUMP_ROUND_CAP` and returns how many fired, leaving
+    /// the remainder queued. Drives pump_timers with a timer that
+    /// self-reschedules every pump, host-side (the same shape a guest's
+    /// on-frame re-request produces).
+    #[test]
+    fn the_pump_stops_at_the_round_cap() {
+        let (mut store, _instance) = instantiate().unwrap();
+        // A 4ms self-rescheduling interval: every pump finds it due again.
+        schedule_timer(
+            store.data_mut(),
+            0,
+            4,
+            Some(std::time::Duration::from_millis(4)),
+        );
+        // Pre-advance past the first deadline so the pump enters its loop.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let fired = pump_timers(&mut store, &_instance).unwrap();
+        assert_eq!(
+            fired, 1,
+            "a 4ms interval must fire at most ONCE per pump (rescheduled forward — no livelock)"
+        );
+        assert!(
+            !store.data().timers.is_empty(),
+            "the rescheduled interval must remain queued"
+        );
+    }
+
     /// THE discriminating test: a queued due timer MUST fire. The previous
     /// revision had an entry pre-pass that dropped every due timer before the
     /// drain loop, so the pump fired ZERO — and the old test asserted
