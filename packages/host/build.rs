@@ -680,7 +680,11 @@ fn platform_helper_body(name: &str) -> Option<String> {
             "let d = caller.data_mut();\n\
              let id = d.next_frame_id;\n\
              d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-             d.frames.push(crate::host::HostFrame { id, callback_id: _callback_id });\n\
+             d.frames.push(crate::host::HostFrame {\n\
+                 id,\n\
+                 callback_id: _callback_id,\n\
+                 requested_at: std::time::Instant::now(),\n\
+             });\n\
              Ok((id,))"
         }
         "cancel-animation-frame" => {
