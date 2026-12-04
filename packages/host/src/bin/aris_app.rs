@@ -16,7 +16,10 @@ fn main() -> anyhow::Result<()> {
     let app_dir = args
         .next()
         .context("usage: aris_app <app-dir> <out.rgba> [width] [height]")?;
-    let out_path: PathBuf = args.next().map(PathBuf::from).context("missing <out.rgba>")?;
+    let out_path: PathBuf = args
+        .next()
+        .map(PathBuf::from)
+        .context("missing <out.rgba>")?;
     let width: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1200);
     let height: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(900);
 
@@ -43,8 +46,8 @@ fn main() -> anyhow::Result<()> {
     );
 
     let entry_path = Path::new(&app_dir).join(&manifest.entry);
-    let wasm = std::fs::read(&entry_path)
-        .with_context(|| format!("reading {}", entry_path.display()))?;
+    let wasm =
+        std::fs::read(&entry_path).with_context(|| format!("reading {}", entry_path.display()))?;
 
     let (mut store, instance, _linker) =
         aris_host::start_app_from_manifest(&wasm, &manifest, width as i32, height as i32)?;
@@ -58,7 +61,11 @@ fn main() -> anyhow::Result<()> {
     println!("[aris-app] lifecycle::start complete");
 
     // Render the resulting DOM through the native funnel.
-    let config = aris_render::RenderConfig { width, height, scale: 1.0 };
+    let config = aris_render::RenderConfig {
+        width,
+        height,
+        scale: 1.0,
+    };
     let doc = aris_host::host_dom_mut(&mut store);
     let frame = aris_render::render_native_document(doc, &config)?;
     let non_white = frame
