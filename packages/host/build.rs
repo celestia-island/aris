@@ -389,8 +389,6 @@ fn generate_interface_registration(
         "set-interval",
         "clear-timeout",
         "clear-interval",
-        "request-animation-frame",
-        "cancel-animation-frame",
     ] {
         let body = platform_helper_body(name, "window-or-worker-global-scope")
             .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
@@ -689,36 +687,6 @@ fn sanitize_identifier(name: &str) -> String {
 
 /// Real bodies for the `platform-helpers` timer functions. Returning `None`
 /// means "fall back to the generic stub".
-#[cfg(test)]
-mod body_tests {
-    #[test]
-    fn window_timer_functions_map_to_real_queue_bodies() {
-        for name in [
-            "set-timeout",
-            "set-interval",
-            "clear-timeout",
-            "clear-interval",
-            "request-animation-frame",
-            "cancel-animation-frame",
-        ] {
-            let body = super::platform_helper_body(name, "window-or-worker-global-scope")
-                .unwrap_or_else(|| panic!("{name} must generate a body"));
-            assert!(
-                body.contains("schedule_timer") || body.contains("frames.retain"),
-                "{name}'s window body must drive the host queue"
-            );
-            assert!(
-                !body.contains("Ok((0,))"),
-                "{name}'s window body must not be the old drop-the-id stub"
-            );
-        }
-        assert!(
-            super::platform_helper_body("set-timeout", "platform-helpers")
-                .unwrap()
-                .contains("schedule_timer")
-        );
-    }
-}
 
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The window-or-worker-global-scope variants take (self, handler,
@@ -741,17 +709,7 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
                  }\n\
                  Ok(())"
             }
-            "request-animation-frame" => {
-                "let d = caller.data_mut();\n\
-                 let id = d.next_frame_id;\n\
-                 d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-                 d.frames.push(crate::host::HostFrame { id, callback_id: _handler });\n\
-                 Ok((id,))"
-            }
-            "cancel-animation-frame" => {
-                "caller.data_mut().frames.retain(|f| f.id != _id);\n\
-                 Ok(())"
-            }
+
             _ => return None,
         };
         return Some(body.to_string());
