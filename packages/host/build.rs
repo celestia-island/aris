@@ -690,8 +690,11 @@ fn sanitize_identifier(name: &str) -> String {
 
 fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     // The window-or-worker-global-scope variants take (self, handler,
-    // timeout: option<s32>) and return nothing — same host queue, different
-    // parameter shapes.
+    // timeout: option<s32>, arguments: list<string>) and return nothing —
+    // same host queue; `_arguments` (WebIDL passthrough) is dropped, and the
+    // `self` handle is ignored (single HostDomState / single document).
+    // This interface has NO rAF pair — the window-side rAF lives in
+    // `animation-frame-provider` and remains a generic stub (recorded seam).
     if interface == "window-or-worker-global-scope" {
         let body = match name {
             "set-timeout" => {
