@@ -56,9 +56,12 @@ fn main() -> anyhow::Result<()> {
     {
         let browser = aris_host::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser.tairitsu_browser_full_lifecycle();
-        let _ = lifecycle.call_start(&mut store);
+        match lifecycle.call_start(&mut store) {
+            Ok(Ok(())) => println!("[aris-app] lifecycle::start complete"),
+            Ok(Err(e)) => anyhow::bail!("lifecycle::start rejected: {e}"),
+            Err(e) => return Err(e.into()),
+        }
     }
-    println!("[aris-app] lifecycle::start complete");
 
     // Render the resulting DOM through the native funnel.
     let config = aris_render::RenderConfig {

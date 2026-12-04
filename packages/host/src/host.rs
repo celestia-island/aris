@@ -405,11 +405,11 @@ impl HostDomState {
 // parser/font/metrics providers that are not `Send` — an over-approximation:
 // those providers are created and consumed on the constructing thread and
 // `HostDomState` exposes no accessor that hands a reference out to another
-// thread. Every entry point that exists today (tests only — the crate has
-// no bin targets) creates the store, drives it, and drops it on one thread,
-// so the non-Send fields never actually cross one. This impl asserts that
-// confinement discipline; it is load-bearing and must be revisited if the
-// store ever moves across threads.
+// thread. Every entry point that exists today (the tests AND the
+// `aris_app` binary added in P7 slice 4) creates the store, drives it, and
+// drops it on one thread, so the non-Send fields never actually cross one.
+// This impl asserts that confinement discipline; it is load-bearing and
+// must be revisited if the store ever moves across threads.
 unsafe impl Send for HostDomState {}
 
 impl WasiView for HostDomState {
@@ -470,8 +470,6 @@ pub fn load_component(
 
 /// One-call app startup from a parsed manifest: build the linker for the
 /// manifest's declared capabilities, load the component, return the store.
-/// The engine is built here (a manifest-scoped engine has no reason to
-/// outlive the app); the width/height come from the embedder's viewport.
 /// Read-only access to the live DOM (the app binary renders this).
 pub fn host_dom(store: &wasmtime::Store<HostDomState>) -> &blitz_dom::BaseDocument {
     &store.data().dom.doc
@@ -482,6 +480,9 @@ pub fn host_dom_mut(store: &mut wasmtime::Store<HostDomState>) -> &mut blitz_dom
     &mut store.data_mut().dom.doc
 }
 
+/// One-call app startup from a parsed manifest: build the engine, the linker
+/// for the manifest's declared capabilities, and the component instance. The
+/// width/height come from the embedder's viewport.
 pub fn start_app_from_manifest(
     wasm_bytes: &[u8],
     manifest: &crate::manifest::AppManifest,
