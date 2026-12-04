@@ -35361,4 +35361,62 @@ mod p6_timer_tests {
             "the className accessor must be live on a pending createElement handle (a data property is the clobber)"
         );
     }
+    /// R17's S2: the rAF timestamp must be on the PROCESS timeline — two
+    /// frames separated by a sleep must ADVANCE by roughly that sleep, not
+    /// restart at ~0. (The old per-call origin rewound the clock; the
+    /// `ts > 0` assertion could not see it.)
+    #[test]
+    fn raf_timestamps_advance_across_frames_on_one_timeline() {
+        let mut doc = fixture();
+        let mut rt = JsRuntime::new();
+        rt.bind_and_run(
+            &mut doc,
+            r#"
+            window.__ts = [];
+            window.__frame = function () {
+                requestAnimationFrame(function (ts) {
+                    window.__ts.push(ts);
+                });
+            };
+            window.__frame();
+            "#,
+        );
+        rt.harvest_timers_for_test();
+        assert!(rt.fire_raf(&mut doc), "frame 1 must run");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        rt.bind_and_run(&mut doc, "window.__frame();");
+        rt.harvest_timers_for_test();
+        assert!(rt.fire_raf(&mut doc), "frame 2 must run");
+
+        let ts = rt
+            .ctx
+            .global_object()
+            .get(boa_engine::js_string!("__ts"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| o.clone()))
+            .expect("__ts array");
+        let len = ts
+            .get(boa_engine::js_string!("length"), &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0);
+        assert_eq!(len, 2.0, "both frames must record their timestamp");
+        let t0 = ts
+            .get(0, &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(-1.0);
+        let t1 = ts
+            .get(1, &mut rt.ctx)
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(-1.0);
+        assert!(t0 >= 0.0 && t1 >= 0.0, "timestamps must be numbers");
+        // The second frame is 40ms later: the delta must be at least half
+        // that (a per-call origin would give ~0 and fail this).
+        assert!(
+            t1 - t0 >= 20.0,
+            "the rAF timeline must advance across frames (got {t0} -> {t1}); a per-call origin rewinds it"
+        );
+    }
 }
