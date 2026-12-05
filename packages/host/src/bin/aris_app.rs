@@ -49,6 +49,7 @@ fn main() -> anyhow::Result<()> {
     let wasm =
         std::fs::read(&entry_path).with_context(|| format!("reading {}", entry_path.display()))?;
 
+    println!("[aris-app] limits: {:?}", manifest.limits);
     let (mut store, instance, _linker) =
         aris_host::start_app_from_manifest(&wasm, &manifest, width as i32, height as i32)?;
     println!("[aris-app] component instantiated");

@@ -21,6 +21,9 @@ pub struct AppManifest {
     pub capabilities: BTreeSet<String>,
     /// Optional icon path.
     pub icon: Option<String>,
+    /// Execution bounds: the defaults, overridden key by key by an optional
+    /// `[limits]` table.
+    pub limits: crate::limits::Limits,
 }
 
 /// Capability names this host understands.
@@ -69,12 +72,16 @@ impl AppManifest {
                 capabilities.insert(name.to_string());
             }
         }
+        // Every limit in the table overrides one default; an absent table
+        // leaves all of them. A bad key fails naming it.
+        let limits = crate::limits::Limits::from_manifest(&value)?.unwrap_or_default();
         Ok(Self {
             name,
             version,
             entry,
             capabilities,
             icon,
+            limits,
         })
     }
 

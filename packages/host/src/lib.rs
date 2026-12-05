@@ -22,5 +22,10 @@ pub mod bindings {
     });
 }
 
+pub mod limits;
 pub mod manifest;
 pub use host::{host_dom, host_dom_mut, start_app_from_manifest};
+pub use limits::Limits;
+
+#[cfg(test)]
+mod limits_tests;
