@@ -345,7 +345,8 @@ pub struct HostDomState {
     pub dom: HostDom,
     /// The declared capability set this host serves (P5).
     pub capabilities: Capabilities,
-    /// The store-level limiter wasmtime consults on every memory growth.
+    /// The store-level limiter wasmtime consults on every memory growth and,
+    /// at instantiation, for every memory, table and instance it creates.
     /// Built from the bounds the state was created under. `Limits::apply_to`
     /// hands this object to the store; until it does, a store built from
     /// this state has no growth limit.

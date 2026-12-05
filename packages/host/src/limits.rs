@@ -6,17 +6,21 @@
 //!
 //! In scope: CPU (fuel), the size of one linear memory, how many linear
 //! memories a store may hold, and how large a component the host will even
-//! compile. Out of scope here: wall-clock timeouts (epoch interruption plus
-//! a ticker thread), and table / instance counts: `StoreLimits` answers
-//! those too, but with wasmtime's own numbers, which nothing here sets.
+//! compile — all four settable from `app.toml` within a ceiling — plus
+//! three fixed bounds a manifest does not set: how many tables and core
+//! instances a store may hold and how large a table may be. wasmtime
+//! leaves table size unbounded by default; these carry the SSR path's
+//! numbers. Out of scope here: wall-clock timeouts (epoch interruption
+//! plus a ticker thread).
 //!
 //! `app.toml` may set a bound anywhere between one and a host-side ceiling —
 //! tighter or looser than the default — but it cannot remove the bound, and
 //! no ceiling is more than a small multiple of its default. The ceilings
-//! are independent: a manifest may hold all of them at once. Memory in all
-//! is 1 GiB (four memories of 256 MiB, which takes raising both knobs),
-//! fuel is a billion units, a component is 32 MiB. An embedder that needs
-//! more than a ceiling constructs `Limits` in Rust.
+//! are independent: a manifest may hold all of them at once. Linear memory
+//! is capped at 1 GiB in all (up to four memories of up to 256 MiB — the
+//! total takes raising both knobs), fuel at a billion units, a component at
+//! 32 MiB. An embedder that needs more than a ceiling constructs `Limits`
+//! in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +73,16 @@ pub const MAX_MEMORIES: usize = MEMORIES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORIES
 /// The most `app.toml` may ask in component size.
 pub const MAX_COMPONENT_BYTES: usize =
     COMPONENT_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_COMPONENT_BYTES;
+
+/// Tables on one store — the SSR path's number, not settable from a manifest.
+pub const MAX_TABLES: usize = 8;
+/// Elements in one table — the SSR path's number, not settable from a
+/// manifest. wasmtime leaves this unbounded by default.
+pub const MAX_TABLE_ELEMENTS: usize = 10_000;
+/// Core instances on one store — the SSR path's number, not settable from a
+/// manifest. The instance count is also what bounds globals, which wasmtime
+/// meters nowhere else.
+pub const MAX_INSTANCES: usize = 32;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -130,11 +144,15 @@ impl Limits {
     }
 
     /// Build the store-level limiter wasmtime will consult on every memory
-    /// growth once `apply_to` installs it.
+    /// growth once `apply_to` installs it: the manifest-settable memory
+    /// bounds, plus the fixed table and instance bounds.
     pub(crate) fn store_limits(&self) -> wasmtime::StoreLimits {
         wasmtime::StoreLimitsBuilder::new()
             .memory_size(self.max_memory_bytes)
             .memories(self.max_memories)
+            .tables(MAX_TABLES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .instances(MAX_INSTANCES)
             .build()
     }
 

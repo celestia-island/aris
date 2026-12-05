@@ -35,6 +35,58 @@ const GUEST_WAT: &str = r#"
 )
 "#;
 
+/// A component whose one empty core module is instantiated `count` times.
+fn instances_wat(count: usize) -> String {
+    let mut wat = String::from("(component (core module $m)\n");
+    for i in 0..count {
+        wat.push_str(&format!("  (core instance $i{i} (instantiate $m))\n"));
+    }
+    wat.push(')');
+    wat
+}
+
+/// A component whose core module declares one table of `elements` funcrefs.
+fn table_wat(elements: usize) -> String {
+    format!(
+        "(component (core module $m (table {elements} funcref)) (core instance $i (instantiate $m)))"
+    )
+}
+
+/// The store holds at most the SSR path's number of core instances: one more
+/// is refused, and exactly that many instantiates.
+#[test]
+fn a_store_cannot_hold_more_instances_than_the_ssr_path_allows() -> Result<()> {
+    start("", instances_wat(crate::limits::MAX_INSTANCES).as_bytes())?;
+    let err = start(
+        "",
+        instances_wat(crate::limits::MAX_INSTANCES + 1).as_bytes(),
+    )
+    .err()
+    .expect("one instance over the limit must not instantiate");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("instance count"),
+        "must be the instance limit: {msg}"
+    );
+    Ok(())
+}
+
+/// A table may hold at most the SSR path's number of elements; wasmtime
+/// leaves this unbounded by default.
+#[test]
+fn a_table_cannot_exceed_the_element_limit() -> Result<()> {
+    start("", table_wat(crate::limits::MAX_TABLE_ELEMENTS).as_bytes())?;
+    let err = start(
+        "",
+        table_wat(crate::limits::MAX_TABLE_ELEMENTS + 1).as_bytes(),
+    )
+    .err()
+    .expect("a table over the limit must not instantiate");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(msg.contains("table"), "must be the table limit: {msg}");
+    Ok(())
+}
+
 /// A component whose core module declares two linear memories.
 const TWO_MEMORIES_WAT: &str = r#"
 (component
@@ -152,6 +204,36 @@ fn a_second_memory_is_refused_when_only_one_is_allowed() -> Result<()> {
     assert!(
         msg.contains("memory count"),
         "must be the store's memory-count limit, not some other memory error: {msg}"
+    );
+    Ok(())
+}
+
+/// A component whose core module declares three linear memories.
+const THREE_MEMORIES_WAT: &str = r#"
+(component
+  (core module $m (memory 1) (memory 1) (memory 1))
+  (core instance $i (instantiate $m))
+)
+"#;
+
+/// The knob itself, at a value that is not the default: three memories
+/// instantiate under a limit of three and are refused under a limit of two.
+#[test]
+fn the_memory_count_knob_discriminates_away_from_its_default() -> Result<()> {
+    start(
+        "[limits]\nmax_memories = 3\n",
+        THREE_MEMORIES_WAT.as_bytes(),
+    )?;
+    let err = start(
+        "[limits]\nmax_memories = 2\n",
+        THREE_MEMORIES_WAT.as_bytes(),
+    )
+    .err()
+    .expect("three memories under a limit of two must not instantiate");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("memory count"),
+        "must be the memory-count limit: {msg}"
     );
     Ok(())
 }
