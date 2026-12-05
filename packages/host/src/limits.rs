@@ -300,7 +300,12 @@ mod tests {
             format!("[limits]\nfuel = {}\n", MAX_FUEL),
         ] {
             let v: toml::Value = toml::from_str(&text).unwrap();
-            let parsed = Limits::from_manifest(&v).unwrap().unwrap_or_default();
+            // No `unwrap_or_default` here: that would restore the default
+            // budget if the override were dropped, which is exactly the
+            // change this test has to catch.
+            let parsed = Limits::from_manifest(&v)
+                .unwrap()
+                .expect("the table is present");
             assert!(parsed.fuel.is_some(), "{text:?} must leave a budget");
         }
         let absent: toml::Value = toml::from_str("name = \"a\"\n").unwrap();

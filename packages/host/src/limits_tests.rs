@@ -105,7 +105,12 @@ fn a_table_cannot_exceed_the_element_limit() -> Result<()> {
     .err()
     .expect("a table over the limit must not instantiate");
     let msg = format!("{err:#}").to_lowercase();
-    assert!(msg.contains("table"), "must be the table limit: {msg}");
+    // wasmtime's own words for the element bound, not any error that
+    // happens to mention a table (the table-count refusal does).
+    assert!(
+        msg.contains("elements exceeds table limits"),
+        "must be the table-element limit: {msg}"
+    );
     Ok(())
 }
 
