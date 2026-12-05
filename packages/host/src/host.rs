@@ -444,10 +444,10 @@ impl HostDomState {
     }
 
     /// A host state under explicit execution bounds. The growth limiter is
-    /// built here; fuel lives on the store and is applied when the store is
-    /// created (`Limits::apply_to`). A store built from this state by hand
-    /// has the limiter but no fuel until `apply_to` is called on it —
-    /// `load_component` and `start_app_from_manifest` do both.
+    /// built here and parked on the state; it reaches a store, together
+    /// with the fuel, only when `Limits::apply_to` is called on that store.
+    /// A store built from this state by hand therefore has neither until
+    /// then — `load_component` and `start_app_from_manifest` do both.
     pub fn with_limits(
         width: i32,
         height: i32,

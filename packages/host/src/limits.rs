@@ -128,7 +128,8 @@ impl Limits {
         Ok(Some(limits))
     }
 
-    /// The store-level limiter wasmtime consults on every memory growth.
+    /// Build the store-level limiter wasmtime will consult on every memory
+    /// growth once `apply_to` installs it.
     pub(crate) fn store_limits(&self) -> wasmtime::StoreLimits {
         wasmtime::StoreLimitsBuilder::new()
             .memory_size(self.max_memory_bytes)
@@ -140,7 +141,10 @@ impl Limits {
     /// then the fuel. Fuel is refused — naming the number — when the engine
     /// was not configured with `Config::consume_fuel(true)`; a requested
     /// limit is never silently dropped.
-    pub(crate) fn apply_to(
+    ///
+    /// `load_component` calls this for you. It is public for an embedder
+    /// that assembles its own store from a `HostDomState`.
+    pub fn apply_to(
         &self,
         store: &mut wasmtime::Store<crate::host::HostDomState>,
     ) -> anyhow::Result<()> {
@@ -158,7 +162,10 @@ impl Limits {
 
     /// Refuse a component larger than `max_component_bytes`, before any of
     /// it is compiled. The error names both the size and the knob.
-    pub(crate) fn check_component_size(&self, len: usize) -> anyhow::Result<()> {
+    ///
+    /// `load_component` calls this for you. It is public for an embedder
+    /// that assembles its own store from a `HostDomState`.
+    pub fn check_component_size(&self, len: usize) -> anyhow::Result<()> {
         if len > self.max_component_bytes {
             anyhow::bail!(
                 "component is {len} bytes; the limit is {} bytes \
