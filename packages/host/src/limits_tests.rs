@@ -1,0 +1,232 @@
+//! End-to-end execution bounds on the production startup path
+//! (`start_app_from_manifest`): a guest that spins, a guest that grows its
+//! memory, a guest with two memories, and a component that is too big.
+//! Every test but one drives the one-call path the app binary drives; the
+//! exception applies the bounds by hand to an engine built without fuel,
+//! which is the only way to reach that refusal.
+
+use crate::host::{HostDomState, start_app_from_manifest};
+use crate::manifest::AppManifest;
+use anyhow::Result;
+use wasmtime::Store;
+use wasmtime::component::TypedFunc;
+
+/// A minimal component with no world imports. `spin` counts to four billion
+/// — a loop big enough that an unbounded guest takes seconds, not forever,
+/// so a missing fuel limit shows up as a red assertion instead of a hung
+/// test. `grow` grows the module's one memory by N pages and returns what
+/// `memory.grow` returns: the old size in pages, or -1 when refused.
+const GUEST_WAT: &str = r#"
+(component
+  (core module $m
+    (memory 1)
+    (func (export "spin") (local $i i64)
+      (loop $l
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br_if $l (i64.lt_u (local.get $i) (i64.const 4000000000)))))
+    (func (export "grow") (param $pages i32) (result i32)
+      (memory.grow (local.get $pages))))
+  (core instance $i (instantiate $m))
+  (alias core export $i "spin" (core func $spin_cf))
+  (alias core export $i "grow" (core func $grow_cf))
+  (func (export "spin") (canon lift (core func $spin_cf)))
+  (type $grow_ty (func (param "pages" u32) (result u32)))
+  (func (export "grow") (type $grow_ty) (canon lift (core func $grow_cf)))
+)
+"#;
+
+/// A component whose core module declares two linear memories.
+const TWO_MEMORIES_WAT: &str = r#"
+(component
+  (core module $m (memory 1) (memory 1))
+  (core instance $i (instantiate $m))
+)
+"#;
+
+/// Start `wasm` under `limits_toml` (an `[limits]` table, or empty for the
+/// defaults), on the same path `aris_app` takes.
+fn start(
+    limits_toml: &str,
+    wasm: &[u8],
+) -> Result<(Store<HostDomState>, wasmtime::component::Instance)> {
+    let manifest = AppManifest::parse(&format!(
+        "name = \"bounds\"\nversion = \"1\"\nentry = \"app.wasm\"\n{limits_toml}"
+    ))
+    .map_err(anyhow::Error::msg)?;
+    let (store, instance, _linker) = start_app_from_manifest(wasm, &manifest, 320, 240)?;
+    Ok((store, instance))
+}
+
+/// Grow the guest's memory by `pages`; unwrap the one-element result.
+fn grow(
+    store: &mut Store<HostDomState>,
+    grow: &TypedFunc<(u32,), (u32,)>,
+    pages: u32,
+) -> Result<u32> {
+    Ok(grow.call(store, (pages,))?.0)
+}
+
+#[test]
+fn a_spinning_guest_is_stopped_by_fuel() -> Result<()> {
+    let (mut store, instance) = start("", GUEST_WAT.as_bytes())?;
+    let spin = instance.get_typed_func::<(), ()>(&mut store, "spin")?;
+    let err = spin
+        .call(&mut store, ())
+        .expect_err("the default fuel must stop the loop");
+    // wasmtime's own words for an exhausted budget, not merely any error
+    // that happens to mention fuel.
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("all fuel consumed by webassembly"),
+        "expected the out-of-fuel trap, got: {msg}"
+    );
+    assert_eq!(store.get_fuel()?, 0, "the store's fuel is spent");
+    Ok(())
+}
+
+/// The knob is honoured: the store starts with exactly the requested fuel.
+#[test]
+fn the_store_starts_with_the_requested_fuel() -> Result<()> {
+    let (store, _instance) = start("[limits]\nfuel = 12345\n", GUEST_WAT.as_bytes())?;
+    assert_eq!(store.get_fuel()?, 12345);
+    Ok(())
+}
+
+/// 128 KiB is two 64 KiB pages; the guest starts with one.
+#[test]
+fn memory_cannot_grow_past_the_limit() -> Result<()> {
+    let (mut store, instance) = start(
+        "[limits]\nmax_memory_bytes = 131072\n",
+        GUEST_WAT.as_bytes(),
+    )?;
+    let f = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "grow")?;
+    assert_eq!(
+        grow(&mut store, &f, 1)?,
+        1,
+        "a second page fits: old size in pages"
+    );
+    assert_eq!(
+        grow(&mut store, &f, 1)?,
+        u32::MAX,
+        "a third page does not: memory.grow returns -1"
+    );
+    assert_eq!(grow(&mut store, &f, 0)?, 2, "the memory is still two pages");
+    Ok(())
+}
+
+/// The other direction: a limit that allows the third page must not refuse
+/// it — otherwise the test above would pass with a limiter that refuses
+/// everything.
+#[test]
+fn memory_grows_up_to_the_limit() -> Result<()> {
+    let (mut store, instance) = start(
+        "[limits]\nmax_memory_bytes = 196608\n",
+        GUEST_WAT.as_bytes(),
+    )?;
+    let f = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "grow")?;
+    assert_eq!(grow(&mut store, &f, 1)?, 1);
+    assert_eq!(grow(&mut store, &f, 1)?, 2, "a third page fits");
+    assert_eq!(grow(&mut store, &f, 1)?, u32::MAX, "a fourth does not");
+    Ok(())
+}
+
+#[test]
+fn a_second_memory_is_refused_when_only_one_is_allowed() -> Result<()> {
+    // Positive control first: the same component instantiates when two
+    // memories are allowed, so the refusal below is the limit's doing.
+    start("[limits]\nmax_memories = 2\n", TWO_MEMORIES_WAT.as_bytes())?;
+    let err = start("[limits]\nmax_memories = 1\n", TWO_MEMORIES_WAT.as_bytes())
+        .err()
+        .expect("two memories under a limit of one must not instantiate");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("memory count"),
+        "must be the store's memory-count limit, not some other memory error: {msg}"
+    );
+    Ok(())
+}
+
+/// The size check runs before compilation: two hundred bytes that are not a
+/// component at all are refused as too big, not as unparseable. A check
+/// moved after `Component::new` would surface a decode error instead.
+#[test]
+fn an_oversized_non_component_is_refused_as_too_big() -> Result<()> {
+    let err = start("[limits]\nmax_component_bytes = 64\n", &[0xFF; 200])
+        .err()
+        .expect("two hundred bytes under a limit of sixty-four");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("200 bytes") && msg.contains("max_component_bytes"),
+        "the size verdict must come before compilation: {msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_oversized_component_is_refused_before_compilation() -> Result<()> {
+    let err = start("[limits]\nmax_component_bytes = 64\n", GUEST_WAT.as_bytes())
+        .err()
+        .expect("the guest is larger than 64 bytes");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("64 bytes") && msg.contains("max_component_bytes"),
+        "must name the limit and the knob: {msg}"
+    );
+    // And the default admits the same component.
+    start("", GUEST_WAT.as_bytes())?;
+    Ok(())
+}
+
+/// A trapped store keeps its host alive and its fuel spent; a fresh instance
+/// on a fresh store gets a fresh budget.
+#[test]
+fn a_trapped_guest_leaves_the_host_able_to_start_another() -> Result<()> {
+    let (mut first_store, first) = start("", GUEST_WAT.as_bytes())?;
+    let spin = first.get_typed_func::<(), ()>(&mut first_store, "spin")?;
+    assert!(spin.call(&mut first_store, ()).is_err());
+    assert_eq!(first_store.get_fuel()?, 0);
+
+    // `first_store` is still alive here.
+    let (mut store, instance) = start("", GUEST_WAT.as_bytes())?;
+    let f = instance.get_typed_func::<(u32,), (u32,)>(&mut store, "grow")?;
+    assert_eq!(grow(&mut store, &f, 1)?, 1);
+    let left = store.get_fuel()?;
+    assert!(left > 0, "the new store has its own budget");
+    assert!(
+        left < crate::limits::DEFAULT_FUEL,
+        "and has spent some of it"
+    );
+    Ok(())
+}
+
+/// A requested fuel limit is never silently dropped: on an engine that was
+/// not configured to consume fuel, applying the bounds is an error that
+/// names the number. The same bounds apply cleanly to an engine that was.
+#[test]
+fn a_fuel_limit_on_an_engine_without_fuel_is_refused() -> Result<()> {
+    let limits = crate::limits::Limits::default();
+
+    let bare = wasmtime::Engine::default();
+    let host = HostDomState::new(320, 240, crate::host::Capabilities::core_only())?;
+    let mut store = wasmtime::Store::new(&bare, host);
+    let err = limits.apply_to(&mut store).expect_err("fuel was requested");
+    let msg = format!("{err:#}");
+    // The number and the start of the cause are the host's words; the tail
+    // is wasmtime's own, so the host's sentence alone cannot satisfy this.
+    assert!(
+        msg.contains("100000000")
+            && msg.contains("consume fuel")
+            && msg.contains("fuel is not configured"),
+        "must name the number and carry wasmtime's cause: {msg}"
+    );
+
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model(true);
+    config.consume_fuel(true);
+    let fuelled = wasmtime::Engine::new(&config)?;
+    let host = HostDomState::new(320, 240, crate::host::Capabilities::core_only())?;
+    let mut store = wasmtime::Store::new(&fuelled, host);
+    limits.apply_to(&mut store)?;
+    assert_eq!(store.get_fuel()?, crate::limits::DEFAULT_FUEL);
+    Ok(())
+}

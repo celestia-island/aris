@@ -1,0 +1,302 @@
+//! Execution bounds for one component instance — the policy layer over the
+//! mechanisms wasmtime already provides (fuel, `StoreLimits`, a host-side
+//! size check). wasmtime decides *how* a limit is enforced; this module
+//! decides *the numbers* and *where they come from*: `app.toml`'s optional
+//! `[limits]` table, else the defaults below.
+//!
+//! In scope: CPU (fuel), the size of one linear memory, how many linear
+//! memories a store may hold, and how large a component the host will even
+//! compile. Out of scope here: wall-clock timeouts (epoch interruption plus
+//! a ticker thread), and table / instance counts: `StoreLimits` answers
+//! those too, but with wasmtime's own numbers, which nothing here sets.
+//!
+//! `app.toml` may set a bound anywhere between one and a host-side ceiling —
+//! tighter or looser than the default — but it cannot remove the bound, and
+//! no ceiling is more than a small multiple of its default. The most a
+//! manifest can ask for is 1 GiB of linear memory in all (four memories of
+//! 256 MiB, which takes raising both knobs), a tenth of a billion units of
+//! fuel and a 32 MiB component. An embedder that needs more than a ceiling
+//! constructs `Limits` in Rust.
+
+/// Execution bounds for one component instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// WebAssembly fuel the component may burn on its store. `None` turns
+    /// fuel accounting off — a choice for trusted components only, and one
+    /// `app.toml` cannot make (every manifest limit is a positive integer).
+    pub fuel: Option<u64>,
+    /// Maximum size, in bytes, of ONE linear memory.
+    pub max_memory_bytes: usize,
+    /// Maximum number of linear memories on the store.
+    pub max_memories: usize,
+    /// Maximum component size, in bytes, the host will compile.
+    pub max_component_bytes: usize,
+}
+
+/// The SSR path (`aris-wasm`, through `tairitsu-ssr`) bounds a component at
+/// 100 M fuel; the native host starts from the same number. This side is
+/// pinned by `the_defaults_match_the_ssr_path`, so a change here is a
+/// deliberate one. The pin compares against a literal and reads nothing
+/// from the SSR crate: a change there is reconciled by hand.
+pub const DEFAULT_FUEL: u64 = 100_000_000;
+/// 64 MiB per linear memory — the SSR path's per-memory bound.
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+/// Two linear memories per store, as on the SSR path.
+pub const DEFAULT_MAX_MEMORIES: usize = 2;
+/// 8 MiB per component, as on the SSR path.
+pub const DEFAULT_MAX_COMPONENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many times the default a manifest may ask for in fuel. Ten times
+/// the default is still a budget a host can reason about; past a small
+/// multiple a "limit" only names a number.
+pub const FUEL_CEILING_MULTIPLE: u64 = 10;
+/// How many times the default one linear memory may be.
+pub const MEMORY_BYTES_CEILING_MULTIPLE: usize = 4;
+/// How many times the default number of linear memories.
+pub const MEMORIES_CEILING_MULTIPLE: usize = 2;
+/// How many times the default component size.
+pub const COMPONENT_BYTES_CEILING_MULTIPLE: usize = 4;
+
+/// The most `app.toml` may ask for in fuel.
+pub const MAX_FUEL: u64 = FUEL_CEILING_MULTIPLE * DEFAULT_FUEL;
+/// The most `app.toml` may ask for one linear memory.
+pub const MAX_MEMORY_BYTES: usize = MEMORY_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORY_BYTES;
+/// The most `app.toml` may ask in linear memories on one store. Together
+/// with `MAX_MEMORY_BYTES` this caps a store at 1 GiB of linear memory in
+/// all — a joint maximum, reached only by raising both knobs.
+pub const MAX_MEMORIES: usize = MEMORIES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORIES;
+/// The most `app.toml` may ask in component size.
+pub const MAX_COMPONENT_BYTES: usize =
+    COMPONENT_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_COMPONENT_BYTES;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            fuel: Some(DEFAULT_FUEL),
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_memories: DEFAULT_MAX_MEMORIES,
+            max_component_bytes: DEFAULT_MAX_COMPONENT_BYTES,
+        }
+    }
+}
+
+impl Limits {
+    /// The limit names `app.toml`'s `[limits]` table accepts.
+    pub const KEYS: [&'static str; 4] = [
+        "fuel",
+        "max_memory_bytes",
+        "max_memories",
+        "max_component_bytes",
+    ];
+
+    /// Read the optional `[limits]` table of a parsed `app.toml`. `Ok(None)`
+    /// when the table is absent; the caller then uses the defaults. Every
+    /// present key overrides one default. An unknown key is rejected naming
+    /// it; a value that is not a positive integer, or that exceeds its
+    /// host-side ceiling (`MAX_FUEL` and friends), is rejected naming both
+    /// the key and the ceiling.
+    pub fn from_manifest(value: &toml::Value) -> Result<Option<Self>, String> {
+        let Some(table) = value.get("limits") else {
+            return Ok(None);
+        };
+        let table = table
+            .as_table()
+            .ok_or("`limits` must be a table of positive integers")?;
+        let mut limits = Self::default();
+        for (key, v) in table {
+            match key.as_str() {
+                "fuel" => limits.fuel = Some(bounded(v, "fuel", MAX_FUEL as u128)? as u64),
+                "max_memory_bytes" => {
+                    limits.max_memory_bytes =
+                        bounded(v, "max_memory_bytes", MAX_MEMORY_BYTES as u128)?
+                }
+                "max_memories" => {
+                    limits.max_memories = bounded(v, "max_memories", MAX_MEMORIES as u128)?
+                }
+                "max_component_bytes" => {
+                    limits.max_component_bytes =
+                        bounded(v, "max_component_bytes", MAX_COMPONENT_BYTES as u128)?
+                }
+                other => {
+                    return Err(format!(
+                        "unknown limit `{other}` (known: {})",
+                        Self::KEYS.join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(Some(limits))
+    }
+
+    /// The store-level limiter wasmtime consults on every memory growth.
+    pub(crate) fn store_limits(&self) -> wasmtime::StoreLimits {
+        wasmtime::StoreLimitsBuilder::new()
+            .memory_size(self.max_memory_bytes)
+            .memories(self.max_memories)
+            .build()
+    }
+
+    /// Apply these bounds to a freshly created store: the growth limiter,
+    /// then the fuel. Fuel is refused — naming the number — when the engine
+    /// was not configured with `Config::consume_fuel(true)`; a requested
+    /// limit is never silently dropped.
+    pub(crate) fn apply_to(
+        &self,
+        store: &mut wasmtime::Store<crate::host::HostDomState>,
+    ) -> anyhow::Result<()> {
+        store.limiter(|state| &mut state.limiter as &mut dyn wasmtime::ResourceLimiter);
+        if let Some(fuel) = self.fuel {
+            store.set_fuel(fuel).map_err(|e| {
+                anyhow::anyhow!(
+                    "a fuel limit of {fuel} was requested, but the engine was not \
+                     configured to consume fuel: {e}"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Refuse a component larger than `max_component_bytes`, before any of
+    /// it is compiled. The error names both the size and the knob.
+    pub(crate) fn check_component_size(&self, len: usize) -> anyhow::Result<()> {
+        if len > self.max_component_bytes {
+            anyhow::bail!(
+                "component is {len} bytes; the limit is {} bytes \
+                 (app.toml [limits].max_component_bytes)",
+                self.max_component_bytes
+            )
+        }
+        Ok(())
+    }
+}
+
+/// A TOML value that must be a positive integer no greater than `ceiling`.
+/// Returns the value as `usize`; it fits, because every ceiling does.
+fn bounded(v: &toml::Value, key: &str, ceiling: u128) -> Result<usize, String> {
+    let refused = || format!("`limits.{key}` must be a positive integer no greater than {ceiling}");
+    let n = v.as_integer().ok_or_else(refused)?;
+    if n <= 0 || u128::try_from(n).unwrap_or(u128::MAX) > ceiling {
+        return Err(refused());
+    }
+    usize::try_from(n).map_err(|_| refused())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_defaults_match_the_ssr_path() {
+        let l = Limits::default();
+        assert_eq!(l.fuel, Some(100_000_000));
+        assert_eq!(l.max_memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(l.max_memories, 2);
+        assert_eq!(l.max_component_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_manifest_without_limits_has_none() {
+        let v: toml::Value = toml::from_str("name = \"a\"\n").unwrap();
+        assert_eq!(Limits::from_manifest(&v), Ok(None));
+    }
+
+    #[test]
+    fn every_limit_can_be_overridden() {
+        let v: toml::Value = toml::from_str(
+            "[limits]\nfuel = 7\nmax_memory_bytes = 131072\nmax_memories = 1\nmax_component_bytes = 2048\n",
+        )
+        .unwrap();
+        let got = Limits::from_manifest(&v).unwrap().unwrap();
+        assert_eq!(
+            got,
+            Limits {
+                fuel: Some(7),
+                max_memory_bytes: 131072,
+                max_memories: 1,
+                max_component_bytes: 2048,
+            }
+        );
+    }
+
+    /// A partial table overrides only what it names.
+    #[test]
+    fn unnamed_limits_keep_their_defaults() {
+        let v: toml::Value = toml::from_str("[limits]\nfuel = 999\n").unwrap();
+        let got = Limits::from_manifest(&v).unwrap().unwrap();
+        assert_eq!(got.fuel, Some(999));
+        assert_eq!(got.max_memory_bytes, Limits::default().max_memory_bytes);
+    }
+
+    /// A key the table does not know is refused, and the error names it.
+    #[test]
+    fn an_unknown_limit_is_rejected_naming_it() {
+        let v: toml::Value = toml::from_str("[limits]\ntimeout_ms = 3\n").unwrap();
+        let err = Limits::from_manifest(&v).unwrap_err();
+        assert!(err.contains("unknown limit `timeout_ms`"), "{err}");
+    }
+
+    /// Every ceiling is a small multiple of its default, so loosening stays
+    /// loosening: the most a manifest can ask for is pinned here, and a
+    /// change to it is a deliberate one.
+    #[test]
+    fn every_ceiling_is_a_small_multiple_of_its_default() {
+        assert_eq!(MAX_FUEL, 1_000_000_000);
+        assert_eq!(MAX_MEMORY_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_MEMORIES, 4);
+        assert_eq!(MAX_COMPONENT_BYTES, 32 * 1024 * 1024);
+        assert_eq!(
+            MAX_MEMORIES * MAX_MEMORY_BYTES,
+            1024 * 1024 * 1024,
+            "a store is bounded at 1 GiB of linear memory"
+        );
+    }
+
+    /// The ceilings are what keep a manifest from removing a bound: a value
+    /// past a ceiling is refused naming the ceiling, a value at it is not.
+    #[test]
+    fn a_limit_past_its_ceiling_is_refused_and_one_at_it_is_not() {
+        for (key, ceiling) in [
+            ("fuel", MAX_FUEL as u128),
+            ("max_memory_bytes", MAX_MEMORY_BYTES as u128),
+            ("max_memories", MAX_MEMORIES as u128),
+            ("max_component_bytes", MAX_COMPONENT_BYTES as u128),
+        ] {
+            let over = format!("[limits]\n{key} = {}\n", ceiling + 1);
+            let v: toml::Value = toml::from_str(&over).unwrap();
+            let err = Limits::from_manifest(&v).unwrap_err();
+            assert!(
+                err.contains(key) && err.contains(&ceiling.to_string()),
+                "{key}: must name the key and the ceiling: {err}"
+            );
+            let at = format!("[limits]\n{key} = {ceiling}\n");
+            let v: toml::Value = toml::from_str(&at).unwrap();
+            assert!(
+                Limits::from_manifest(&v).is_ok(),
+                "{key}: at the ceiling must parse"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_that_are_not_positive_integers_are_rejected() {
+        for text in [
+            "[limits]\nfuel = 0\n",
+            "[limits]\nfuel = -1\n",
+            "[limits]\nmax_memory_bytes = \"big\"\n",
+            "[limits]\nmax_memories = 1.5\n",
+        ] {
+            let v: toml::Value = toml::from_str(text).unwrap();
+            let err = Limits::from_manifest(&v).unwrap_err();
+            assert!(err.contains("positive integer"), "{text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn limits_that_are_not_a_table_say_so() {
+        for text in ["limits = 3\n", "limits = \"none\"\n"] {
+            let v: toml::Value = toml::from_str(text).unwrap();
+            let err = Limits::from_manifest(&v).unwrap_err();
+            assert!(err.contains("must be a table"), "{text:?}: {err}");
+        }
+    }
+}
