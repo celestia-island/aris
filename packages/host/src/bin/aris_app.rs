@@ -51,9 +51,11 @@ fn main() -> anyhow::Result<()> {
 
     let (mut store, instance, _linker) =
         aris_host::start_app_from_manifest(&wasm, &manifest, width as i32, height as i32)?;
-    // Printed after startup succeeds: these are the bounds the component is
-    // now running under, not the ones the manifest asked for.
-    println!("[aris-app] limits in force: {:?}", manifest.limits);
+    // Printed after startup succeeds. This binary applies exactly the
+    // manifest's limits and nothing else, so what it prints is what the
+    // component runs under; an embedder that applies bounds of its own
+    // prints its own.
+    println!("[aris-app] limits applied: {:?}", manifest.limits);
     println!("[aris-app] component instantiated");
 
     {

@@ -9,11 +9,9 @@
 //! compile — all four settable from `app.toml` within a ceiling — plus
 //! three fixed bounds a manifest does not set: how many tables and core
 //! instances a store may hold and how large a table may be, at the SSR
-//! path's numbers. wasmtime leaves table size unbounded by default; the
-//! table-count bound is out of reach in this host (a component would need
-//! more than eight core modules that each declare a table) and is carried
-//! for parity. Out of scope here: wall-clock timeouts (epoch interruption
-//! plus a ticker thread).
+//! path's numbers. wasmtime leaves table size unbounded by default. Out of
+//! scope here: wall-clock timeouts (epoch interruption plus a ticker
+//! thread).
 //!
 //! `app.toml` may set a bound anywhere between one and a host-side ceiling —
 //! tighter or looser than the default — but it cannot remove the bound, and
@@ -77,8 +75,6 @@ pub const MAX_COMPONENT_BYTES: usize =
     COMPONENT_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_COMPONENT_BYTES;
 
 /// Tables on one store — the SSR path's number, not settable from a manifest.
-/// Out of reach in this host: wasmtime gives a core module one implicit
-/// table, so a component would need more than eight such modules to hit it.
 pub const MAX_TABLES: usize = 8;
 /// Elements in one table — the SSR path's number, not settable from a
 /// manifest. wasmtime leaves this unbounded by default.
@@ -290,6 +286,29 @@ mod tests {
         let v: toml::Value = toml::from_str("[limits]\ntimeout_ms = 3\n").unwrap();
         let err = Limits::from_manifest(&v).unwrap_err();
         assert!(err.contains("unknown limit `timeout_ms`"), "{err}");
+    }
+
+    /// A manifest can never turn fuel off: every accepted value becomes
+    /// `Some`, so `start_app_from_manifest`'s `consume_fuel(fuel.is_some())`
+    /// is true on every manifest path. This is the invariant that makes it
+    /// so; the guard itself is belt-and-braces for a Rust caller.
+    #[test]
+    fn a_manifest_can_never_produce_no_fuel() {
+        for text in [
+            "[limits]\n".to_string(),
+            "[limits]\nfuel = 1\n".to_string(),
+            format!("[limits]\nfuel = {}\n", MAX_FUEL),
+        ] {
+            let v: toml::Value = toml::from_str(&text).unwrap();
+            let parsed = Limits::from_manifest(&v).unwrap().unwrap_or_default();
+            assert!(parsed.fuel.is_some(), "{text:?} must leave a budget");
+        }
+        let absent: toml::Value = toml::from_str("name = \"a\"\n").unwrap();
+        assert!(
+            Limits::from_manifest(&absent).unwrap().is_none(),
+            "no table: defaults apply"
+        );
+        assert_eq!(Limits::default().fuel, Some(DEFAULT_FUEL));
     }
 
     /// The three fixed bounds are the SSR path's numbers, pinned here so a

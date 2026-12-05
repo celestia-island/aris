@@ -347,9 +347,9 @@ pub struct HostDomState {
     pub capabilities: Capabilities,
     /// The store-level limiter wasmtime consults on every memory growth and,
     /// at instantiation, for every memory, table and instance it creates.
-    /// Built from the bounds the state was created under. `Limits::apply_to`
-    /// hands this object to the store; until it does, a store built from
-    /// this state has no growth limit.
+    /// Built from the bounds the state was created under; `Limits::apply_to`
+    /// installs the accessor that hands this object to the store, and until
+    /// that runs a store built from this state has no growth limit.
     pub limiter: wasmtime::StoreLimits,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,

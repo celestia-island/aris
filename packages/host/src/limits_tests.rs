@@ -1,7 +1,8 @@
 //! End-to-end execution bounds on the production startup path
 //! (`start_app_from_manifest`): a guest that spins, a guest that grows its
 //! memory, guests with two, three and four memories, a store with too many
-//! instances, a table that is too large, and a component that is too big.
+//! instances or tables, a table that is too large, and a component that is
+//! too big.
 //! Every test but one drives the one-call path the app binary drives; the
 //! exception applies the bounds by hand to an engine built without fuel,
 //! which is the only way to reach that refusal.
@@ -72,6 +73,26 @@ fn a_store_cannot_hold_more_instances_than_the_ssr_path_allows() -> Result<()> {
     Ok(())
 }
 
+/// A core module may declare tables of its own, and a store holds at most
+/// the SSR path's number of them: eight instantiate, nine are refused.
+#[test]
+fn a_store_cannot_hold_more_tables_than_the_ssr_path_allows() -> Result<()> {
+    let tables = |n: usize| {
+        let decls: String = (0..n).map(|_| "(table 1 funcref)".to_string()).collect();
+        format!("(component (core module $m {decls}) (core instance $i (instantiate $m)))")
+    };
+    start("", tables(crate::limits::MAX_TABLES).as_bytes())?;
+    let err = start("", tables(crate::limits::MAX_TABLES + 1).as_bytes())
+        .err()
+        .expect("one table over the limit must not instantiate");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("table count"),
+        "must be the table-count limit: {msg}"
+    );
+    Ok(())
+}
+
 /// A table may hold at most the SSR path's number of elements; wasmtime
 /// leaves this unbounded by default.
 #[test]
@@ -134,6 +155,20 @@ fn a_spinning_guest_is_stopped_by_fuel() -> Result<()> {
         "expected the out-of-fuel trap, got: {msg}"
     );
     assert_eq!(store.get_fuel()?, 0, "the store's fuel is spent");
+    Ok(())
+}
+
+/// A manifest cannot turn fuel off: every manifest fuel value is a positive
+/// integer, so the one-call path always configures the engine to consume
+/// fuel and always gives the store a budget. Without that, an embedder's
+/// `Limits { fuel: None }` would be indistinguishable from a manifest.
+#[test]
+fn the_one_call_path_always_has_a_fuel_budget() -> Result<()> {
+    let (store, _instance) = start("", GUEST_WAT.as_bytes())?;
+    assert_eq!(store.get_fuel()?, crate::limits::DEFAULT_FUEL);
+
+    let (store, _instance) = start("[limits]\nfuel = 1\n", GUEST_WAT.as_bytes())?;
+    assert_eq!(store.get_fuel()?, 1, "the smallest a manifest may ask for");
     Ok(())
 }
 
