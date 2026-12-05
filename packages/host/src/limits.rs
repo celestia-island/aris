@@ -34,8 +34,10 @@ pub struct Limits {
 }
 
 /// The SSR path (`aris-wasm`, through `tairitsu-ssr`) bounds a component at
-/// 100 M fuel; the native host starts from the same number so the two paths
-/// cannot drift apart unnoticed. `the_defaults_match_the_ssr_path` pins it.
+/// 100 M fuel; the native host starts from the same number. This side is
+/// pinned by `the_defaults_match_the_ssr_path`, so a change here is a
+/// deliberate one. The pin compares against a literal and reads nothing
+/// from the SSR crate: a change there is reconciled by hand.
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 /// 64 MiB per linear memory — the SSR path's per-memory bound.
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -225,6 +227,7 @@ mod tests {
         assert_eq!(got.max_memory_bytes, Limits::default().max_memory_bytes);
     }
 
+    /// A key the table does not know is refused, and the error names it.
     #[test]
     fn an_unknown_limit_is_rejected_naming_it() {
         let v: toml::Value = toml::from_str("[limits]\ntimeout_ms = 3\n").unwrap();

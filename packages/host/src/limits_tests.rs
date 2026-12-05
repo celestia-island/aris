@@ -1,8 +1,9 @@
 //! End-to-end execution bounds on the production startup path
 //! (`start_app_from_manifest`): a guest that spins, a guest that grows its
 //! memory, a guest with two memories, and a component that is too big.
-//! Every test drives the one-call path the app binary drives; none of them
-//! touches the limiter directly.
+//! Every test but one drives the one-call path the app binary drives; the
+//! exception applies the bounds by hand to an engine built without fuel,
+//! which is the only way to reach that refusal.
 
 use crate::host::{HostDomState, start_app_from_manifest};
 use crate::manifest::AppManifest;
@@ -210,8 +211,8 @@ fn a_fuel_limit_on_an_engine_without_fuel_is_refused() -> Result<()> {
     let mut store = wasmtime::Store::new(&bare, host);
     let err = limits.apply_to(&mut store).expect_err("fuel was requested");
     let msg = format!("{err:#}");
-    // The number and the cause are the host's words; the cause is anchored
-    // on wasmtime's own text, so dropping the number cannot pass.
+    // The number and the start of the cause are the host's words; the tail
+    // is wasmtime's own, so the host's sentence alone cannot satisfy this.
     assert!(
         msg.contains("100000000")
             && msg.contains("consume fuel")
