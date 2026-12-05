@@ -7,8 +7,12 @@
 //! In scope: CPU (fuel), the size of one linear memory, how many linear
 //! memories a store may hold, and how large a component the host will even
 //! compile. Out of scope here: wall-clock timeouts (epoch interruption plus
-//! a ticker thread), and table / instance counts, which keep wasmtime's own
-//! defaults.
+//! a ticker thread), and table / instance counts: `StoreLimits` answers
+//! those too, but with wasmtime's own numbers, which nothing here sets.
+//!
+//! `app.toml` may loosen a bound, never remove one: every manifest limit is
+//! a positive integer no greater than a host-side ceiling. An embedder that
+//! needs more than a ceiling constructs `Limits` in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +40,16 @@ pub const DEFAULT_MAX_MEMORIES: usize = 2;
 /// 8 MiB per component, as on the SSR path.
 pub const DEFAULT_MAX_COMPONENT_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most `app.toml` may ask for in fuel: roughly twenty minutes of
+/// uninterrupted computation, past which a "limit" bounds nothing.
+pub const MAX_FUEL: u64 = 1 << 40;
+/// The most `app.toml` may ask for one linear memory: 1 GiB.
+pub const MAX_MEMORY_BYTES: usize = 1 << 30;
+/// The most `app.toml` may ask in linear memories on one store.
+pub const MAX_MEMORIES: usize = 16;
+/// The most `app.toml` may ask in component size: 64 MiB.
+pub const MAX_COMPONENT_BYTES: usize = 64 << 20;
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -58,8 +72,10 @@ impl Limits {
 
     /// Read the optional `[limits]` table of a parsed `app.toml`. `Ok(None)`
     /// when the table is absent; the caller then uses the defaults. Every
-    /// present key overrides one default; an unknown key or a value that is
-    /// not a positive integer is rejected naming the key.
+    /// present key overrides one default. An unknown key is rejected naming
+    /// it; a value that is not a positive integer, or that exceeds its
+    /// host-side ceiling (`MAX_FUEL` and friends), is rejected naming both
+    /// the key and the ceiling.
     pub fn from_manifest(value: &toml::Value) -> Result<Option<Self>, String> {
         let Some(table) = value.get("limits") else {
             return Ok(None);
@@ -70,11 +86,17 @@ impl Limits {
         let mut limits = Self::default();
         for (key, v) in table {
             match key.as_str() {
-                "fuel" => limits.fuel = Some(positive(v, "fuel")? as u64),
-                "max_memory_bytes" => limits.max_memory_bytes = positive(v, "max_memory_bytes")?,
-                "max_memories" => limits.max_memories = positive(v, "max_memories")?,
+                "fuel" => limits.fuel = Some(bounded(v, "fuel", MAX_FUEL as u128)? as u64),
+                "max_memory_bytes" => {
+                    limits.max_memory_bytes =
+                        bounded(v, "max_memory_bytes", MAX_MEMORY_BYTES as u128)?
+                }
+                "max_memories" => {
+                    limits.max_memories = bounded(v, "max_memories", MAX_MEMORIES as u128)?
+                }
                 "max_component_bytes" => {
-                    limits.max_component_bytes = positive(v, "max_component_bytes")?
+                    limits.max_component_bytes =
+                        bounded(v, "max_component_bytes", MAX_COMPONENT_BYTES as u128)?
                 }
                 other => {
                     return Err(format!(
@@ -129,13 +151,15 @@ impl Limits {
     }
 }
 
-/// A TOML value that must be a positive integer.
-fn positive(v: &toml::Value, key: &str) -> Result<usize, String> {
-    let n = v
-        .as_integer()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| format!("`limits.{key}` must be a positive integer"))?;
-    usize::try_from(n).map_err(|_| format!("`limits.{key}` is too large"))
+/// A TOML value that must be a positive integer no greater than `ceiling`.
+/// Returns the value as `usize`; it fits, because every ceiling does.
+fn bounded(v: &toml::Value, key: &str, ceiling: u128) -> Result<usize, String> {
+    let refused = || format!("`limits.{key}` must be a positive integer no greater than {ceiling}");
+    let n = v.as_integer().ok_or_else(refused)?;
+    if n <= 0 || u128::try_from(n).unwrap_or(u128::MAX) > ceiling {
+        return Err(refused());
+    }
+    usize::try_from(n).map_err(|_| refused())
 }
 
 #[cfg(test)]
@@ -189,6 +213,32 @@ mod tests {
         let v: toml::Value = toml::from_str("[limits]\ntimeout_ms = 3\n").unwrap();
         let err = Limits::from_manifest(&v).unwrap_err();
         assert!(err.contains("unknown limit `timeout_ms`"), "{err}");
+    }
+
+    /// The ceilings are what keep a manifest from removing a bound: a value
+    /// past a ceiling is refused naming the ceiling, a value at it is not.
+    #[test]
+    fn a_limit_past_its_ceiling_is_refused_and_one_at_it_is_not() {
+        for (key, ceiling) in [
+            ("fuel", MAX_FUEL as u128),
+            ("max_memory_bytes", MAX_MEMORY_BYTES as u128),
+            ("max_memories", MAX_MEMORIES as u128),
+            ("max_component_bytes", MAX_COMPONENT_BYTES as u128),
+        ] {
+            let over = format!("[limits]\n{key} = {}\n", ceiling + 1);
+            let v: toml::Value = toml::from_str(&over).unwrap();
+            let err = Limits::from_manifest(&v).unwrap_err();
+            assert!(
+                err.contains(key) && err.contains(&ceiling.to_string()),
+                "{key}: must name the key and the ceiling: {err}"
+            );
+            let at = format!("[limits]\n{key} = {ceiling}\n");
+            let v: toml::Value = toml::from_str(&at).unwrap();
+            assert!(
+                Limits::from_manifest(&v).is_ok(),
+                "{key}: at the ceiling must parse"
+            );
+        }
     }
 
     #[test]

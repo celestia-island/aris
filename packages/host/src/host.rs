@@ -345,10 +345,10 @@ pub struct HostDomState {
     pub dom: HostDom,
     /// The declared capability set this host serves (P5).
     pub capabilities: Capabilities,
-    /// The execution bounds in force on this host state.
-    pub limits: crate::limits::Limits,
-    /// The store-level limiter wasmtime consults on every memory growth;
-    /// built from `limits` and reached through the `ResourceLimiter` impl.
+    /// The store-level limiter wasmtime consults on every memory growth.
+    /// Built from the bounds the state was created under; `Limits::apply_to`
+    /// hands this very object to the store, so it is the one path growth
+    /// goes through.
     pub limiter: wasmtime::StoreLimits,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
@@ -445,7 +445,9 @@ impl HostDomState {
 
     /// A host state under explicit execution bounds. The growth limiter is
     /// built here; fuel lives on the store and is applied when the store is
-    /// created (`Limits::apply_to`).
+    /// created (`Limits::apply_to`). A store built from this state by hand
+    /// has the limiter but no fuel until `apply_to` is called on it —
+    /// `load_component` and `start_app_from_manifest` do both.
     pub fn with_limits(
         width: i32,
         height: i32,
@@ -471,7 +473,6 @@ impl HostDomState {
             next_timer_id: 1,
             next_frame_id: 1,
             next_listener_id: 1,
-            limits,
             limiter,
         }
     }
@@ -523,40 +524,6 @@ impl WasiView for HostDomState {
             ctx: &mut self.wasi,
             table: &mut self.table,
         }
-    }
-}
-
-/// The store reaches this host state's limiter on every growth; the bounds
-/// themselves live in `limits`.
-impl wasmtime::ResourceLimiter for HostDomState {
-    fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        self.limiter.memory_growing(current, desired, maximum)
-    }
-
-    fn table_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        self.limiter.table_growing(current, desired, maximum)
-    }
-
-    fn instances(&self) -> usize {
-        self.limiter.instances()
-    }
-
-    fn tables(&self) -> usize {
-        self.limiter.tables()
-    }
-
-    fn memories(&self) -> usize {
-        self.limiter.memories()
     }
 }
 

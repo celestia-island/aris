@@ -2,8 +2,10 @@
 //!
 //! An app declares its identity (name / version), its entry (the component
 //! WASM path), the capabilities it needs (checked against the host's
-//! [`Capabilities`]), and an optional icon path. Parsing fails naming the
-//! first unknown capability — the same semantics as the capability gate:
+//! [`Capabilities`]), an optional icon path, and optionally the execution
+//! bounds it asks for (a `[limits]` table, see [`crate::limits::Limits`]).
+//! Parsing fails naming the first unknown capability — the same semantics
+//! as the capability gate:
 //! a component that imports an interface the host does not serve fails
 //! instantiation naming the interface.
 

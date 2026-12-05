@@ -133,7 +133,26 @@ fn a_second_memory_is_refused_when_only_one_is_allowed() -> Result<()> {
         .err()
         .expect("two memories under a limit of one must not instantiate");
     let msg = format!("{err:#}").to_lowercase();
-    assert!(msg.contains("memory"), "must name the memory limit: {msg}");
+    assert!(
+        msg.contains("memory count"),
+        "must be the store's memory-count limit, not some other memory error: {msg}"
+    );
+    Ok(())
+}
+
+/// The size check runs before compilation: two hundred bytes that are not a
+/// component at all are refused as too big, not as unparseable. A check
+/// moved after `Component::new` would surface a decode error instead.
+#[test]
+fn an_oversized_non_component_is_refused_as_too_big() -> Result<()> {
+    let err = start("[limits]\nmax_component_bytes = 64\n", &[0xFF; 200])
+        .err()
+        .expect("two hundred bytes under a limit of sixty-four");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("200 bytes") && msg.contains("max_component_bytes"),
+        "the size verdict must come before compilation: {msg}"
+    );
     Ok(())
 }
 
