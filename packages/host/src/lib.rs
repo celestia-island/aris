@@ -27,6 +27,8 @@ pub mod manifest;
 pub use host::{
     Capabilities, HostDomState, host_dom, host_dom_mut, load_component, start_app_from_manifest,
 };
+/// The execution bounds an embedder hands to `load_component`, or applies
+/// itself to a store it assembles.
 pub use limits::Limits;
 /// The wasmtime this crate's public API speaks. `Limits::apply_to` and
 /// `load_component` take its `Store` and `Linker`; name them through this

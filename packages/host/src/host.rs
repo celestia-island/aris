@@ -447,7 +447,8 @@ impl HostDomState {
     /// built here and parked on the state; it reaches a store, together
     /// with the fuel, only when `Limits::apply_to` is called on that store.
     /// A store built from this state by hand therefore has neither until
-    /// then — `load_component` and `start_app_from_manifest` do both.
+    /// then; `load_component` and `start_app_from_manifest` apply both for
+    /// you.
     pub fn with_limits(
         width: i32,
         height: i32,

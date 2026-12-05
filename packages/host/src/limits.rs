@@ -15,8 +15,8 @@
 //! no ceiling is more than a small multiple of its default. The ceilings
 //! are independent: a manifest may hold all of them at once. Memory in all
 //! is 1 GiB (four memories of 256 MiB, which takes raising both knobs),
-//! fuel is a tenth of a billion units, a component is 32 MiB. An embedder
-//! that needs more than a ceiling constructs `Limits` in Rust.
+//! fuel is a billion units, a component is 32 MiB. An embedder that needs
+//! more than a ceiling constructs `Limits` in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +61,10 @@ pub const COMPONENT_BYTES_CEILING_MULTIPLE: usize = 4;
 pub const MAX_FUEL: u64 = FUEL_CEILING_MULTIPLE * DEFAULT_FUEL;
 /// The most `app.toml` may ask for one linear memory.
 pub const MAX_MEMORY_BYTES: usize = MEMORY_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORY_BYTES;
-/// The most `app.toml` may ask in linear memories on one store. Together
-/// with `MAX_MEMORY_BYTES` this caps a store at 1 GiB of linear memory in
-/// all — a joint maximum, reached only by raising both knobs.
+/// The most `app.toml` may ask in linear memories on one store. At the
+/// defaults a store holds two memories of 64 MiB, 128 MiB in all; together
+/// with `MAX_MEMORY_BYTES` this caps it at 1 GiB of linear memory — a joint
+/// maximum, reached only by raising both knobs.
 pub const MAX_MEMORIES: usize = MEMORIES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORIES;
 /// The most `app.toml` may ask in component size.
 pub const MAX_COMPONENT_BYTES: usize =
@@ -143,7 +144,9 @@ impl Limits {
     /// limit is never silently dropped.
     ///
     /// `load_component` calls this for you. It is public for an embedder
-    /// that assembles its own store from a `HostDomState`.
+    /// that assembles its own store from a `HostDomState`. The limiter goes
+    /// on first; if the fuel then cannot be set, the store is left with the
+    /// limiter but no budget — treat an error here as "drop the store".
     pub fn apply_to(
         &self,
         store: &mut wasmtime::Store<crate::host::HostDomState>,
@@ -232,6 +235,31 @@ mod tests {
         let got = Limits::from_manifest(&v).unwrap().unwrap();
         assert_eq!(got.fuel, Some(999));
         assert_eq!(got.max_memory_bytes, Limits::default().max_memory_bytes);
+    }
+
+    /// `KEYS` is a second copy of the set `from_manifest` accepts, and the
+    /// error text is built from it — so checking one against the other
+    /// proves nothing. This list is spelled out here, independent of both;
+    /// `KEYS` must equal it and every name in it must be accepted.
+    const ACCEPTED: [&str; 4] = [
+        "fuel",
+        "max_memory_bytes",
+        "max_memories",
+        "max_component_bytes",
+    ];
+
+    #[test]
+    fn keys_is_exactly_the_accepted_set() {
+        let mut keys = Limits::KEYS;
+        keys.sort_unstable();
+        let mut accepted = ACCEPTED;
+        accepted.sort_unstable();
+        assert_eq!(keys, accepted, "KEYS must list exactly the accepted limits");
+        for key in accepted {
+            let v: toml::Value = toml::from_str(&format!("[limits]\n{key} = 1\n")).unwrap();
+            Limits::from_manifest(&v)
+                .unwrap_or_else(|e| panic!("{key}: an accepted key must parse: {e}"));
+        }
     }
 
     /// A key the table does not know is refused, and the error names it.

@@ -84,11 +84,21 @@ fn a_spinning_guest_is_stopped_by_fuel() -> Result<()> {
     Ok(())
 }
 
-/// The knob is honoured: the store starts with exactly the requested fuel.
+/// The knob is honoured: the store starts with exactly the requested fuel,
+/// and that — not the default — is the budget that stops the guest.
 #[test]
 fn the_store_starts_with_the_requested_fuel() -> Result<()> {
-    let (store, _instance) = start("[limits]\nfuel = 12345\n", GUEST_WAT.as_bytes())?;
+    let (mut store, instance) = start("[limits]\nfuel = 12345\n", GUEST_WAT.as_bytes())?;
     assert_eq!(store.get_fuel()?, 12345);
+    let spin = instance.get_typed_func::<(), ()>(&mut store, "spin")?;
+    let err = spin
+        .call(&mut store, ())
+        .expect_err("12345 fuel cannot finish the loop");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains("all fuel consumed by webassembly"),
+        "the requested budget must be the one that stops the guest: {msg}"
+    );
     Ok(())
 }
 
@@ -199,6 +209,21 @@ fn a_trapped_guest_leaves_the_host_able_to_start_another() -> Result<()> {
     Ok(())
 }
 
+/// The crate re-exports the wasmtime its public API speaks. This names the
+/// store type through that re-export (`crate::wasmtime` is the path an
+/// embedder writes as `aris_host::wasmtime`) and hands the very same store to the
+/// API, so deleting the re-export fails to compile rather than passing
+/// unnoticed: every file inside the crate also sees `wasmtime` directly,
+/// which is why nothing else here would notice.
+#[test]
+fn the_re_exported_wasmtime_is_the_one_the_api_speaks() -> Result<()> {
+    let (mut store, instance) = start("", GUEST_WAT.as_bytes())?;
+    let same_store: &mut crate::wasmtime::Store<HostDomState> = &mut store;
+    let f = instance.get_typed_func::<(u32,), (u32,)>(same_store, "grow")?;
+    assert_eq!(grow(&mut store, &f, 0)?, 1);
+    Ok(())
+}
+
 /// A requested fuel limit is never silently dropped: on an engine that was
 /// not configured to consume fuel, applying the bounds is an error that
 /// names the number. The same bounds apply cleanly to an engine that was.
@@ -214,7 +239,7 @@ fn a_fuel_limit_on_an_engine_without_fuel_is_refused() -> Result<()> {
     // The number and the start of the cause are the host's words; the tail
     // is wasmtime's own, so the host's sentence alone cannot satisfy this.
     assert!(
-        msg.contains("100000000")
+        msg.contains("a fuel limit of 100000000 was requested")
             && msg.contains("consume fuel")
             && msg.contains("fuel is not configured"),
         "must name the number and carry wasmtime's cause: {msg}"

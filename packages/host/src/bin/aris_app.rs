@@ -49,9 +49,11 @@ fn main() -> anyhow::Result<()> {
     let wasm =
         std::fs::read(&entry_path).with_context(|| format!("reading {}", entry_path.display()))?;
 
-    println!("[aris-app] limits: {:?}", manifest.limits);
     let (mut store, instance, _linker) =
         aris_host::start_app_from_manifest(&wasm, &manifest, width as i32, height as i32)?;
+    // Printed after startup succeeds: these are the bounds the component is
+    // now running under, not the ones the manifest asked for.
+    println!("[aris-app] limits in force: {:?}", manifest.limits);
     println!("[aris-app] component instantiated");
 
     {

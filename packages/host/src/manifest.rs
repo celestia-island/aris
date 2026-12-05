@@ -158,6 +158,25 @@ capabilities = ["fetch", "clock", "random"]
         }
     }
 
+    /// The `[limits]` table reaches `AppManifest::limits`; an absent table
+    /// leaves the defaults.
+    #[test]
+    fn a_limits_table_reaches_the_manifest() {
+        let with = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\nfuel = 7\nmax_memories = 1\n",
+        )
+        .unwrap();
+        assert_eq!(with.limits.fuel, Some(7));
+        assert_eq!(with.limits.max_memories, 1);
+        assert_eq!(
+            with.limits.max_memory_bytes,
+            crate::limits::DEFAULT_MAX_MEMORY_BYTES
+        );
+        let without =
+            AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n").unwrap();
+        assert_eq!(without.limits, crate::limits::Limits::default());
+    }
+
     #[test]
     fn missing_fields_fail_naming_the_field() {
         assert_eq!(
