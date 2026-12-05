@@ -10,12 +10,13 @@
 //! a ticker thread), and table / instance counts: `StoreLimits` answers
 //! those too, but with wasmtime's own numbers, which nothing here sets.
 //!
-//! `app.toml` may loosen a bound, never remove one: every manifest limit is
-//! a positive integer no greater than a host-side ceiling, and every ceiling
-//! is a small multiple of its default. The most a manifest can ask for is
-//! four linear memories of 256 MiB (1 GiB in all), a tenth of a billion
-//! units of fuel and a 32 MiB component. An embedder that needs more than a
-//! ceiling constructs `Limits` in Rust.
+//! `app.toml` may set a bound anywhere between one and a host-side ceiling —
+//! tighter or looser than the default — but it cannot remove the bound, and
+//! no ceiling is more than a small multiple of its default. The most a
+//! manifest can ask for is 1 GiB of linear memory in all (four memories of
+//! 256 MiB, which takes raising both knobs), a tenth of a billion units of
+//! fuel and a 32 MiB component. An embedder that needs more than a ceiling
+//! constructs `Limits` in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +59,9 @@ pub const COMPONENT_BYTES_CEILING_MULTIPLE: usize = 4;
 pub const MAX_FUEL: u64 = FUEL_CEILING_MULTIPLE * DEFAULT_FUEL;
 /// The most `app.toml` may ask for one linear memory.
 pub const MAX_MEMORY_BYTES: usize = MEMORY_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORY_BYTES;
-/// The most `app.toml` may ask in linear memories on one store. With
-/// `MAX_MEMORY_BYTES` that bounds a store at 1 GiB of linear memory.
+/// The most `app.toml` may ask in linear memories on one store. Together
+/// with `MAX_MEMORY_BYTES` this caps a store at 1 GiB of linear memory in
+/// all — a joint maximum, reached only by raising both knobs.
 pub const MAX_MEMORIES: usize = MEMORIES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORIES;
 /// The most `app.toml` may ask in component size.
 pub const MAX_COMPONENT_BYTES: usize =

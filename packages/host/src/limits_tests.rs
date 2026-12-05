@@ -72,8 +72,13 @@ fn a_spinning_guest_is_stopped_by_fuel() -> Result<()> {
     let err = spin
         .call(&mut store, ())
         .expect_err("the default fuel must stop the loop");
+    // wasmtime's own words for an exhausted budget, not merely any error
+    // that happens to mention fuel.
     let msg = format!("{err:#}").to_lowercase();
-    assert!(msg.contains("fuel"), "expected a fuel trap, got: {msg}");
+    assert!(
+        msg.contains("all fuel consumed by webassembly"),
+        "expected the out-of-fuel trap, got: {msg}"
+    );
     assert_eq!(store.get_fuel()?, 0, "the store's fuel is spent");
     Ok(())
 }
