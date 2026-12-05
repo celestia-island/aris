@@ -114,6 +114,14 @@ fn a_table_cannot_exceed_the_element_limit() -> Result<()> {
     Ok(())
 }
 
+/// A component whose core module declares one linear memory.
+const ONE_MEMORY_WAT: &str = r#"
+(component
+  (core module $m (memory 1))
+  (core instance $i (instantiate $m))
+)
+"#;
+
 /// A component whose core module declares two linear memories.
 const TWO_MEMORIES_WAT: &str = r#"
 (component
@@ -235,16 +243,16 @@ fn memory_grows_up_to_the_limit() -> Result<()> {
 
 #[test]
 fn a_second_memory_is_refused_when_only_one_is_allowed() -> Result<()> {
-    // Positive control first: the same component instantiates when two
-    // memories are allowed, so the refusal below is the limit's doing.
-    start("[limits]\nmax_memories = 2\n", TWO_MEMORIES_WAT.as_bytes())?;
+    // One memory instantiates under a limit of one, so the refusal below is
+    // the second memory and not a malformed guest.
+    start("[limits]\nmax_memories = 1\n", ONE_MEMORY_WAT.as_bytes())?;
     let err = start("[limits]\nmax_memories = 1\n", TWO_MEMORIES_WAT.as_bytes())
         .err()
         .expect("two memories under a limit of one must not instantiate");
     let msg = format!("{err:#}").to_lowercase();
     assert!(
-        msg.contains("memory count"),
-        "must be the store's memory-count limit, not some other memory error: {msg}"
+        msg.contains("memory count too high at 2"),
+        "must refuse the second memory specifically: {msg}"
     );
     Ok(())
 }

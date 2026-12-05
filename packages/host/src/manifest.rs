@@ -4,9 +4,10 @@
 //! WASM path), the capabilities it needs (checked against the host's
 //! [`Capabilities`]), an optional icon path, and optionally the execution
 //! bounds it asks for (a `[limits]` table, see [`crate::limits::Limits`]).
-//! Parsing fails naming the first unknown capability — the same semantics
-//! as the capability gate, and an unknown `[limits]` key is likewise
-//! rejected by name:
+//! Parsing fails naming the first unknown capability, the same semantics
+//! as the capability gate. An unknown `[limits]` key is likewise rejected
+//! by name (see [`crate::limits::Limits::from_manifest`]), and the rest of
+//! the gate holds when the component is instantiated:
 //! a component that imports an interface the host does not serve fails
 //! instantiation naming the interface.
 

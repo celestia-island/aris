@@ -163,8 +163,9 @@ impl Limits {
     ///
     /// `load_component` calls this for you. It is public for an embedder
     /// that assembles its own store from a `HostDomState`. The limiter goes
-    /// on first; if the fuel then cannot be set, the store is left with the
-    /// limiter but no budget — treat an error here as "drop the store".
+    /// on first; if a fuel limit was asked for and cannot be set, the store
+    /// is left with the limiter but no budget — treat an error here as
+    /// "drop the store" (with `fuel: None` no fuel is set at all).
     pub fn apply_to(
         &self,
         store: &mut wasmtime::Store<crate::host::HostDomState>,
