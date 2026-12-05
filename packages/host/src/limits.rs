@@ -12,11 +12,11 @@
 //!
 //! `app.toml` may set a bound anywhere between one and a host-side ceiling —
 //! tighter or looser than the default — but it cannot remove the bound, and
-//! no ceiling is more than a small multiple of its default. The most a
-//! manifest can ask for is 1 GiB of linear memory in all (four memories of
-//! 256 MiB, which takes raising both knobs), a tenth of a billion units of
-//! fuel and a 32 MiB component. An embedder that needs more than a ceiling
-//! constructs `Limits` in Rust.
+//! no ceiling is more than a small multiple of its default. The ceilings
+//! are independent: a manifest may hold all of them at once. Memory in all
+//! is 1 GiB (four memories of 256 MiB, which takes raising both knobs),
+//! fuel is a tenth of a billion units, a component is 32 MiB. An embedder
+//! that needs more than a ceiling constructs `Limits` in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

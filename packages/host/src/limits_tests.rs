@@ -12,10 +12,10 @@ use wasmtime::Store;
 use wasmtime::component::TypedFunc;
 
 /// A minimal component with no world imports. `spin` counts to four billion
-/// — a loop big enough that an unbounded guest takes seconds, not forever,
-/// so a missing fuel limit shows up as a red assertion instead of a hung
-/// test. `grow` grows the module's one memory by N pages and returns what
-/// `memory.grow` returns: the old size in pages, or -1 when refused.
+/// and then returns — a bounded loop, so a missing fuel limit ends as a
+/// returned value and a red assertion rather than a hung test. `grow`
+/// grows the module's one memory by N pages and returns what `memory.grow`
+/// returns: the old size in pages, or -1 when refused.
 const GUEST_WAT: &str = r#"
 (component
   (core module $m
