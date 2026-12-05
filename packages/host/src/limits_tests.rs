@@ -205,9 +205,13 @@ fn a_fuel_limit_on_an_engine_without_fuel_is_refused() -> Result<()> {
     let mut store = wasmtime::Store::new(&bare, host);
     let err = limits.apply_to(&mut store).expect_err("fuel was requested");
     let msg = format!("{err:#}");
+    // The number and the cause are the host's words; the cause is anchored
+    // on wasmtime's own text, so dropping the number cannot pass.
     assert!(
-        msg.contains("100000000") && msg.contains("consume fuel"),
-        "must name the number and the cause: {msg}"
+        msg.contains("100000000")
+            && msg.contains("consume fuel")
+            && msg.contains("fuel is not configured"),
+        "must name the number and carry wasmtime's cause: {msg}"
     );
 
     let mut config = wasmtime::Config::new();

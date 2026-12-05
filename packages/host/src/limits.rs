@@ -11,8 +11,11 @@
 //! those too, but with wasmtime's own numbers, which nothing here sets.
 //!
 //! `app.toml` may loosen a bound, never remove one: every manifest limit is
-//! a positive integer no greater than a host-side ceiling. An embedder that
-//! needs more than a ceiling constructs `Limits` in Rust.
+//! a positive integer no greater than a host-side ceiling, and every ceiling
+//! is a small multiple of its default. The most a manifest can ask for is
+//! four linear memories of 256 MiB (1 GiB in all), a tenth of a billion
+//! units of fuel and a 32 MiB component. An embedder that needs more than a
+//! ceiling constructs `Limits` in Rust.
 
 /// Execution bounds for one component instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,15 +43,27 @@ pub const DEFAULT_MAX_MEMORIES: usize = 2;
 /// 8 MiB per component, as on the SSR path.
 pub const DEFAULT_MAX_COMPONENT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The most `app.toml` may ask for in fuel: roughly twenty minutes of
-/// uninterrupted computation, past which a "limit" bounds nothing.
-pub const MAX_FUEL: u64 = 1 << 40;
-/// The most `app.toml` may ask for one linear memory: 1 GiB.
-pub const MAX_MEMORY_BYTES: usize = 1 << 30;
-/// The most `app.toml` may ask in linear memories on one store.
-pub const MAX_MEMORIES: usize = 16;
-/// The most `app.toml` may ask in component size: 64 MiB.
-pub const MAX_COMPONENT_BYTES: usize = 64 << 20;
+/// How many times the default a manifest may ask for in fuel. Ten times
+/// the default is still a budget a host can reason about; past a small
+/// multiple a "limit" only names a number.
+pub const FUEL_CEILING_MULTIPLE: u64 = 10;
+/// How many times the default one linear memory may be.
+pub const MEMORY_BYTES_CEILING_MULTIPLE: usize = 4;
+/// How many times the default number of linear memories.
+pub const MEMORIES_CEILING_MULTIPLE: usize = 2;
+/// How many times the default component size.
+pub const COMPONENT_BYTES_CEILING_MULTIPLE: usize = 4;
+
+/// The most `app.toml` may ask for in fuel.
+pub const MAX_FUEL: u64 = FUEL_CEILING_MULTIPLE * DEFAULT_FUEL;
+/// The most `app.toml` may ask for one linear memory.
+pub const MAX_MEMORY_BYTES: usize = MEMORY_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORY_BYTES;
+/// The most `app.toml` may ask in linear memories on one store. With
+/// `MAX_MEMORY_BYTES` that bounds a store at 1 GiB of linear memory.
+pub const MAX_MEMORIES: usize = MEMORIES_CEILING_MULTIPLE * DEFAULT_MAX_MEMORIES;
+/// The most `app.toml` may ask in component size.
+pub const MAX_COMPONENT_BYTES: usize =
+    COMPONENT_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_COMPONENT_BYTES;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -215,6 +230,22 @@ mod tests {
         assert!(err.contains("unknown limit `timeout_ms`"), "{err}");
     }
 
+    /// Every ceiling is a small multiple of its default, so loosening stays
+    /// loosening: the most a manifest can ask for is pinned here, and a
+    /// change to it is a deliberate one.
+    #[test]
+    fn every_ceiling_is_a_small_multiple_of_its_default() {
+        assert_eq!(MAX_FUEL, 1_000_000_000);
+        assert_eq!(MAX_MEMORY_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_MEMORIES, 4);
+        assert_eq!(MAX_COMPONENT_BYTES, 32 * 1024 * 1024);
+        assert_eq!(
+            MAX_MEMORIES * MAX_MEMORY_BYTES,
+            1024 * 1024 * 1024,
+            "a store is bounded at 1 GiB of linear memory"
+        );
+    }
+
     /// The ceilings are what keep a manifest from removing a bound: a value
     /// past a ceiling is refused naming the ceiling, a value at it is not.
     #[test]
@@ -248,14 +279,15 @@ mod tests {
             "[limits]\nfuel = -1\n",
             "[limits]\nmax_memory_bytes = \"big\"\n",
             "[limits]\nmax_memories = 1.5\n",
-            "limits = 3\n",
-            "limits = \"none\"\n",
         ] {
             let v: toml::Value = toml::from_str(text).unwrap();
             let err = Limits::from_manifest(&v).unwrap_err();
-            assert!(!err.is_empty(), "{text:?} must be rejected");
+            assert!(err.contains("positive integer"), "{text:?}: {err}");
         }
-        // And the two non-table shapes say so.
+    }
+
+    #[test]
+    fn limits_that_are_not_a_table_say_so() {
         for text in ["limits = 3\n", "limits = \"none\"\n"] {
             let v: toml::Value = toml::from_str(text).unwrap();
             let err = Limits::from_manifest(&v).unwrap_err();

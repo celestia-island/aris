@@ -562,8 +562,9 @@ pub fn build_linker(
 /// execution bounds in `limits`.
 ///
 /// The bounds land in this order, each fail-closed: the component's size is
-/// checked before any of it is compiled; the store then gets the growth
-/// limiter and its fuel; instantiation runs under both. A fuel limit is
+/// checked before any of it is compiled; the store is then created and, by
+/// `Limits::apply_to`, given the growth limiter and its fuel; only then is
+/// the component instantiated, under both. A fuel limit is
 /// refused — naming the number — when the engine was not built with
 /// `Config::consume_fuel(true)`; it is never silently dropped.
 ///
