@@ -8,9 +8,11 @@
 //! memories a store may hold, and how large a component the host will even
 //! compile — all four settable from `app.toml` within a ceiling — plus
 //! three fixed bounds a manifest does not set: how many tables and core
-//! instances a store may hold and how large a table may be. wasmtime
-//! leaves table size unbounded by default; these carry the SSR path's
-//! numbers. Out of scope here: wall-clock timeouts (epoch interruption
+//! instances a store may hold and how large a table may be, at the SSR
+//! path's numbers. wasmtime leaves table size unbounded by default; the
+//! table-count bound is out of reach in this host (a component would need
+//! more than eight core modules that each declare a table) and is carried
+//! for parity. Out of scope here: wall-clock timeouts (epoch interruption
 //! plus a ticker thread).
 //!
 //! `app.toml` may set a bound anywhere between one and a host-side ceiling —
@@ -75,6 +77,8 @@ pub const MAX_COMPONENT_BYTES: usize =
     COMPONENT_BYTES_CEILING_MULTIPLE * DEFAULT_MAX_COMPONENT_BYTES;
 
 /// Tables on one store — the SSR path's number, not settable from a manifest.
+/// Out of reach in this host: wasmtime gives a core module one implicit
+/// table, so a component would need more than eight such modules to hit it.
 pub const MAX_TABLES: usize = 8;
 /// Elements in one table — the SSR path's number, not settable from a
 /// manifest. wasmtime leaves this unbounded by default.
@@ -286,6 +290,15 @@ mod tests {
         let v: toml::Value = toml::from_str("[limits]\ntimeout_ms = 3\n").unwrap();
         let err = Limits::from_manifest(&v).unwrap_err();
         assert!(err.contains("unknown limit `timeout_ms`"), "{err}");
+    }
+
+    /// The three fixed bounds are the SSR path's numbers, pinned here so a
+    /// change to any of them is a deliberate one.
+    #[test]
+    fn the_fixed_bounds_are_the_ssr_paths_numbers() {
+        assert_eq!(MAX_TABLES, 8);
+        assert_eq!(MAX_TABLE_ELEMENTS, 10_000);
+        assert_eq!(MAX_INSTANCES, 32);
     }
 
     /// Every ceiling is a small multiple of its default, so loosening stays

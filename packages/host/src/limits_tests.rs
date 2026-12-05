@@ -1,6 +1,7 @@
 //! End-to-end execution bounds on the production startup path
 //! (`start_app_from_manifest`): a guest that spins, a guest that grows its
-//! memory, a guest with two memories, and a component that is too big.
+//! memory, guests with two, three and four memories, a store with too many
+//! instances, a table that is too large, and a component that is too big.
 //! Every test but one drives the one-call path the app binary drives; the
 //! exception applies the bounds by hand to an engine built without fuel,
 //! which is the only way to reach that refusal.
@@ -216,10 +217,22 @@ const THREE_MEMORIES_WAT: &str = r#"
 )
 "#;
 
-/// The knob itself, at a value that is not the default: three memories
-/// instantiate under a limit of three and are refused under a limit of two.
+/// A component whose core module declares four linear memories.
+const FOUR_MEMORIES_WAT: &str = r#"
+(component
+  (core module $m (memory 1) (memory 1) (memory 1) (memory 1))
+  (core instance $i (instantiate $m))
+)
+"#;
+
+/// The knob itself, at values that are neither the default nor the
+/// ceiling: three memories instantiate under a limit of three and are
+/// refused under a limit of two; and the ceiling really admits four, so a
+/// ceiling that had sunk back to the default would refuse them here.
 #[test]
 fn the_memory_count_knob_discriminates_away_from_its_default() -> Result<()> {
+    let at_ceiling = format!("[limits]\nmax_memories = {}\n", crate::limits::MAX_MEMORIES);
+    start(at_ceiling.as_str(), FOUR_MEMORIES_WAT.as_bytes())?;
     start(
         "[limits]\nmax_memories = 3\n",
         THREE_MEMORIES_WAT.as_bytes(),
