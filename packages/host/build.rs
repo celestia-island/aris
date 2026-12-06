@@ -410,6 +410,27 @@ fn generate_interface_registration(
         );
     }
 
+    // Build-time guard: every body that registers a timer or a frame, on
+    // each of the interfaces that exposes one, must turn a refusal into a
+    // trap. A body that schedules but swallows the refusal (returning 0)
+    // would let a full store take work in silence, and no test binds the
+    // `window-or-worker-global-scope` seam at run time.
+    for (name, iface) in [
+        ("set-timeout", "platform-helpers"),
+        ("set-interval", "platform-helpers"),
+        ("request-animation-frame", "platform-helpers"),
+        ("set-timeout", "window-or-worker-global-scope"),
+        ("set-interval", "window-or-worker-global-scope"),
+        ("request-animation-frame", "animation-frame-provider"),
+    ] {
+        let body = platform_helper_body(name, iface)
+            .unwrap_or_else(|| panic!("build.rs: {iface}.{name} must generate a body"));
+        assert!(
+            body.contains("pending_work_trap"),
+            "build.rs: {iface}.{name} must trap on refusal, not return a default"
+        );
+    }
+
     code
 }
 
