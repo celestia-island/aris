@@ -1,5 +1,6 @@
 [site]
 title = "ARIS"
+logo = "https://celestia.world/logos/aris.webp"
 description = "Linux-standard distribution with a desktop for evernight & shittim-chest — built for HMI and host stations"
 
 cname = "aris.docs.celestia.world"
