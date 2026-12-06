@@ -66,10 +66,10 @@ fn line_of<'a>(stdout: &'a str, marker: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {marker:?} line in:\n{stdout}"))
 }
 
-/// With no `[limits]` table the binary prints the defaults and the six
-/// fixed bounds, each spelled out; removing either line reds this test
-/// (`MUT:print-lines-off`), and printing a stale number reds it too
-/// (`MUT:print-wrong`).
+/// With no `[limits]` table the binary prints the defaults and the fixed
+/// bounds on two lines, split by where their numbers come from; removing
+/// any line reds this test (`MUT:print-lines-off`), and printing a stale
+/// number reds it too (`MUT:print-wrong`).
 #[test]
 fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
     let app = AppDir::new("name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n");
@@ -80,9 +80,12 @@ fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
          max_memories: 2, max_component_bytes: 8388608 }"
     );
     assert_eq!(
-        line_of(&stdout, "fixed bounds:"),
-        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32 \
-         timers<=10000 frames<=1000 queued-events<=10000"
+        line_of(&stdout, "the SSR path's numbers:"),
+        "[aris-app] fixed bounds, the SSR path's numbers: tables<=8 table-elements<=10000 instances<=32"
+    );
+    assert_eq!(
+        line_of(&stdout, "this host's own:"),
+        "[aris-app] fixed bounds, this host's own: timers<=10000 frames<=1000 queued-events<=10000"
     );
 }
 
@@ -103,8 +106,11 @@ fn aris_app_prints_the_limits_the_manifest_asked_for() {
          max_memories: 3, max_component_bytes: 16777216 }"
     );
     assert_eq!(
-        line_of(&stdout, "fixed bounds:"),
-        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32 \
-         timers<=10000 frames<=1000 queued-events<=10000"
+        line_of(&stdout, "the SSR path's numbers:"),
+        "[aris-app] fixed bounds, the SSR path's numbers: tables<=8 table-elements<=10000 instances<=32"
+    );
+    assert_eq!(
+        line_of(&stdout, "this host's own:"),
+        "[aris-app] fixed bounds, this host's own: timers<=10000 frames<=1000 queued-events<=10000"
     );
 }

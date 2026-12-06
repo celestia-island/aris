@@ -461,7 +461,8 @@ pub fn schedule_frame(
 }
 
 /// The error a guest's timer or frame request returns when the store is
-/// full: wasmtime surfaces it as a trap carrying the message.
+/// full. wasmtime surfaces it to the guest as a trap; the host is the one
+/// that reads the message, in the error it gets back from the call.
 pub fn pending_work_trap(full: crate::limits::PendingWorkFull) -> wasmtime::Error {
     wasmtime::Error::msg(full.to_string())
 }
@@ -522,7 +523,8 @@ impl HostDomState {
     ///
     /// At most `MAX_QUEUED_EVENTS` events wait on one store: once the queue
     /// is full the remaining listeners are not queued, and the return value
-    /// says how many were dropped, so a caller learns of the truncation.
+    /// says how many were dropped, so whoever calls this learns of the
+    /// truncation. Only tests call it today.
     pub fn enqueue_event(
         &mut self,
         target: u64,

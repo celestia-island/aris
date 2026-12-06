@@ -3,9 +3,10 @@
 //! memory, guests with two, three and four memories, a store with too many
 //! instances or tables, a table that is too large, and a component that is
 //! too big.
-//! Every test but one drives the one-call path the app binary drives; the
-//! exception applies the bounds by hand to an engine built without fuel,
-//! which is the only way to reach that refusal.
+//! Every test but two drives the one-call path the app binary drives: one
+//! applies the bounds by hand to an engine built without fuel, which is the
+//! only way to reach that refusal, and one is arithmetic on the bounds and
+//! drives no path.
 
 use crate::host::{HostDomState, start_app_from_manifest};
 use crate::manifest::AppManifest;
@@ -482,6 +483,11 @@ fn a_store_holds_at_most_the_bound_of_pending_frames() -> Result<()> {
             "too many pending animation frames (limit {MAX_PENDING_FRAMES})"
         )),
         "the trap must name what is full and how many it holds: {msg}"
+    );
+    assert_eq!(
+        store.data().frames.len(),
+        MAX_PENDING_FRAMES,
+        "the store keeps exactly the bound across the trap"
     );
     Ok(())
 }
