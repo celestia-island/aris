@@ -411,12 +411,21 @@ pub const PUMP_ROUND_CAP: usize = 1000;
 pub const MIN_INTERVAL_MS: u64 = 4;
 
 /// Register a timer and return its id. `ms <= 0` fires on the next pump.
+/// Refused while the store already holds `MAX_PENDING_TIMERS` timers; the
+/// hostcall then traps (`pending_work_trap`), and the host reads the
+/// message in the error it gets back.
 pub fn schedule_timer(
     data: &mut HostDomState,
     callback_id: u64,
     ms: i32,
     every: Option<std::time::Duration>,
-) -> i32 {
+) -> Result<i32, crate::limits::PendingWorkFull> {
+    if data.timers.len() >= crate::limits::MAX_PENDING_TIMERS {
+        return Err(crate::limits::PendingWorkFull {
+            what: "timers",
+            limit: crate::limits::MAX_PENDING_TIMERS,
+        });
+    }
     let id = data.next_timer_id;
     data.next_timer_id = data.next_timer_id.wrapping_add(1);
     // Intervals get the browser-style clamp: an `ms <= 0` self-rescheduling
@@ -431,7 +440,32 @@ pub fn schedule_timer(
         fire_at: std::time::Instant::now() + std::time::Duration::from_millis(delay_ms),
         every: every.map(|d| d.max(std::time::Duration::from_millis(MIN_INTERVAL_MS))),
     });
-    id
+    Ok(id)
+}
+
+/// Register an animation-frame callback and return its id, refused while
+/// the store already holds `MAX_PENDING_FRAMES` of them.
+pub fn schedule_frame(
+    data: &mut HostDomState,
+    callback_id: u64,
+) -> Result<u32, crate::limits::PendingWorkFull> {
+    if data.frames.len() >= crate::limits::MAX_PENDING_FRAMES {
+        return Err(crate::limits::PendingWorkFull {
+            what: "animation frames",
+            limit: crate::limits::MAX_PENDING_FRAMES,
+        });
+    }
+    let id = data.next_frame_id;
+    data.next_frame_id = data.next_frame_id.wrapping_add(1);
+    data.frames.push(HostFrame { id, callback_id });
+    Ok(id)
+}
+
+/// The error a guest's timer or frame request returns when the store is
+/// full. wasmtime surfaces it to the guest as a trap; the host is the one
+/// that reads the message, in the error it gets back from the call.
+pub fn pending_work_trap(full: crate::limits::PendingWorkFull) -> wasmtime::Error {
+    wasmtime::Error::msg(full.to_string())
 }
 
 impl HostDomState {
@@ -487,7 +521,18 @@ impl HostDomState {
     /// capture/bubble ordering is deferred to the interaction slice along
     /// with the `capture` flag, which is stored but not yet consulted.
     /// No guest re-entry happens here — the pump drains later.
-    pub fn enqueue_event(&mut self, target: u64, event_type: &str, client_x: f64, client_y: f64) {
+    ///
+    /// At most `MAX_QUEUED_EVENTS` events wait on one store: once the queue
+    /// is full the remaining listeners are not queued, and the return value
+    /// says how many were dropped, so whoever calls this learns of the
+    /// truncation. Only tests call it today.
+    pub fn enqueue_event(
+        &mut self,
+        target: u64,
+        event_type: &str,
+        client_x: f64,
+        client_y: f64,
+    ) -> usize {
         // Collect matching listener ids first (borrow ends before queuing).
         let mut matched: Vec<u64> = Vec::new();
         for l in self.listeners.values() {
@@ -498,7 +543,12 @@ impl HostDomState {
             }
         }
         matched.sort_unstable(); // HashMap iteration order is not dispatch order
+        let mut dropped = 0;
         for id in matched {
+            if self.queue.len() >= crate::limits::MAX_QUEUED_EVENTS {
+                dropped += 1;
+                continue;
+            }
             self.queue.push_back(QueuedEvent {
                 listener_id: id,
                 target,
@@ -507,6 +557,7 @@ impl HostDomState {
                 client_y,
             });
         }
+        dropped
     }
 }
 
@@ -1849,7 +1900,8 @@ mod timer_e2e {
             0,
             4,
             Some(std::time::Duration::from_millis(4)),
-        );
+        )
+        .unwrap();
         // Pre-advance past the first deadline so the pump enters its loop.
         std::thread::sleep(std::time::Duration::from_millis(10));
         let fired = pump_timers(&mut store, &_instance).unwrap();
@@ -1872,7 +1924,7 @@ mod timer_e2e {
     fn a_queued_due_timer_fires() {
         let (mut store, _instance) = instantiate().unwrap();
         // Queue a timer host-side (same path the guest's set-timeout takes).
-        schedule_timer(store.data_mut(), 0, 0, None);
+        schedule_timer(store.data_mut(), 0, 0, None).unwrap();
         assert_eq!(store.data().timers.len(), 1, "the timer must be queued");
         let fired = pump_timers(&mut store, &_instance).unwrap();
         assert_eq!(fired, 1, "a due timer must fire exactly once");
@@ -1892,7 +1944,8 @@ mod timer_e2e {
             0,
             50,
             Some(std::time::Duration::from_millis(50)),
-        );
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(60));
         let fired = pump_timers(&mut store, &_instance).unwrap();
         assert_eq!(fired, 1, "the interval must fire once");

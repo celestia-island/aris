@@ -381,12 +381,19 @@ fn generate_interface_registration(
         code.push_str("}\n\n");
     }
 
-    // Build-time guard (runs on every build): the window-variant timer
-    // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
-    // the interface has no rAF pair; the window-side rAF seam is
-    // animation-frame-provider) MUST map to the real queue, not the old
-    // drop-the-id stubs. A regression fails the build.
+    // Build-time guard (runs on every build): every timer and frame
+    // body, on each of the interfaces that exposes one, must make the one
+    // call its kind needs — mapping to the real queue, not the old
+    // drop-the-id stubs. The call is matched with its opening paren, so a
+    // longer name that merely starts with it does not pass. A regression
+    // fails the build.
     for (name, iface) in [
+        ("set-timeout", "platform-helpers"),
+        ("set-interval", "platform-helpers"),
+        ("clear-timeout", "platform-helpers"),
+        ("clear-interval", "platform-helpers"),
+        ("request-animation-frame", "platform-helpers"),
+        ("cancel-animation-frame", "platform-helpers"),
         ("set-timeout", "window-or-worker-global-scope"),
         ("set-interval", "window-or-worker-global-scope"),
         ("clear-timeout", "window-or-worker-global-scope"),
@@ -395,17 +402,45 @@ fn generate_interface_registration(
         ("cancel-animation-frame", "animation-frame-provider"),
     ] {
         let body = platform_helper_body(name, iface)
-            .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
+            .unwrap_or_else(|| panic!("build.rs: {iface}.{name} must generate a body"));
+        // Each kind makes one call: the set pair registers through
+        // `schedule_timer`, rAF through `schedule_frame`, and each clear
+        // function prunes the queue it belongs to.
+        let must_call = match name {
+            "set-timeout" | "set-interval" => "schedule_timer(",
+            "request-animation-frame" => "schedule_frame(",
+            "clear-timeout" | "clear-interval" => "timers.retain(",
+            "cancel-animation-frame" => "frames.retain(",
+            _ => panic!("build.rs: {name} is not a timer or frame function"),
+        };
         assert!(
-            body.contains("schedule_timer")
-                || body.contains("frames.retain")
-                || body.contains("timers.retain")
-                || body.contains("frames.push"),
-            "build.rs: {name}'s window body must drive the host queue"
+            body.contains(must_call),
+            "build.rs: {iface}.{name}'s body must contain `{must_call}`; got {body}"
         );
         assert!(
             !body.contains("Ok((0,))"),
             "build.rs: {name}'s window body must not be the old drop-the-id stub"
+        );
+    }
+
+    // Build-time guard: every body that registers a timer or a frame, on
+    // each of the interfaces that exposes one, must turn a refusal into a
+    // trap. A body that schedules but swallows the refusal (returning 0)
+    // would let a full store take work in silence; the tests drive each
+    // seam, and this makes that shape fail to compile in the first place.
+    for (name, iface) in [
+        ("set-timeout", "platform-helpers"),
+        ("set-interval", "platform-helpers"),
+        ("request-animation-frame", "platform-helpers"),
+        ("set-timeout", "window-or-worker-global-scope"),
+        ("set-interval", "window-or-worker-global-scope"),
+        ("request-animation-frame", "animation-frame-provider"),
+    ] {
+        let body = platform_helper_body(name, iface)
+            .unwrap_or_else(|| panic!("build.rs: {iface}.{name} must generate a body"));
+        assert!(
+            body.contains("pending_work_trap"),
+            "build.rs: {iface}.{name} must trap on refusal, not return a default"
         );
     }
 
@@ -702,11 +737,8 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     if interface == "animation-frame-provider" {
         let body = match name {
             "request-animation-frame" => {
-                "let d = caller.data_mut();\n\
-                 let id = d.next_frame_id;\n\
-                 d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-                 d.frames.push(crate::host::HostFrame { id, callback_id: _callback });\n\
-                 Ok((id,))"
+                "Ok((crate::host::schedule_frame(caller.data_mut(), _callback)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "cancel-animation-frame" => {
                 "caller.data_mut().frames.retain(|f| f.id != _handle);\n\
@@ -727,12 +759,14 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
         let body = match name {
             "set-timeout" => {
                 "let ms = _timeout.unwrap_or(0).max(0);\n\
-                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None),))"
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "set-interval" => {
                 "let ms = _timeout.unwrap_or(0).max(0);\n\
                  let every = Some(std::time::Duration::from_millis(ms as u64));\n\
-                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every),))"
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "clear-timeout" | "clear-interval" => {
                 "if let Some(id) = _id {\n\
@@ -747,22 +781,21 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     }
     let body = match name {
         "set-timeout" => {
-            "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None),))"
+            "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "set-interval" => {
             "let every = Some(std::time::Duration::from_millis(_ms.max(0) as u64));\n\
-             Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, every),))"
+             Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, every)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "clear-timeout" | "clear-interval" => {
             "caller.data_mut().timers.retain(|t| t.id != _id);\n\
              Ok(())"
         }
         "request-animation-frame" => {
-            "let d = caller.data_mut();\n\
-             let id = d.next_frame_id;\n\
-             d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-             d.frames.push(crate::host::HostFrame { id, callback_id: _callback_id });\n\
-             Ok((id,))"
+            "Ok((crate::host::schedule_frame(caller.data_mut(), _callback_id)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "cancel-animation-frame" => {
             "caller.data_mut().frames.retain(|f| f.id != _id);\n\
