@@ -1,7 +1,8 @@
 //! The `aris_app` binary is the one place the applied bounds are printed
 //! for a human, so what it prints is checked by running it: an app dir
 //! holding the repository's website fixture, and the two lines read back
-//! and compared whole.
+//! and compared whole. Every claim below names its row in the mutation
+//! table (`MUT:print-lines-off`, `MUT:print-wrong`, `MUT:print-defaults`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,8 +67,9 @@ fn line_of<'a>(stdout: &'a str, marker: &str) -> &'a str {
 }
 
 /// With no `[limits]` table the binary prints the defaults and the three
-/// fixed bounds, each spelled out — the binary reads them from the
-/// library, so a stale copy typed into it would show here.
+/// fixed bounds, each spelled out. Removing either line reds this test
+/// (`MUT:print-lines-off`); printing a stale number reds it too
+/// (`MUT:print-wrong`).
 #[test]
 fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
     let app = AppDir::new("name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n");
@@ -84,8 +86,8 @@ fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
 }
 
 /// What the manifest asked for is what gets printed — every knob at a
-/// value away from its default, so a binary printing the defaults instead
-/// of the request would fail here.
+/// value away from its default, so a binary that prints the defaults
+/// instead of the request reds this test (`MUT:print-defaults`).
 #[test]
 fn aris_app_prints_the_limits_the_manifest_asked_for() {
     let app = AppDir::new(
