@@ -161,6 +161,32 @@ capabilities = ["fetch", "clock", "random"]
         }
     }
 
+    /// A bad `[limits]` table fails `parse` itself, naming the key — the
+    /// manifest is the level a caller sees, so the rejection must surface
+    /// here and not only inside `Limits::from_manifest`.
+    #[test]
+    fn a_bad_limits_table_fails_the_manifest_naming_the_key() {
+        for text in [
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\ntimeout_ms = 3\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\nfuel = 0\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\nlimits = 3\n",
+        ] {
+            let err = AppManifest::parse(text).expect_err("a bad [limits] table must fail");
+            assert!(
+                err.to_lowercase().contains("limit"),
+                "the error must name the limit: {err}"
+            );
+        }
+        let named = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\ntimeout_ms = 3\n",
+        )
+        .unwrap_err();
+        assert!(
+            named.contains("timeout_ms"),
+            "must name the unknown key: {named}"
+        );
+    }
+
     /// The `[limits]` table reaches `AppManifest::limits`; an absent table
     /// leaves the defaults.
     #[test]

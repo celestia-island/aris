@@ -172,6 +172,17 @@ fn a_spinning_guest_is_stopped_by_fuel() -> Result<()> {
     Ok(())
 }
 
+/// The largest budget a manifest may ask for is the one the store gets:
+/// a clamp on the way to the store would show here, where the parse-side
+/// test cannot see it.
+#[test]
+fn the_store_receives_the_ceiling_budget_when_a_manifest_asks_for_it() -> Result<()> {
+    let at_ceiling = format!("[limits]\nfuel = {}\n", crate::limits::MAX_FUEL);
+    let (store, _instance) = start(&at_ceiling, GUEST_WAT.as_bytes())?;
+    assert_eq!(store.get_fuel()?, crate::limits::MAX_FUEL);
+    Ok(())
+}
+
 /// A manifest cannot turn fuel off: every manifest fuel value is a positive
 /// integer, so the one-call path always configures the engine to consume
 /// fuel and always gives the store a budget. Without that, an embedder's
