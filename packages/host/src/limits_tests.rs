@@ -3,10 +3,10 @@
 //! memory, guests with two, three and four memories, a store with too many
 //! instances or tables, a table that is too large, and a component that is
 //! too big.
-//! Every test but two drives the one-call path the app binary drives: one
-//! applies the bounds by hand to an engine built without fuel, which is the
-//! only way to reach that refusal, and one is arithmetic on the bounds and
-//! drives no path.
+//! Tests that start a component go through `start_app_from_manifest`, the
+//! one-call path the app binary drives. Three start none: the hand-built
+//! engine refusal, which is the only way to reach it; the crate-root
+//! re-export check, which builds no store; and the arithmetic on the bounds.
 
 use crate::host::{HostDomState, start_app_from_manifest};
 use crate::manifest::AppManifest;
