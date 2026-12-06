@@ -98,12 +98,13 @@ fn a_store_cannot_hold_more_tables_than_the_ssr_path_allows() -> Result<()> {
 #[test]
 fn a_table_cannot_exceed_the_element_limit() -> Result<()> {
     start("", table_wat(crate::limits::MAX_TABLE_ELEMENTS).as_bytes())?;
-    let err = start(
+    let err = match start(
         "",
         table_wat(crate::limits::MAX_TABLE_ELEMENTS + 1).as_bytes(),
-    )
-    .err()
-    .expect("a table over the limit must not instantiate");
+    ) {
+        Ok(_) => panic!("a table over the limit instantiated: no bound refused it"),
+        Err(e) => e,
+    };
     let msg = format!("{err:#}").to_lowercase();
     // wasmtime's own words for the element bound, not any error that
     // happens to mention a table (the table-count refusal does).

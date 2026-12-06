@@ -80,8 +80,7 @@ pub const MAX_TABLES: usize = 8;
 /// manifest. wasmtime leaves this unbounded by default.
 pub const MAX_TABLE_ELEMENTS: usize = 10_000;
 /// Core instances on one store — the SSR path's number, not settable from a
-/// manifest. The instance count is also what bounds globals, which wasmtime
-/// meters nowhere else.
+/// manifest.
 pub const MAX_INSTANCES: usize = 32;
 
 impl Default for Limits {
