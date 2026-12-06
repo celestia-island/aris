@@ -276,8 +276,9 @@ mod tests {
     }
 
     /// The two fixed table bounds are the SSR path's too. The crate declares
-    /// no constant for either — the `8` and the `10_000` sit as literals in
-    /// its `apply_limits` — so there is nothing to read. This holds them by
+    /// no constant for either: the `8` and the `10_000` are literals written
+    /// when its `apply_limits` builds the store's `StoreLimits`, so there is
+    /// nothing to read. This holds them by
     /// behaviour instead: a store bounded by the crate itself admits the
     /// table at this host's number and refuses the one past it
     /// (`MUT:table-cap-drift`: either native cap moved;
@@ -288,7 +289,8 @@ mod tests {
 
         let mut config = Config::new();
         config.wasm_component_model(true);
-        // `apply_limits` sets a fuel budget, so the engine must meter fuel.
+        // `apply_limits` calls `set_fuel` on the store, and a store only
+        // meters fuel when its engine was built to.
         config.consume_fuel(true);
         let engine = Engine::new(&config).unwrap();
 
