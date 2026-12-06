@@ -300,6 +300,36 @@ fn the_memory_count_knob_discriminates_away_from_its_default() -> Result<()> {
     Ok(())
 }
 
+/// The size gate is inclusive at the limit: a component of exactly
+/// `max_component_bytes` bytes is admitted by the check and one byte more is
+/// refused. Both payloads are junk, so the verdict is the size gate and not
+/// compilation.
+#[test]
+fn the_size_gate_admits_exactly_the_limit_and_refuses_one_more() -> Result<()> {
+    let limit = 512usize;
+    let table = format!("[limits]\nmax_component_bytes = {limit}\n");
+    // At the limit: the check passes, so compilation is what refuses it.
+    let at = start(&table, &vec![0xFF; limit]).err();
+    if let Some(e) = &at {
+        let msg = format!("{e:#}");
+        assert!(
+            !msg.contains("max_component_bytes"),
+            "the size gate must admit exactly {limit} bytes: {msg}"
+        );
+    }
+    // One byte over: the size gate refuses it, naming the limit.
+    let over = start(&table, &vec![0xFF; limit + 1])
+        .err()
+        .expect("one byte over the limit must be refused");
+    let msg = format!("{over:#}");
+    assert!(
+        msg.contains(&format!("{} bytes", limit + 1)) && msg.contains("max_component_bytes"),
+        "the size gate must refuse {} bytes: {msg}",
+        limit + 1
+    );
+    Ok(())
+}
+
 /// The size check runs before compilation: two hundred bytes that are not a
 /// component at all are refused as too big, not as unparseable. A check
 /// moved after `Component::new` would surface a decode error instead.

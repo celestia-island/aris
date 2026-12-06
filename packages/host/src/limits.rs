@@ -316,6 +316,34 @@ mod tests {
         assert_eq!(Limits::default().fuel, Some(DEFAULT_FUEL));
     }
 
+    /// A manifest reaches each ceiling exactly, spelled out as the numbers
+    /// the documents promise (a billion units of fuel, 256 MiB, four
+    /// memories, 32 MiB) rather than as the constants — a ceiling that
+    /// drifted would otherwise move the assertion with it.
+    #[test]
+    fn a_manifest_reaches_each_ceiling_exactly() {
+        let v: toml::Value = toml::from_str(
+            "[limits]\nfuel = 1000000000\nmax_memory_bytes = 268435456\n\
+             max_memories = 4\nmax_component_bytes = 33554432\n",
+        )
+        .unwrap();
+        let got = Limits::from_manifest(&v).unwrap().unwrap();
+        assert_eq!(got.fuel, Some(1_000_000_000));
+        assert_eq!(got.max_memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(got.max_memories, 4);
+        assert_eq!(got.max_component_bytes, 32 * 1024 * 1024);
+        // And one more of each is refused, so the numbers above are ceilings.
+        for (key, over) in [
+            ("fuel", 1_000_000_001i64),
+            ("max_memory_bytes", 268_435_457),
+            ("max_memories", 5),
+            ("max_component_bytes", 33_554_433),
+        ] {
+            let v: toml::Value = toml::from_str(&format!("[limits]\n{key} = {over}\n")).unwrap();
+            assert!(Limits::from_manifest(&v).is_err(), "{key} past the ceiling");
+        }
+    }
+
     /// The three fixed bounds are the SSR path's numbers, pinned here so a
     /// change to any of them is a deliberate one.
     #[test]
