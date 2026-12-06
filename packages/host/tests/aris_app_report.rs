@@ -66,9 +66,9 @@ fn line_of<'a>(stdout: &'a str, marker: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {marker:?} line in:\n{stdout}"))
 }
 
-/// With no `[limits]` table the binary prints the defaults and the three
-/// fixed bounds, each spelled out. Removing either line reds this test
-/// (`MUT:print-lines-off`); printing a stale number reds it too
+/// With no `[limits]` table the binary prints the defaults and the six
+/// fixed bounds, each spelled out; removing either line reds this test
+/// (`MUT:print-lines-off`), and printing a stale number reds it too
 /// (`MUT:print-wrong`).
 #[test]
 fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
