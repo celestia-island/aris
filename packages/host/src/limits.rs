@@ -274,6 +274,70 @@ mod tests {
         assert_eq!(MAX_INSTANCES, tairitsu_ssr::limits::MAX_INSTANCES_PER_STORE);
     }
 
+    /// The two fixed table bounds are the SSR path's too, but the crate
+    /// keeps them as bare literals inside `apply_limits`, so there is no
+    /// constant to read. This holds them by behaviour: a store the crate
+    /// itself bounds refuses the table one past this host's number, and
+    /// admits one at it (`MUT:table-cap-drift`: either native cap moved;
+    /// `MUT:ssr-table-moved`: the crate's literal moved).
+    #[test]
+    fn the_table_bounds_are_the_ssr_paths_by_behaviour() {
+        use wasmtime::{Config, Engine, Store};
+
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        // `apply_limits` sets a fuel budget, so the engine must meter fuel.
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).unwrap();
+
+        // Instantiate one component under the crate's own limits and report
+        // whether it was admitted.
+        let ssr_admits = |wat: String| -> bool {
+            let mut store = Store::new(&engine, tairitsu_ssr::SsrHostState::new().unwrap());
+            tairitsu_ssr::apply_limits(&mut store, &tairitsu_ssr::RenderOptions::default())
+                .unwrap();
+            match wasmtime::component::Component::new(&engine, &wat) {
+                Ok(component) => {
+                    wasmtime::component::Linker::<tairitsu_ssr::SsrHostState>::new(&engine)
+                        .instantiate(&mut store, &component)
+                        .is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+
+        let tables = |n: usize| {
+            let decls: String = (0..n).map(|_| "(table 1 funcref)".to_string()).collect();
+            format!("(component (core module $m {decls}) (core instance $i (instantiate $m)))")
+        };
+        let one_table = |n: usize| {
+            format!(
+                "(component (core module $m (table {n} funcref)) (core instance $i (instantiate $m)))"
+            )
+        };
+
+        // The crate admits this host's number and refuses one past it: the
+        // two caps are the same number, held on both sides.
+        assert!(
+            ssr_admits(tables(MAX_TABLES)),
+            "the SSR path must admit {MAX_TABLES} tables — this host's fixed bound"
+        );
+        assert!(
+            !ssr_admits(tables(MAX_TABLES + 1)),
+            "the SSR path must refuse {} tables",
+            MAX_TABLES + 1
+        );
+        assert!(
+            ssr_admits(one_table(MAX_TABLE_ELEMENTS)),
+            "the SSR path must admit a {MAX_TABLE_ELEMENTS}-element table — this host's fixed bound"
+        );
+        assert!(
+            !ssr_admits(one_table(MAX_TABLE_ELEMENTS + 1)),
+            "the SSR path must refuse a {}-element table",
+            MAX_TABLE_ELEMENTS + 1
+        );
+    }
+
     #[test]
     fn a_manifest_without_limits_has_none() {
         let v: toml::Value = toml::from_str("name = \"a\"\n").unwrap();
