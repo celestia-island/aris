@@ -275,8 +275,9 @@ mod tests {
     }
 
     /// The two fixed table bounds are the SSR path's too, but the crate
-    /// keeps them as bare literals inside `apply_limits`, so there is no
-    /// constant to read. This holds them by behaviour: a store the crate
+    /// keeps them as bare literals inside `apply_limits` — the crate has no
+    /// `MAX_TABLES`/`MAX_TABLE_ELEMENTS` constant to read. This holds them
+    /// by behaviour: a store the crate
     /// itself bounds refuses the table one past this host's number, and
     /// admits one at it (`MUT:table-cap-drift`: either native cap moved;
     /// `MUT:ssr-table-moved`: the crate's literal moved).
