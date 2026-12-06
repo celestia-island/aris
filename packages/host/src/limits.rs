@@ -41,8 +41,9 @@ pub struct Limits {
 /// through the `tairitsu-ssr` crate, whose `limits.rs` holds that number,
 /// and the native host starts from the same one. This side is
 /// pinned by `the_defaults_match_the_ssr_path`, so a change here is a
-/// deliberate one. The pin compares against a literal and reads nothing
-/// from the SSR crate: a change there is reconciled by hand.
+/// deliberate one, and held to the crate's own constants by
+/// `the_native_defaults_are_the_ssr_crates_constants`, so a change there
+/// fails here as well.
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 /// 64 MiB per linear memory — the SSR path's per-memory bound.
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -249,6 +250,28 @@ mod tests {
         assert_eq!(l.max_memory_bytes, 64 * 1024 * 1024);
         assert_eq!(l.max_memories, 2);
         assert_eq!(l.max_component_bytes, 8 * 1024 * 1024);
+    }
+
+    /// The native defaults are the SSR crate's constants, read from the
+    /// crate rather than copied: when `tairitsu-ssr` moves one, this fails
+    /// and the two move together (`MUT:drift-ignored`: a native default
+    /// moved on its own; `MUT:ssr-moved`: the crate's value changed).
+    #[test]
+    fn the_native_defaults_are_the_ssr_crates_constants() {
+        assert_eq!(DEFAULT_FUEL, tairitsu_ssr::limits::DEFAULT_FUEL);
+        assert_eq!(
+            DEFAULT_MAX_MEMORY_BYTES,
+            tairitsu_ssr::limits::DEFAULT_MAX_MEMORY_BYTES
+        );
+        assert_eq!(
+            DEFAULT_MAX_MEMORIES,
+            tairitsu_ssr::limits::MAX_MEMORIES_PER_STORE
+        );
+        assert_eq!(
+            DEFAULT_MAX_COMPONENT_BYTES,
+            tairitsu_ssr::limits::MAX_COMPONENT_BYTES
+        );
+        assert_eq!(MAX_INSTANCES, tairitsu_ssr::limits::MAX_INSTANCES_PER_STORE);
     }
 
     #[test]
