@@ -255,7 +255,8 @@ mod tests {
     /// The native defaults are the SSR crate's constants, read from the
     /// crate rather than copied: when `tairitsu-ssr` moves one, this fails
     /// and the two move together (`MUT:drift-ignored`: a native default
-    /// moved on its own; `MUT:ssr-moved`: the crate's value changed).
+    /// moved on its own; `MUT:ssr-const-moved`: one of the crate's own
+    /// constants changed).
     #[test]
     fn the_native_defaults_are_the_ssr_crates_constants() {
         assert_eq!(DEFAULT_FUEL, tairitsu_ssr::limits::DEFAULT_FUEL);
