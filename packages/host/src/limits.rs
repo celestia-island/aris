@@ -93,8 +93,9 @@ pub const MAX_PENDING_FRAMES: usize = 1_000;
 pub const MAX_QUEUED_EVENTS: usize = 10_000;
 
 /// A request for more pending work than one store holds. Its message is
-/// what a guest sees when a timer or frame request traps, and what the
-/// event queue's caller reads to learn how much was not queued.
+/// what the host reads back when a guest's timer or frame request traps;
+/// the guest itself sees only a trap. The event queue does not use it:
+/// `enqueue_event` returns how many listeners it could not queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingWorkFull {
     pub what: &'static str,

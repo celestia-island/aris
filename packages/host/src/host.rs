@@ -412,7 +412,8 @@ pub const MIN_INTERVAL_MS: u64 = 4;
 
 /// Register a timer and return its id. `ms <= 0` fires on the next pump.
 /// Refused while the store already holds `MAX_PENDING_TIMERS` timers; the
-/// guest then sees the message as a trap (`pending_work_trap`).
+/// hostcall then traps (`pending_work_trap`), and the host reads the
+/// message in the error it gets back.
 pub fn schedule_timer(
     data: &mut HostDomState,
     callback_id: u64,

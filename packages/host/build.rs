@@ -396,13 +396,18 @@ fn generate_interface_registration(
     ] {
         let body = platform_helper_body(name, iface)
             .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
+        // The call each kind must make: the set pair and rAF register
+        // through the gated functions; the clear pair prunes the queue.
+        let must_call = match name {
+            "set-timeout" | "set-interval" => "schedule_timer",
+            "request-animation-frame" => "schedule_frame",
+            "clear-timeout" | "clear-interval" => "timers.retain",
+            "cancel-animation-frame" => "frames.retain",
+            _ => panic!("build.rs: {name} is not a timer or frame function"),
+        };
         assert!(
-            body.contains("schedule_timer")
-                || body.contains("schedule_frame")
-                || body.contains("frames.retain")
-                || body.contains("timers.retain")
-                || body.contains("frames.push"),
-            "build.rs: {name}'s window body must drive the host queue"
+            body.contains(must_call),
+            "build.rs: {iface}.{name}'s body must call {must_call}; got {body}"
         );
         assert!(
             !body.contains("Ok((0,))"),
@@ -413,8 +418,8 @@ fn generate_interface_registration(
     // Build-time guard: every body that registers a timer or a frame, on
     // each of the interfaces that exposes one, must turn a refusal into a
     // trap. A body that schedules but swallows the refusal (returning 0)
-    // would let a full store take work in silence, and no test binds the
-    // `window-or-worker-global-scope` seam at run time.
+    // would let a full store take work in silence; the tests drive each
+    // seam, and this makes that shape fail to compile in the first place.
     for (name, iface) in [
         ("set-timeout", "platform-helpers"),
         ("set-interval", "platform-helpers"),
