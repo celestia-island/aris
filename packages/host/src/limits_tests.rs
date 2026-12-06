@@ -409,6 +409,29 @@ fn the_re_exported_wasmtime_is_the_one_the_api_speaks() -> Result<()> {
     Ok(())
 }
 
+/// The bounded entry point is reachable from outside the crate: this names
+/// `load_component` and `HostDomState` through the crate root, the way an
+/// embedder does, so a visibility revert fails to compile here.
+#[test]
+fn the_bounded_entry_point_is_reachable_through_the_crate_root() -> Result<()> {
+    let entry: fn(
+        &wasmtime::Engine,
+        &wasmtime::component::Linker<HostDomState>,
+        &[u8],
+        i32,
+        i32,
+        crate::Capabilities,
+        crate::Limits,
+    ) -> anyhow::Result<(
+        wasmtime::Store<HostDomState>,
+        wasmtime::component::Instance,
+    )> = crate::load_component;
+    let _ = entry;
+    let _ = crate::host_dom;
+    let _ = crate::host_dom_mut;
+    Ok(())
+}
+
 /// A requested fuel limit is never silently dropped: on an engine that was
 /// not configured to consume fuel, applying the bounds is an error that
 /// names the number. The same bounds apply cleanly to an engine that was.
