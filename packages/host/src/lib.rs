@@ -22,5 +22,19 @@ pub mod bindings {
     });
 }
 
+pub mod limits;
 pub mod manifest;
-pub use host::{host_dom, host_dom_mut, start_app_from_manifest};
+pub use host::{
+    Capabilities, HostDomState, host_dom, host_dom_mut, load_component, start_app_from_manifest,
+};
+/// The execution bounds an embedder hands to `load_component`, or applies
+/// itself to a store it assembles.
+pub use limits::Limits;
+/// The wasmtime this crate's public API speaks. `Limits::apply_to` and
+/// `load_component` take its `Store` and `Linker`; name them through this
+/// re-export rather than declaring a `wasmtime` of your own, so the types
+/// are the same ones.
+pub use wasmtime;
+
+#[cfg(test)]
+mod limits_tests;

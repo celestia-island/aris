@@ -345,6 +345,12 @@ pub struct HostDomState {
     pub dom: HostDom,
     /// The declared capability set this host serves (P5).
     pub capabilities: Capabilities,
+    /// The store-level limiter wasmtime consults on every memory growth and,
+    /// at instantiation, for every memory, table and instance it creates.
+    /// Built from the bounds the state was created under; `Limits::apply_to`
+    /// installs the accessor that hands this object to the store, and until
+    /// that runs a store built from this state has no growth limit.
+    pub limiter: wasmtime::StoreLimits,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
     /// Events queued for the deferred pump, in dispatch order.
@@ -430,11 +436,33 @@ pub fn schedule_timer(
 
 impl HostDomState {
     pub fn new(width: i32, height: i32, capabilities: Capabilities) -> anyhow::Result<Self> {
+        Ok(Self::with_limits(
+            width,
+            height,
+            capabilities,
+            crate::limits::Limits::default(),
+        ))
+    }
+
+    /// A host state under explicit execution bounds. The growth limiter is
+    /// built here and parked on the state; it reaches a store, together
+    /// with the fuel when the bounds ask for one, only when
+    /// `Limits::apply_to` is called on that store.
+    /// A store built from this state by hand therefore has neither until
+    /// then; `load_component` and `start_app_from_manifest` apply both for
+    /// you.
+    pub fn with_limits(
+        width: i32,
+        height: i32,
+        capabilities: Capabilities,
+        limits: crate::limits::Limits,
+    ) -> Self {
         // `HostDom::new` seeds the whole default document (document, html,
         // head, body#app) with the ssr handle scheme; there must be exactly
         // one seed — a second one would detach the guest's output from the
         // painted tree.
-        Ok(Self {
+        let limiter = limits.store_limits();
+        Self {
             width,
             height,
             capabilities,
@@ -448,7 +476,8 @@ impl HostDomState {
             next_timer_id: 1,
             next_frame_id: 1,
             next_listener_id: 1,
-        })
+            limiter,
+        }
     }
 
     /// Queue an event for every listener whose type matches, walking the
@@ -532,7 +561,18 @@ pub fn build_linker(
     Ok(linker)
 }
 
-/// Load a WASM component and instantiate it against the host.
+/// Load a WASM component and instantiate it against the host, under the
+/// execution bounds in `limits`.
+///
+/// The bounds land in this order, each fail-closed: the component's size is
+/// checked before any of it is compiled; the store is then created and, by
+/// `Limits::apply_to`, given the growth limiter and its fuel; only then is
+/// the component instantiated, under both. A fuel limit is
+/// refused — naming the number — when the engine was not built with
+/// `Config::consume_fuel(true)`; it is never silently dropped.
+///
+/// One budget covers the store's whole life in this slice. Refuelling
+/// between host→guest turns belongs to the event-loop slice.
 pub fn load_component(
     engine: &wasmtime::Engine,
     linker: &wasmtime::component::Linker<HostDomState>,
@@ -540,12 +580,15 @@ pub fn load_component(
     width: i32,
     height: i32,
     capabilities: Capabilities,
+    limits: crate::limits::Limits,
 ) -> anyhow::Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
+    limits.check_component_size(wasm_bytes.len())?;
     let component = wasmtime::component::Component::new(engine, wasm_bytes)?;
-    let host = HostDomState::new(width, height, capabilities)?;
+    let host = HostDomState::with_limits(width, height, capabilities, limits);
     let mut store = wasmtime::Store::new(engine, host);
-    let _instance = linker.instantiate(&mut store, &component)?;
-    Ok((store, _instance))
+    limits.apply_to(&mut store)?;
+    let instance = linker.instantiate(&mut store, &component)?;
+    Ok((store, instance))
 }
 
 /// Read-only access to the live DOM (the app binary renders this).
@@ -560,7 +603,8 @@ pub fn host_dom_mut(store: &mut wasmtime::Store<HostDomState>) -> &mut blitz_dom
 
 /// One-call app startup from a parsed manifest: build the engine, the linker
 /// for the manifest's declared capabilities, and the component instance. The
-/// width/height come from the embedder's viewport.
+/// width/height come from the embedder's viewport; the execution bounds from
+/// the manifest's `[limits]` table, or the defaults.
 pub fn start_app_from_manifest(
     wasm_bytes: &[u8],
     manifest: &crate::manifest::AppManifest,
@@ -573,6 +617,7 @@ pub fn start_app_from_manifest(
 )> {
     let mut config = wasmtime::Config::new();
     config.wasm_component_model(true);
+    config.consume_fuel(manifest.limits.fuel.is_some());
     let engine = wasmtime::Engine::new(&config)?;
     let linker = build_linker(&engine, manifest.required_capabilities())?;
     let (store, instance) = load_component(
@@ -582,6 +627,7 @@ pub fn start_app_from_manifest(
         width,
         height,
         manifest.required_capabilities(),
+        manifest.limits,
     )?;
     Ok((store, instance, linker))
 }

@@ -2,8 +2,12 @@
 //!
 //! An app declares its identity (name / version), its entry (the component
 //! WASM path), the capabilities it needs (checked against the host's
-//! [`Capabilities`]), and an optional icon path. Parsing fails naming the
-//! first unknown capability — the same semantics as the capability gate:
+//! [`Capabilities`]), an optional icon path, and optionally the execution
+//! bounds it asks for (a `[limits]` table, see [`crate::limits::Limits`]).
+//! Parsing fails naming the first unknown capability, the same semantics
+//! as the capability gate. An unknown `[limits]` key is likewise rejected
+//! by name (see [`crate::limits::Limits::from_manifest`]), and the rest of
+//! the gate holds when the component is instantiated:
 //! a component that imports an interface the host does not serve fails
 //! instantiation naming the interface.
 
@@ -21,6 +25,9 @@ pub struct AppManifest {
     pub capabilities: BTreeSet<String>,
     /// Optional icon path.
     pub icon: Option<String>,
+    /// Execution bounds: the defaults, overridden key by key by an optional
+    /// `[limits]` table.
+    pub limits: crate::limits::Limits,
 }
 
 /// Capability names this host understands.
@@ -69,12 +76,17 @@ impl AppManifest {
                 capabilities.insert(name.to_string());
             }
         }
+        // Every limit in the table overrides one default; an absent table
+        // leaves all of them. An unknown key is refused by name; a
+        // non-table `limits` is refused with the shape it wanted.
+        let limits = crate::limits::Limits::from_manifest(&value)?.unwrap_or_default();
         Ok(Self {
             name,
             version,
             entry,
             capabilities,
             icon,
+            limits,
         })
     }
 
@@ -147,6 +159,51 @@ capabilities = ["fetch", "clock", "random"]
                 "wrong-typed capabilities must fail: {err}"
             );
         }
+    }
+
+    /// A bad `[limits]` table fails `parse` itself, naming the key — the
+    /// manifest is the level a caller sees, so the rejection must surface
+    /// here and not only inside `Limits::from_manifest`.
+    #[test]
+    fn a_bad_limits_table_fails_the_manifest_naming_the_key() {
+        for text in [
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\ntimeout_ms = 3\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\nfuel = 0\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\nlimits = 3\n",
+        ] {
+            let err = AppManifest::parse(text).expect_err("a bad [limits] table must fail");
+            assert!(
+                err.to_lowercase().contains("limit"),
+                "the error must name the limit: {err}"
+            );
+        }
+        let named = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\ntimeout_ms = 3\n",
+        )
+        .unwrap_err();
+        assert!(
+            named.contains("timeout_ms"),
+            "must name the unknown key: {named}"
+        );
+    }
+
+    /// The `[limits]` table reaches `AppManifest::limits`; an absent table
+    /// leaves the defaults.
+    #[test]
+    fn a_limits_table_reaches_the_manifest() {
+        let with = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\nfuel = 7\nmax_memories = 1\n",
+        )
+        .unwrap();
+        assert_eq!(with.limits.fuel, Some(7));
+        assert_eq!(with.limits.max_memories, 1);
+        assert_eq!(
+            with.limits.max_memory_bytes,
+            crate::limits::DEFAULT_MAX_MEMORY_BYTES
+        );
+        let without =
+            AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n").unwrap();
+        assert_eq!(without.limits, crate::limits::Limits::default());
     }
 
     #[test]
