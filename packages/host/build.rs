@@ -381,12 +381,19 @@ fn generate_interface_registration(
         code.push_str("}\n\n");
     }
 
-    // Build-time guard (runs on every build): the window-variant timer
-    // bodies (set-timeout / set-interval / clear-timeout / clear-interval —
-    // the interface has no rAF pair; the window-side rAF seam is
-    // animation-frame-provider) MUST map to the real queue, not the old
-    // drop-the-id stubs. A regression fails the build.
+    // Build-time guard (runs on every build): every timer and frame
+    // body, on each of the interfaces that exposes one, must make the one
+    // call its kind needs — mapping to the real queue, not the old
+    // drop-the-id stubs. The call is matched with its opening paren, so a
+    // longer name that merely starts with it does not pass. A regression
+    // fails the build.
     for (name, iface) in [
+        ("set-timeout", "platform-helpers"),
+        ("set-interval", "platform-helpers"),
+        ("clear-timeout", "platform-helpers"),
+        ("clear-interval", "platform-helpers"),
+        ("request-animation-frame", "platform-helpers"),
+        ("cancel-animation-frame", "platform-helpers"),
         ("set-timeout", "window-or-worker-global-scope"),
         ("set-interval", "window-or-worker-global-scope"),
         ("clear-timeout", "window-or-worker-global-scope"),
@@ -395,19 +402,20 @@ fn generate_interface_registration(
         ("cancel-animation-frame", "animation-frame-provider"),
     ] {
         let body = platform_helper_body(name, iface)
-            .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
-        // The call each kind must make: the set pair and rAF register
-        // through the gated functions; the clear pair prunes the queue.
+            .unwrap_or_else(|| panic!("build.rs: {iface}.{name} must generate a body"));
+        // Each kind makes one call: the set pair registers through
+        // `schedule_timer`, rAF through `schedule_frame`, and each clear
+        // function prunes the queue it belongs to.
         let must_call = match name {
-            "set-timeout" | "set-interval" => "schedule_timer",
-            "request-animation-frame" => "schedule_frame",
-            "clear-timeout" | "clear-interval" => "timers.retain",
-            "cancel-animation-frame" => "frames.retain",
+            "set-timeout" | "set-interval" => "schedule_timer(",
+            "request-animation-frame" => "schedule_frame(",
+            "clear-timeout" | "clear-interval" => "timers.retain(",
+            "cancel-animation-frame" => "frames.retain(",
             _ => panic!("build.rs: {name} is not a timer or frame function"),
         };
         assert!(
             body.contains(must_call),
-            "build.rs: {iface}.{name}'s body must call {must_call}; got {body}"
+            "build.rs: {iface}.{name}'s body must contain `{must_call}`; got {body}"
         );
         assert!(
             !body.contains("Ok((0,))"),
