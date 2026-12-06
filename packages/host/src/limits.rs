@@ -37,8 +37,9 @@ pub struct Limits {
     pub max_component_bytes: usize,
 }
 
-/// The SSR path (`aris-wasm`, through `tairitsu-ssr`) bounds a component at
-/// 100 M fuel; the native host starts from the same number. This side is
+/// The SSR path bounds a component at 100 M fuel: `aris-wasm` renders
+/// through the `tairitsu-ssr` crate, whose `limits.rs` holds that number,
+/// and the native host starts from the same one. This side is
 /// pinned by `the_defaults_match_the_ssr_path`, so a change here is a
 /// deliberate one. The pin compares against a literal and reads nothing
 /// from the SSR crate: a change there is reconciled by hand.
