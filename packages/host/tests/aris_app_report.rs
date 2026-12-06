@@ -81,7 +81,8 @@ fn aris_app_prints_the_defaults_and_the_fixed_bounds() {
     );
     assert_eq!(
         line_of(&stdout, "fixed bounds:"),
-        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32"
+        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32 \
+         timers<=10000 frames<=1000 queued-events<=10000"
     );
 }
 
@@ -103,6 +104,7 @@ fn aris_app_prints_the_limits_the_manifest_asked_for() {
     );
     assert_eq!(
         line_of(&stdout, "fixed bounds:"),
-        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32"
+        "[aris-app] fixed bounds: tables<=8 table-elements<=10000 instances<=32 \
+         timers<=10000 frames<=1000 queued-events<=10000"
     );
 }

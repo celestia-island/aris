@@ -341,6 +341,250 @@ fn the_size_gate_admits_exactly_the_limit_and_refuses_one_more() -> Result<()> {
     Ok(())
 }
 
+/// A guest that uses the real `platform-helpers` hostcalls: `timeouts(n)`
+/// calls `set-timeout(7, 0)` n times, `frames(n)` calls
+/// `request-animation-frame(9)` n times, `intervals(n)` calls
+/// `set-interval(5, 4)` n times, and `clear-first` calls `clear-timeout(1)`.
+const PENDING_WORK_WAT: &str = r#"
+(component
+  (type $st (func (param "callback-id" u64) (param "ms" s32) (result s32)))
+  (type $ct (func (param "id" s32)))
+  (type $raf (func (param "callback-id" u64) (result u32)))
+  (import "tairitsu-browser:full/platform-helpers@0.2.0" (instance $ph
+    (export "set-timeout" (func (type $st)))
+    (export "set-interval" (func (type $st)))
+    (export "clear-timeout" (func (type $ct)))
+    (export "request-animation-frame" (func (type $raf)))
+  ))
+  (alias export $ph "set-timeout" (func $set_timeout_import))
+  (alias export $ph "set-interval" (func $set_interval_import))
+  (alias export $ph "clear-timeout" (func $clear_timeout_import))
+  (alias export $ph "request-animation-frame" (func $raf_import))
+  (core func $set_timeout (canon lower (func $set_timeout_import)))
+  (core func $set_interval (canon lower (func $set_interval_import)))
+  (core func $clear_timeout (canon lower (func $clear_timeout_import)))
+  (core func $raf (canon lower (func $raf_import)))
+  (core module $m
+    (type $st (func (param i64 i32) (result i32)))
+    (type $ct (func (param i32)))
+    (type $raf (func (param i64) (result i32)))
+    (import "ph" "set-timeout" (func $set_timeout (type $st)))
+    (import "ph" "set-interval" (func $set_interval (type $st)))
+    (import "ph" "clear-timeout" (func $clear_timeout (type $ct)))
+    (import "ph" "raf" (func $raf (type $raf)))
+    (func $timeouts (param $n i32) (local $i i32)
+      (block $done (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (drop (call $set_timeout (i64.const 7) (i32.const 0)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l))))
+    (func $frames (param $n i32) (local $i i32)
+      (block $done (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (drop (call $raf (i64.const 9)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l))))
+    (func $intervals (param $n i32) (local $i i32)
+      (block $done (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (drop (call $set_interval (i64.const 5) (i32.const 4)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l))))
+    (func $clear_first (call $clear_timeout (i32.const 1)))
+    (export "timeouts" (func $timeouts))
+    (export "frames" (func $frames))
+    (export "intervals" (func $intervals))
+    (export "clear-first" (func $clear_first))
+  )
+  (core instance $i (instantiate $m
+    (with "ph" (instance
+      (export "set-timeout" (func $set_timeout))
+      (export "set-interval" (func $set_interval))
+      (export "clear-timeout" (func $clear_timeout))
+      (export "raf" (func $raf))))))
+  (alias core export $i "timeouts" (core func $timeouts_cf))
+  (alias core export $i "frames" (core func $frames_cf))
+  (alias core export $i "intervals" (core func $intervals_cf))
+  (alias core export $i "clear-first" (core func $clear_first_cf))
+  (type $n (func (param "n" u32)))
+  (func (export "timeouts") (type $n) (canon lift (core func $timeouts_cf)))
+  (func (export "frames") (type $n) (canon lift (core func $frames_cf)))
+  (func (export "intervals") (type $n) (canon lift (core func $intervals_cf)))
+  (func (export "clear-first") (canon lift (core func $clear_first_cf)))
+)
+"#;
+
+/// Call one of the guest's `(n: u32)` exports.
+fn call_n(
+    store: &mut Store<HostDomState>,
+    instance: &wasmtime::component::Instance,
+    name: &str,
+    n: u32,
+) -> wasmtime::Result<()> {
+    instance
+        .get_typed_func::<(u32,), ()>(&mut *store, name)?
+        .call(store, (n,))
+}
+
+/// A guest's timers are held up to the bound and the next `set-timeout`
+/// traps naming it (`MUT:timers-unbounded`: the bound check dropped from
+/// `schedule_timer`; `MUT:timers-no-trap`: the refusal made to return 0).
+#[test]
+fn a_store_holds_at_most_the_bound_of_pending_timers() -> Result<()> {
+    use crate::limits::MAX_PENDING_TIMERS;
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    call_n(&mut store, &instance, "timeouts", MAX_PENDING_TIMERS as u32)?;
+    assert_eq!(store.data().timers.len(), MAX_PENDING_TIMERS);
+
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    let err = call_n(
+        &mut store,
+        &instance,
+        "timeouts",
+        (MAX_PENDING_TIMERS + 1) as u32,
+    )
+    .expect_err("one timer over the bound must trap");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains(&format!(
+            "too many pending timers (limit {MAX_PENDING_TIMERS})"
+        )),
+        "the trap must name what is full and how many it holds: {msg}"
+    );
+    assert_eq!(
+        store.data().timers.len(),
+        MAX_PENDING_TIMERS,
+        "the store keeps exactly the bound across the trap"
+    );
+    Ok(())
+}
+
+/// A guest's animation frames are held up to the bound and the next
+/// `request-animation-frame` traps naming it (`MUT:frames-unbounded`).
+#[test]
+fn a_store_holds_at_most_the_bound_of_pending_frames() -> Result<()> {
+    use crate::limits::MAX_PENDING_FRAMES;
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    call_n(&mut store, &instance, "frames", MAX_PENDING_FRAMES as u32)?;
+    assert_eq!(store.data().frames.len(), MAX_PENDING_FRAMES);
+
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    let err = call_n(
+        &mut store,
+        &instance,
+        "frames",
+        (MAX_PENDING_FRAMES + 1) as u32,
+    )
+    .expect_err("one frame over the bound must trap");
+    let msg = format!("{err:#}").to_lowercase();
+    assert!(
+        msg.contains(&format!(
+            "too many pending animation frames (limit {MAX_PENDING_FRAMES})"
+        )),
+        "the trap must name what is full and how many it holds: {msg}"
+    );
+    Ok(())
+}
+
+/// Clearing a timer frees its slot for the next request (`MUT:clear-noop`:
+/// `clear-timeout` made to leave the queue alone).
+#[test]
+fn clearing_a_timer_frees_its_slot() -> Result<()> {
+    use crate::limits::MAX_PENDING_TIMERS;
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    call_n(&mut store, &instance, "timeouts", MAX_PENDING_TIMERS as u32)?;
+    instance
+        .get_typed_func::<(), ()>(&mut store, "clear-first")?
+        .call(&mut store, ())?;
+    assert_eq!(store.data().timers.len(), MAX_PENDING_TIMERS - 1);
+    call_n(&mut store, &instance, "timeouts", 1)?;
+    assert_eq!(store.data().timers.len(), MAX_PENDING_TIMERS);
+    Ok(())
+}
+
+/// An interval that fires takes its own slot back: the pump takes it out
+/// before the callback and puts it back after rescheduling, so a full store
+/// is not overflowed by rescheduling (`MUT:reschedule-extra`: the pump made
+/// to copy the timer instead of taking it out).
+#[test]
+fn a_firing_interval_keeps_its_own_slot_in_a_full_store() -> Result<()> {
+    use crate::limits::MAX_PENDING_TIMERS;
+    let (mut store, instance) = start("", PENDING_WORK_WAT.as_bytes())?;
+    call_n(&mut store, &instance, "intervals", 1)?;
+    call_n(
+        &mut store,
+        &instance,
+        "timeouts",
+        (MAX_PENDING_TIMERS - 1) as u32,
+    )?;
+    assert_eq!(store.data().timers.len(), MAX_PENDING_TIMERS);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    // The guest exports no `timer-callbacks`, so the pump stops at the
+    // callback call; the reschedule has happened by then.
+    let _ = crate::host::pump_timers(&mut store, &instance);
+    assert_eq!(
+        store.data().timers.len(),
+        MAX_PENDING_TIMERS,
+        "a rescheduled interval takes its own slot back, never a new one"
+    );
+    Ok(())
+}
+
+/// An event reaches at most the bound's listeners; the rest are not queued
+/// and the count comes back to the caller (`MUT:queue-silent`: the queue
+/// made to take every listener).
+#[test]
+fn an_event_queues_at_most_the_bound_and_reports_the_rest() -> Result<()> {
+    use crate::host::Listener;
+    use crate::limits::MAX_QUEUED_EVENTS;
+    let (mut store, _instance) = start("", GUEST_WAT.as_bytes())?;
+    let target = 5u64;
+    let listener = |id: u64| Listener {
+        id,
+        target,
+        event_type: "click".to_owned(),
+        capture: false,
+    };
+    for id in 0..MAX_QUEUED_EVENTS as u64 {
+        store.data_mut().listeners.insert(id, listener(id));
+    }
+    assert_eq!(store.data_mut().enqueue_event(target, "click", 0.0, 0.0), 0);
+    assert_eq!(store.data().queue.len(), MAX_QUEUED_EVENTS);
+
+    store.data_mut().queue.clear();
+    let extra = MAX_QUEUED_EVENTS as u64;
+    store.data_mut().listeners.insert(extra, listener(extra));
+    assert_eq!(
+        store.data_mut().enqueue_event(target, "click", 0.0, 0.0),
+        1,
+        "the listener past the bound is reported, not dropped in silence"
+    );
+    assert_eq!(store.data().queue.len(), MAX_QUEUED_EVENTS);
+    Ok(())
+}
+
+/// The three pending-work bounds, spelled out, and what their entries cost
+/// by struct size — at most 2% of the default memory bound (`MUT:bound-value`:
+/// a bound moved).
+#[test]
+fn the_pending_work_bounds_are_pinned_and_small_against_the_memory_bound() {
+    use crate::host::{HostFrame, HostTimer, QueuedEvent};
+    use crate::limits::{
+        DEFAULT_MAX_MEMORY_BYTES, MAX_PENDING_FRAMES, MAX_PENDING_TIMERS, MAX_QUEUED_EVENTS,
+    };
+    assert_eq!(MAX_PENDING_TIMERS, 10_000);
+    assert_eq!(MAX_PENDING_FRAMES, 1_000);
+    assert_eq!(MAX_QUEUED_EVENTS, 10_000);
+    // The structs' own bytes; an event's type string adds its length on top.
+    let bytes = std::mem::size_of::<HostTimer>() * MAX_PENDING_TIMERS
+        + std::mem::size_of::<HostFrame>() * MAX_PENDING_FRAMES
+        + std::mem::size_of::<QueuedEvent>() * MAX_QUEUED_EVENTS;
+    assert!(
+        bytes * 50 <= DEFAULT_MAX_MEMORY_BYTES,
+        "{bytes} bytes of pending work is more than 2% of the default memory bound"
+    );
+}
+
 /// The size check runs before compilation: two hundred bytes that are not a
 /// component at all are refused as too big, not as unparseable. A check
 /// moved after `Component::new` would surface a decode error instead.

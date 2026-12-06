@@ -398,6 +398,7 @@ fn generate_interface_registration(
             .unwrap_or_else(|| panic!("build.rs: {name} must generate a body"));
         assert!(
             body.contains("schedule_timer")
+                || body.contains("schedule_frame")
                 || body.contains("frames.retain")
                 || body.contains("timers.retain")
                 || body.contains("frames.push"),
@@ -702,11 +703,8 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     if interface == "animation-frame-provider" {
         let body = match name {
             "request-animation-frame" => {
-                "let d = caller.data_mut();\n\
-                 let id = d.next_frame_id;\n\
-                 d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-                 d.frames.push(crate::host::HostFrame { id, callback_id: _callback });\n\
-                 Ok((id,))"
+                "Ok((crate::host::schedule_frame(caller.data_mut(), _callback)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "cancel-animation-frame" => {
                 "caller.data_mut().frames.retain(|f| f.id != _handle);\n\
@@ -727,12 +725,14 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
         let body = match name {
             "set-timeout" => {
                 "let ms = _timeout.unwrap_or(0).max(0);\n\
-                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None),))"
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, None)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "set-interval" => {
                 "let ms = _timeout.unwrap_or(0).max(0);\n\
                  let every = Some(std::time::Duration::from_millis(ms as u64));\n\
-                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every),))"
+                 Ok((crate::host::schedule_timer(caller.data_mut(), _handler, ms, every)\n\
+                 .map_err(crate::host::pending_work_trap)?,))"
             }
             "clear-timeout" | "clear-interval" => {
                 "if let Some(id) = _id {\n\
@@ -747,22 +747,21 @@ fn platform_helper_body(name: &str, interface: &str) -> Option<String> {
     }
     let body = match name {
         "set-timeout" => {
-            "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None),))"
+            "Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, None)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "set-interval" => {
             "let every = Some(std::time::Duration::from_millis(_ms.max(0) as u64));\n\
-             Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, every),))"
+             Ok((crate::host::schedule_timer(caller.data_mut(), _callback_id, _ms, every)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "clear-timeout" | "clear-interval" => {
             "caller.data_mut().timers.retain(|t| t.id != _id);\n\
              Ok(())"
         }
         "request-animation-frame" => {
-            "let d = caller.data_mut();\n\
-             let id = d.next_frame_id;\n\
-             d.next_frame_id = d.next_frame_id.wrapping_add(1);\n\
-             d.frames.push(crate::host::HostFrame { id, callback_id: _callback_id });\n\
-             Ok((id,))"
+            "Ok((crate::host::schedule_frame(caller.data_mut(), _callback_id)\n\
+             .map_err(crate::host::pending_work_trap)?,))"
         }
         "cancel-animation-frame" => {
             "caller.data_mut().frames.retain(|f| f.id != _id);\n\

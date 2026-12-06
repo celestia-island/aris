@@ -52,15 +52,19 @@ fn main() -> anyhow::Result<()> {
     let (mut store, instance, _linker) =
         aris_host::start_app_from_manifest(&wasm, &manifest, width as i32, height as i32)?;
     // Printed after startup succeeds: the four bounds the manifest set,
-    // then the three fixed ones every store carries. Together they are
-    // what the component runs under; an embedder that applies bounds of
-    // its own prints its own.
+    // then the fixed ones every store carries. Together they are what the
+    // component runs under; an embedder that applies bounds of its own
+    // prints its own.
     println!("[aris-app] limits applied: {:?}", manifest.limits);
     println!(
-        "[aris-app] fixed bounds: tables<={} table-elements<={} instances<={}",
+        "[aris-app] fixed bounds: tables<={} table-elements<={} instances<={} \
+         timers<={} frames<={} queued-events<={}",
         aris_host::limits::MAX_TABLES,
         aris_host::limits::MAX_TABLE_ELEMENTS,
-        aris_host::limits::MAX_INSTANCES
+        aris_host::limits::MAX_INSTANCES,
+        aris_host::limits::MAX_PENDING_TIMERS,
+        aris_host::limits::MAX_PENDING_FRAMES,
+        aris_host::limits::MAX_QUEUED_EVENTS
     );
     println!("[aris-app] component instantiated");
 

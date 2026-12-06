@@ -84,6 +84,33 @@ pub const MAX_TABLE_ELEMENTS: usize = 10_000;
 /// manifest.
 pub const MAX_INSTANCES: usize = 32;
 
+/// Timers (`set-timeout` / `set-interval`) one store may hold. Fixed, not
+/// settable from a manifest.
+pub const MAX_PENDING_TIMERS: usize = 10_000;
+/// Animation frames (`request-animation-frame`) one store may hold. Fixed.
+pub const MAX_PENDING_FRAMES: usize = 1_000;
+/// Events one store may hold for the deferred pump. Fixed.
+pub const MAX_QUEUED_EVENTS: usize = 10_000;
+
+/// A request for more pending work than one store holds. Its message is
+/// what a guest sees when a timer or frame request traps, and what the
+/// event queue's caller reads to learn how much was not queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingWorkFull {
+    pub what: &'static str,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for PendingWorkFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "resource limit exceeded: too many pending {} (limit {})",
+            self.what, self.limit
+        )
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
