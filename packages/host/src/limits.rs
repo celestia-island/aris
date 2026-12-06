@@ -274,12 +274,12 @@ mod tests {
         assert_eq!(MAX_INSTANCES, tairitsu_ssr::limits::MAX_INSTANCES_PER_STORE);
     }
 
-    /// The two fixed table bounds are the SSR path's too, but the crate
-    /// keeps them as bare literals inside `apply_limits` — the crate has no
-    /// `MAX_TABLES`/`MAX_TABLE_ELEMENTS` constant to read. This holds them
-    /// by behaviour: a store the crate
-    /// itself bounds refuses the table one past this host's number, and
-    /// admits one at it (`MUT:table-cap-drift`: either native cap moved;
+    /// The two fixed table bounds are the SSR path's too. The crate declares
+    /// no constant for either — the `8` and the `10_000` sit as literals in
+    /// its `apply_limits` — so there is nothing to read. This holds them by
+    /// behaviour instead: a store bounded by the crate itself admits the
+    /// table at this host's number and refuses the one past it
+    /// (`MUT:table-cap-drift`: either native cap moved;
     /// `MUT:ssr-table-moved`: the crate's literal moved).
     #[test]
     fn the_table_bounds_are_the_ssr_paths_by_behaviour() {
