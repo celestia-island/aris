@@ -1303,7 +1303,9 @@ pub fn pump_events(
     store: &mut wasmtime::Store<HostDomState>,
     instance: &wasmtime::component::Instance,
 ) -> anyhow::Result<usize> {
-    // Same gate as `pump_timers`: nothing dispatches unless the app runs.
+    // Same gate as `pump_timers`, its own check: nothing dispatches unless
+    // the app runs (`MUT:state-gate`: this pump's check dropped, so a
+    // paused app keeps dispatching its events).
     if !store.data().lifecycle.runs_work() {
         return Ok(0);
     }
@@ -1872,8 +1874,8 @@ pub fn pump_timers(
     instance: &wasmtime::component::Instance,
 ) -> anyhow::Result<usize> {
     // A paused, stopped or destroyed app fires no timers; the timers stay
-    // armed, so resuming picks them up again (`MUT:state-gate`: the check
-    // dropped from either pump, so a paused app keeps doing work).
+    // armed, so resuming picks them up again (`MUT:state-gate`: this
+    // pump's check dropped, so a paused app keeps firing its timers).
     if !store.data().lifecycle.runs_work() {
         return Ok(0);
     }
