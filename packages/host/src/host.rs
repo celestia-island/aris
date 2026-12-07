@@ -1143,7 +1143,7 @@ mod run_tests {
         eprintln!("[host] DOM after run: {nodes} nodes ({elements} elements)");
 
         // The ssr path carries a known guest panic (`#app element not found`,
-        // `examples/website/src/lib.rs:30`) because its virtual DOM lacks a
+        // `examples\website\src\lib.rs:30`) because its virtual DOM lacks a
         // body#app seed. The native path seeds it, so the lookup succeeds and
         // `lifecycle::start` completes — see the outcome match below.
         match outcome {
@@ -2382,7 +2382,7 @@ mod tick_tests {
     /// THE dispatch seam over the real toolchain component, with the measured
     /// gap stated honestly. The website fixture (built by the real tairitsu
     /// toolchain upstream — its wasm embeds the source path
-    /// `examples/website/src/lib.rs`) registers listeners in
+    /// `examples\website\src\lib.rs`) registers listeners in
     /// `lifecycle::start`; the host queues one of the events the fixture
     /// itself subscribed to, and the pump dispatches it INTO the guest's
     /// `on-generic-event` export. That seam runs: the report counts it.
@@ -2417,8 +2417,7 @@ mod tick_tests {
         let handles_before = store.data().dom.next_handle;
 
         // The event the fixture itself subscribed to (mousemove, lowest id —
-        // the deterministic subject the other tests use; click measured the
-        // same unchanged-frames result).
+        // the deterministic subject the other tests use).
         let listener = store
             .data()
             .listeners
@@ -2430,9 +2429,14 @@ mod tick_tests {
         let dropped = store
             .data_mut()
             .enqueue_event(listener.1, "mousemove", 12.0, 34.0);
+        // `MUT:dispatch-count`: this assert relaxed, so the seam's one
+        // positive proof (the dispatch reached the guest) disappears.
         assert_eq!(dropped, 0, "the event must be queued");
 
         let report = tick(&mut store, &instance)?;
+        // `MUT:gap-values`: the tripwire message carries the run's numbers
+        // (printed here so `-- --nocapture` reproduces them).
+        eprintln!("[gap] pixels {} handles {}", before, handles_before);
         assert!(
             report.events >= 1,
             "the dispatch into the real component must run: {report:?}"
@@ -2440,6 +2444,7 @@ mod tick_tests {
 
         let after = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
         let handles_after = store.data().dom.next_handle;
+        eprintln!("[gap] pixels {} handles {}", after, handles_after);
         assert_eq!(
             before, after,
             "MEASURED GAP CLOSING: the real component now produces DOM work          (pixels {before} -> {after}, handles {handles_before} -> {handles_after}) —          update this test and the capability-benchmark row"
