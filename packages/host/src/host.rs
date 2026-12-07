@@ -1143,7 +1143,7 @@ mod run_tests {
         eprintln!("[host] DOM after run: {nodes} nodes ({elements} elements)");
 
         // The ssr path carries a known guest panic (`#app element not found`,
-        // `examples/website/src/lib.rs:30`) because its virtual DOM lacks a
+        // `examples\website\src\lib.rs:30`) because its virtual DOM lacks a
         // body#app seed. The native path seeds it, so the lookup succeeds and
         // `lifecycle::start` completes — see the outcome match below.
         match outcome {
@@ -2375,6 +2375,86 @@ mod tick_tests {
                 events: 2
             },
             "the whole queued set and the armed timer dispatch after stop→start"
+        );
+        Ok(())
+    }
+
+    /// THE dispatch seam over the real toolchain component, with the measured
+    /// gap stated honestly. The website fixture (built by the real tairitsu
+    /// toolchain upstream — its wasm embeds the source path
+    /// `examples\website\src\lib.rs`) registers listeners in
+    /// `lifecycle::start`; the host queues one of the events the fixture
+    /// itself subscribed to, and the pump dispatches it INTO the guest's
+    /// `on-mouse-event` export (the mouse family routes there — only
+    /// non-mouse types take the generic arm). That seam runs: the report
+    /// counts it.
+    ///
+    /// What does NOT close, measured: neither the pixels nor the DOM change.
+    /// `dom.next_handle` stays put (3886 -> 3886 on the recorded run) and the
+    /// rendered non-white pixel count is identical, because the fixture's
+    /// handlers produce no DOM work under today's stub surface — the gap the
+    /// capability benchmark records for this row. THIS TEST IS THE TRIPWIRE:
+    /// if a later slice completes that surface and the guest starts producing
+    /// DOM work, `before == after` here goes red, and this slice's honest
+    /// gap statement must be updated with it.
+    #[test]
+    fn the_real_component_takes_the_dispatch_and_says_what_it_does() -> Result<()> {
+        use aris_render::{RenderConfig, render_native_document};
+
+        let (mut store, instance) = instantiate()?;
+        let config = RenderConfig {
+            width: 800,
+            height: 600,
+            scale: 1.0,
+        };
+        let non_white = |f: &aris_render::Frame| -> usize {
+            f.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| !(px[0] == 255 && px[1] == 255 && px[2] == 255))
+                .count()
+        };
+        let before = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
+        let handles_before = store.data().dom.next_handle;
+
+        // The event the fixture itself subscribed to (mousemove, lowest id —
+        // the deterministic subject the other tests use).
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        let dropped = store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 12.0, 34.0);
+        // `MUT:dispatch-count`: this assert relaxed, so the seam's one
+        // positive proof (the dispatch reached the guest) disappears.
+        assert_eq!(dropped, 0, "the event must be queued");
+
+        let report = tick(&mut store, &instance)?;
+        // `MUT:gap-values`: the tripwire message carries the run's numbers
+        // (printed here so `-- --nocapture` reproduces them).
+        eprintln!("[gap] pixels {} handles {}", before, handles_before);
+        // Exactly one queued event, dispatched exactly once.
+        assert_eq!(
+            report.events, 1,
+            "the dispatch into the real component must run once: {report:?}"
+        );
+
+        let after = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
+        let handles_after = store.data().dom.next_handle;
+        eprintln!("[gap] pixels {} handles {}", after, handles_after);
+        assert_eq!(
+            before, after,
+            "MEASURED GAP CLOSING: the real component now produces DOM work          (pixels {before} -> {after}, handles {handles_before} -> {handles_after}) —          update this test and the capability-benchmark row"
+        );
+        assert_eq!(
+            handles_before, handles_after,
+            "MEASURED GAP CLOSING: the guest created or removed DOM nodes"
         );
         Ok(())
     }
