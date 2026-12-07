@@ -403,8 +403,9 @@ pub struct HostDomState {
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
     /// Monotone source for `QueuedEvent::propagation`: advanced when an
-    /// enqueue matches at least one listener (empty enqueues burn no id),
-    /// starting at 1 so 0 never names a propagation.
+    /// enqueue matches at least one listener (empty enqueues burn no id).
+    /// The field starts at 1 and ids are pre-incremented, so the first
+    /// emitted propagation is 2 — 0 never names a propagation.
     pub next_propagation: u64,
     /// Propagations cancelled by a guest's `stop-propagation` call. The
     /// pump drops queued events whose id is in here; entries persist after
