@@ -2379,6 +2379,78 @@ mod tick_tests {
         Ok(())
     }
 
+    /// THE dispatch seam over the real toolchain component, with the measured
+    /// gap stated honestly. The website fixture (built by the real tairitsu
+    /// toolchain upstream — its wasm embeds the source path
+    /// `examples/website/src/lib.rs`) registers listeners in
+    /// `lifecycle::start`; the host queues one of the events the fixture
+    /// itself subscribed to, and the pump dispatches it INTO the guest's
+    /// `on-generic-event` export. That seam runs: the report counts it.
+    ///
+    /// What does NOT close, measured: neither the pixels nor the DOM change.
+    /// `dom.next_handle` stays put (3886 -> 3886 on the recorded run) and the
+    /// rendered non-white pixel count is identical, because the fixture's
+    /// handlers produce no DOM work under today's stub surface — the gap the
+    /// capability benchmark records for this row. THIS TEST IS THE TRIPWIRE:
+    /// if a later slice completes that surface and the guest starts producing
+    /// DOM work, `before == after` here goes red, and this slice's honest
+    /// gap statement must be updated with it.
+    #[test]
+    fn the_real_component_takes_the_dispatch_and_says_what_it_does() -> Result<()> {
+        use aris_render::{RenderConfig, render_native_document};
+
+        let (mut store, instance) = instantiate()?;
+        let config = RenderConfig {
+            width: 800,
+            height: 600,
+            scale: 1.0,
+        };
+        let non_white = |f: &aris_render::Frame| -> usize {
+            f.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| !(px[0] == 255 && px[1] == 255 && px[2] == 255))
+                .count()
+        };
+        let before = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
+        let handles_before = store.data().dom.next_handle;
+
+        // The event the fixture itself subscribed to (mousemove, lowest id —
+        // the deterministic subject the other tests use; click measured the
+        // same unchanged-frames result).
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        let dropped = store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 12.0, 34.0);
+        assert_eq!(dropped, 0, "the event must be queued");
+
+        let report = tick(&mut store, &instance)?;
+        assert!(
+            report.events >= 1,
+            "the dispatch into the real component must run: {report:?}"
+        );
+
+        let after = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
+        let handles_after = store.data().dom.next_handle;
+        assert_eq!(
+            before, after,
+            "MEASURED GAP CLOSING: the real component now produces DOM work          (pixels {before} -> {after}, handles {handles_before} -> {handles_after}) —          update this test and the capability-benchmark row"
+        );
+        assert_eq!(
+            handles_before, handles_after,
+            "MEASURED GAP CLOSING: the guest created or removed DOM nodes"
+        );
+        Ok(())
+    }
+
     /// Both halves run, and each reports its own count — this is what makes
     /// the turn's composition checkable at all (`MUT:tick-half`: either pump
     /// call dropped). The ORDER of the two is not checkable yet: swapping
