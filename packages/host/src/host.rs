@@ -2652,6 +2652,36 @@ mod tick_tests {
         Ok(())
     }
 
+    /// A drain whose only event is cancelled leaves no publication behind:
+    /// the field is `None` at every drain boundary, because skipped events
+    /// never publish and every dispatched event is cleared after its call
+    /// (`MUT:dispatch-publish` covers the publication itself).
+    #[test]
+    fn a_cancelled_only_drain_leaves_no_publication() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+        let propagation = store.data().queue[0].propagation;
+        store.data_mut().stop_propagation(propagation);
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(report.events, 0, "the only event was cancelled");
+        assert_eq!(
+            store.data().dispatching_propagation,
+            None,
+            "no stale publication may cross a drain boundary"
+        );
+        Ok(())
+    }
+
     /// Both halves run, and each reports its own count — this is what makes
     /// the turn's composition checkable at all (`MUT:tick-half`: either pump
     /// call dropped). The ORDER of the two is not checkable yet: swapping
