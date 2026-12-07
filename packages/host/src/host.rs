@@ -279,6 +279,12 @@ pub struct Listener {
 #[derive(Debug, Clone)]
 pub struct QueuedEvent {
     pub listener_id: u64,
+    /// The physical event this dispatch belongs to: one `enqueue_event`
+    /// call fans out to every matching listener on the ancestor chain, and
+    /// all of those dispatches share one id — which is what
+    /// `stop-propagation` cancels (`MUT:propagation-stamp`: the stamp
+    /// dropped, so one stop cancels nothing).
+    pub propagation: u64,
     pub target: u64,
     pub event_type: String,
     /// Client coordinates for mouse events (f64.NaN-free defaults for
@@ -396,6 +402,19 @@ pub struct HostDomState {
     pub lifecycle: LifecycleState,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
+    /// Monotone source for `QueuedEvent::propagation` (starts at 1, so 0
+    /// never names a propagation).
+    pub next_propagation: u64,
+    /// Propagations cancelled by a guest's `stop-propagation` call. The
+    /// pump drops queued events whose id is in here; entries persist after
+    /// the drop (each is one `u64` per stop call, and a later `enqueue_event`
+    /// mints fresh ids that cannot collide).
+    pub cancelled_propagations: std::collections::HashSet<u64>,
+    /// The propagation being dispatched right now, if any: the hostcall
+    /// `stop-propagation` cancels this one. The host mints no per-event
+    /// handles yet, so the WIT `event: u64` argument is accepted and
+    /// ignored, and the call is documented as cancelling the current turn.
+    pub dispatching_propagation: Option<u64>,
     /// Events queued for the deferred pump, in dispatch order.
     pub queue: std::collections::VecDeque<QueuedEvent>,
     pub next_listener_id: u64,
@@ -544,6 +563,9 @@ impl HostDomState {
             height,
             capabilities,
             lifecycle: LifecycleState::Idle,
+            next_propagation: 1,
+            cancelled_propagations: std::collections::HashSet::new(),
+            dispatching_propagation: None,
             table: ResourceTable::new(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             dom: HostDom::new(),
@@ -587,6 +609,9 @@ impl HostDomState {
             }
         }
         matched.sort_unstable(); // HashMap iteration order is not dispatch order
+        if !matched.is_empty() {
+            self.next_propagation += 1;
+        }
         let mut dropped = 0;
         for id in matched {
             if self.queue.len() >= crate::limits::MAX_QUEUED_EVENTS {
@@ -595,6 +620,7 @@ impl HostDomState {
             }
             self.queue.push_back(QueuedEvent {
                 listener_id: id,
+                propagation: self.next_propagation,
                 target,
                 event_type: event_type.to_owned(),
                 client_x,
@@ -626,6 +652,12 @@ impl WasiView for HostDomState {
 }
 
 impl HostDomState {
+    /// Cancel a propagation: the pump drops every still-queued dispatch of
+    /// this id. Idempotent (`MUT:stop-idempotent`: a double stop un-cancels).
+    pub fn stop_propagation(&mut self, propagation: u64) {
+        self.cancelled_propagations.insert(propagation);
+    }
+
     /// Move to `next`, or refuse and say why. Every transition goes through
     /// here, so the legal edges are in one place (`MUT:state-guard`: a
     /// listed edge removed, or an unlisted one admitted — including a
@@ -983,9 +1015,18 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
     )?;
     event_target.func_wrap(
         "stop-propagation",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
          (_event,): (u64,)|
-         -> Result<(), wasmtime::Error> { Ok(()) },
+         -> Result<(), wasmtime::Error> {
+            // The host mints no per-event handles yet, so the WIT
+            // `event: u64` argument is accepted and ignored: the call
+            // cancels the propagation currently being dispatched, which is
+            // the one the caller is running inside.
+            if let Some(propagation) = caller.data().dispatching_propagation {
+                caller.data_mut().stop_propagation(propagation);
+            }
+            Ok(())
+        },
     )?;
     drop(event_target);
 
@@ -1325,10 +1366,23 @@ pub fn pump_events(
         };
         let Some(ev) = ev else { break };
 
-        // Skip listeners removed while queued.
+        // Skip listeners removed while queued, and dispatches whose
+        // propagation a guest stopped (`MUT:stop-drop`: the cancelled check
+        // dropped, so a stop leaves the sibling dispatches running).
         if !store.data().listeners.contains_key(&ev.listener_id) {
             continue;
         }
+        if store
+            .data()
+            .cancelled_propagations
+            .contains(&ev.propagation)
+        {
+            continue;
+        }
+
+        // Publish the propagation being dispatched: a guest calling
+        // `stop-propagation` from inside its callback cancels this one.
+        store.data_mut().dispatching_propagation = Some(ev.propagation);
 
         // Re-create the bindgen view per pumped event: it borrows the store
         // for its lifetime, and each guest call needs `&mut store` again.
@@ -2456,6 +2510,131 @@ mod tick_tests {
             handles_before, handles_after,
             "MEASURED GAP CLOSING: the guest created or removed DOM nodes"
         );
+        Ok(())
+    }
+
+    /// The real component's stop behaviour, MEASURED: one physical event
+    /// fans out to two listeners (the fixture's own + a second registered
+    /// the same way), and the real handler runs BOTH dispatches — it does
+    /// not stop a synthetic mousemove. The pump publishes the propagation
+    /// before dispatching (`MUT:dispatch-publish`: the publication dropped,
+    /// so a guest's stop-propagation call would cancel nothing), and the
+    /// fixture imports `stop-propagation`, so the hostcall is reachable
+    /// from it. If a fixture update starts stopping, the count reds and
+    /// the honest-gap statement must be revisited
+    /// (`MUT:stop-drop` lives on the pump's cancelled check).
+    #[test]
+    fn the_real_handlers_stop_behaviour_is_measured() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+
+        // The subject listener is the fixture's own (lowest-id mousemove).
+        // A SECOND listener on the same target makes the fan-out: one
+        // physical event, two dispatches. Registered exactly as the
+        // add-event-listener hostcall does.
+        let subject = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        let target = subject.1;
+        let second_id = store.data().next_listener_id;
+        store.data_mut().next_listener_id += 1;
+        store.data_mut().listeners.insert(
+            second_id,
+            Listener {
+                id: second_id,
+                target,
+                event_type: "mousemove".into(),
+                capture: false,
+            },
+        );
+
+        let dropped = store
+            .data_mut()
+            .enqueue_event(target, "mousemove", 5.0, 6.0);
+        assert_eq!(dropped, 0, "both listeners must be queued");
+        let propagation = store.data().queue[0].propagation;
+        assert_eq!(
+            store.data().queue.len(),
+            2,
+            "one physical event, two listeners, one propagation"
+        );
+
+        // Dispatch and MEASURE what the real handler does: does it call
+        // stop-propagation mid-drain? (Its import section contains
+        // `stop-propagation`, so the hostcall is reachable from it.)
+        let report = tick(&mut store, &instance)?;
+        eprintln!(
+            "[stop-propagation] real handler: dispatches run={} of 2; dispatching now = {:?}",
+            report.events,
+            store.data().dispatching_propagation
+        );
+        // MEASURED: the real handler does not stop a synthetic mousemove
+        // (both dispatches run). If a fixture update starts stopping, this
+        // assertion reds and the slice's gap statement must be revisited.
+        assert_eq!(report.events, 2);
+        assert_eq!(
+            store.data().dispatching_propagation,
+            Some(propagation),
+            "the pump must publish the propagation it dispatched"
+        );
+        Ok(())
+    }
+
+    /// Two physical events (two enqueue calls) have independent
+    /// propagations: stopping the first does not touch the second
+    /// (`MUT:propagation-stamp`: one id shared across enqueues).
+    #[test]
+    fn separate_enqueues_have_independent_propagations() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 3.0, 4.0);
+        let p1 = store.data().queue[0].propagation;
+        let p2 = store.data().queue[1].propagation;
+        assert_ne!(p1, p2, "two enqueues must not share a propagation id");
+
+        store.data_mut().stop_propagation(p1);
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(report.events, 1, "only the uncancelled propagation runs");
+        Ok(())
+    }
+
+    /// A stopped propagation is idempotent: stopping twice still cancels
+    /// (`MUT:stop-idempotent`: the second stop un-cancels).
+    #[test]
+    fn stopping_twice_still_cancels() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+        let propagation = store.data().queue[0].propagation;
+        store.data_mut().stop_propagation(propagation);
+        store.data_mut().stop_propagation(propagation);
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(report.events, 0, "a double stop still cancels");
         Ok(())
     }
 
