@@ -1305,7 +1305,9 @@ pub fn pump_events(
 ) -> anyhow::Result<usize> {
     // Same gate as `pump_timers`, its own check: nothing dispatches unless
     // the app runs (`MUT:state-gate`: this pump's check dropped, so a
-    // paused app keeps dispatching its events).
+    // paused app keeps dispatching its events). Like `pump_timers`, the
+    // check runs once at entry; a mid-drain transition does not stop the
+    // remaining dispatches — unreachable from a guest today.
     if !store.data().lifecycle.runs_work() {
         return Ok(0);
     }
@@ -1876,6 +1878,9 @@ pub fn pump_timers(
     // A paused, stopped or destroyed app fires no timers; the timers stay
     // armed, so resuming picks them up again (`MUT:state-gate`: this
     // pump's check dropped, so a paused app keeps firing its timers).
+    // The check runs ONCE at entry: a transition made during the drain
+    // does not stop the remaining dispatches — unreachable from a guest
+    // today, because nothing guest-facing can move the machine.
     if !store.data().lifecycle.runs_work() {
         return Ok(0);
     }
@@ -2329,14 +2334,17 @@ mod tick_tests {
         store
             .data_mut()
             .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 3.0, 4.0);
 
-        // Pause: nothing runs, and the queue holds.
+        // Pause: nothing runs, and the queue holds both.
         store
             .data_mut()
             .transition(LifecycleState::Paused)
             .map_err(|e| anyhow::anyhow!(e))?;
         assert_eq!(tick(&mut store, &instance)?, TickReport::default());
-        assert_eq!(store.data().queue.len(), 1);
+        assert_eq!(store.data().queue.len(), 2);
 
         // Stop, then start again: the machine accepts both edges.
         store
@@ -2348,11 +2356,16 @@ mod tick_tests {
             .transition(LifecycleState::Running)
             .map_err(|e| anyhow::anyhow!(e))?;
         // The whole queue dispatches on the first running turn — this is
-        // the documented reload shape, and the body says so.
+        // the documented reload shape, and the body says so. Both queued
+        // events and the still-armed timer run, which the full report pins.
         let report = tick(&mut store, &instance)?;
         assert_eq!(
-            report.events, 1,
-            "the queued event dispatches after stop→start"
+            report,
+            TickReport {
+                fired: 1,
+                events: 2
+            },
+            "the whole queued set and the armed timer dispatch after stop→start"
         );
         Ok(())
     }
