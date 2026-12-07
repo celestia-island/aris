@@ -1869,10 +1869,10 @@ impl TickReport {
 /// re-entry from a host call, and each stops at `PUMP_ROUND_CAP`.
 ///
 /// **The order is fixed here but not yet observable from a test.** Swapping
-/// the two calls leaves every test green, because no guest in this repo
-/// removes a listener or a timer from a callback: that is the only way a
-/// turn's two halves can interfere. Until a fixture can cancel from a
-/// callback, this sentence is the contract and nothing enforces it.
+/// the two calls leaves every test green. The website fixture imports the
+/// cancel hostcalls, but none of its callbacks issues one during the turn;
+/// a cancel issued from a timer or frame callback is the only thing that
+/// would make the order visible, and that fixture is not built yet.
 pub fn tick(
     store: &mut wasmtime::Store<HostDomState>,
     instance: &wasmtime::component::Instance,
@@ -1979,12 +1979,14 @@ mod tick_tests {
             .data_mut()
             .enqueue_event(listener.1, "mousemove", 3.0, 4.0);
 
-        // What `tick` does, step by step.
+        // What `tick` does, step by step (`MUT:tick-half` catches either
+        // half dropped or reordered).
         let fired = pump_timers(&mut store, &instance)?;
         let events = pump_events(&mut store, &instance)?;
         assert_eq!((fired, events), (1, 1));
 
-        // And the same turn through the one call that owns the order.
+        // And the same turn through the one call that owns the order
+        // (`MUT:tick-half` again: the counts come back only if both run).
         schedule_timer(store.data_mut(), 0, 0, None)?;
         store
             .data_mut()
