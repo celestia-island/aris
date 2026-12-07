@@ -2385,7 +2385,9 @@ mod tick_tests {
     /// `examples\website\src\lib.rs`) registers listeners in
     /// `lifecycle::start`; the host queues one of the events the fixture
     /// itself subscribed to, and the pump dispatches it INTO the guest's
-    /// `on-generic-event` export. That seam runs: the report counts it.
+    /// `on-mouse-event` export (the mouse family routes there — only
+    /// non-mouse types take the generic arm). That seam runs: the report
+    /// counts it.
     ///
     /// What does NOT close, measured: neither the pixels nor the DOM change.
     /// `dom.next_handle` stays put (3886 -> 3886 on the recorded run) and the
@@ -2437,9 +2439,10 @@ mod tick_tests {
         // `MUT:gap-values`: the tripwire message carries the run's numbers
         // (printed here so `-- --nocapture` reproduces them).
         eprintln!("[gap] pixels {} handles {}", before, handles_before);
-        assert!(
-            report.events >= 1,
-            "the dispatch into the real component must run: {report:?}"
+        // Exactly one queued event, dispatched exactly once.
+        assert_eq!(
+            report.events, 1,
+            "the dispatch into the real component must run once: {report:?}"
         );
 
         let after = non_white(&render_native_document(host_dom_mut(&mut store), &config)?);
