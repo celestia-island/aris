@@ -334,9 +334,6 @@ impl Capabilities {
     }
 }
 
-/// The host state that implements the browser-world interfaces: a
-/// `BaseDocument` the component mutates directly, the WASI context, and
-/// the event machinery (listeners + the deferred queue).
 /// Where the app is in its lifecycle. These are states, not methods: the
 /// only way to move is `HostDomState::transition`, and the guest-facing WIT
 /// still exposes only `start`. `Running` is the state that does work;
