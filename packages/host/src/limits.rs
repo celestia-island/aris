@@ -41,8 +41,9 @@ pub struct Limits {
 /// through the `tairitsu-ssr` crate, whose `limits.rs` holds that number,
 /// and the native host starts from the same one. This side is
 /// pinned by `the_defaults_match_the_ssr_path`, so a change here is a
-/// deliberate one. The pin compares against a literal and reads nothing
-/// from the SSR crate: a change there is reconciled by hand.
+/// deliberate one, and held to the crate's own constants by
+/// `the_native_defaults_are_the_ssr_crates_constants`, so a change there
+/// fails here as well.
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 /// 64 MiB per linear memory — the SSR path's per-memory bound.
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -249,6 +250,96 @@ mod tests {
         assert_eq!(l.max_memory_bytes, 64 * 1024 * 1024);
         assert_eq!(l.max_memories, 2);
         assert_eq!(l.max_component_bytes, 8 * 1024 * 1024);
+    }
+
+    /// The native defaults are the SSR crate's constants, read from the
+    /// crate rather than copied: when `tairitsu-ssr` moves one, this fails
+    /// and the two move together (`MUT:drift-ignored`: a native default
+    /// moved on its own; `MUT:ssr-const-moved`: one of the crate's own
+    /// constants changed).
+    #[test]
+    fn the_native_defaults_are_the_ssr_crates_constants() {
+        assert_eq!(DEFAULT_FUEL, tairitsu_ssr::limits::DEFAULT_FUEL);
+        assert_eq!(
+            DEFAULT_MAX_MEMORY_BYTES,
+            tairitsu_ssr::limits::DEFAULT_MAX_MEMORY_BYTES
+        );
+        assert_eq!(
+            DEFAULT_MAX_MEMORIES,
+            tairitsu_ssr::limits::MAX_MEMORIES_PER_STORE
+        );
+        assert_eq!(
+            DEFAULT_MAX_COMPONENT_BYTES,
+            tairitsu_ssr::limits::MAX_COMPONENT_BYTES
+        );
+        assert_eq!(MAX_INSTANCES, tairitsu_ssr::limits::MAX_INSTANCES_PER_STORE);
+    }
+
+    /// The two fixed table bounds are the SSR path's too. The crate declares
+    /// no constant for either: the `8` and the `10_000` are literals written
+    /// when its `apply_limits` builds the store's `StoreLimits`, so there is
+    /// nothing to read. This holds them by
+    /// behaviour instead: a store bounded by the crate itself admits the
+    /// table at this host's number and refuses the one past it
+    /// (`MUT:table-cap-drift`: either native cap moved;
+    /// `MUT:ssr-table-moved`: the crate's literal moved).
+    #[test]
+    fn the_table_bounds_are_the_ssr_paths_by_behaviour() {
+        use wasmtime::{Config, Engine, Store};
+
+        let mut config = Config::new();
+        config.wasm_component_model(true);
+        // `apply_limits` calls `set_fuel` on the store, and a store only
+        // meters fuel when its engine was built to.
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).unwrap();
+
+        // Instantiate one component under the crate's own limits and report
+        // whether it was admitted.
+        let ssr_admits = |wat: String| -> bool {
+            let mut store = Store::new(&engine, tairitsu_ssr::SsrHostState::new().unwrap());
+            tairitsu_ssr::apply_limits(&mut store, &tairitsu_ssr::RenderOptions::default())
+                .unwrap();
+            match wasmtime::component::Component::new(&engine, &wat) {
+                Ok(component) => {
+                    wasmtime::component::Linker::<tairitsu_ssr::SsrHostState>::new(&engine)
+                        .instantiate(&mut store, &component)
+                        .is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+
+        let tables = |n: usize| {
+            let decls: String = (0..n).map(|_| "(table 1 funcref)".to_string()).collect();
+            format!("(component (core module $m {decls}) (core instance $i (instantiate $m)))")
+        };
+        let one_table = |n: usize| {
+            format!(
+                "(component (core module $m (table {n} funcref)) (core instance $i (instantiate $m)))"
+            )
+        };
+
+        // The crate admits this host's number and refuses one past it: the
+        // two caps are the same number, held on both sides.
+        assert!(
+            ssr_admits(tables(MAX_TABLES)),
+            "the SSR path must admit {MAX_TABLES} tables — this host's fixed bound"
+        );
+        assert!(
+            !ssr_admits(tables(MAX_TABLES + 1)),
+            "the SSR path must refuse {} tables",
+            MAX_TABLES + 1
+        );
+        assert!(
+            ssr_admits(one_table(MAX_TABLE_ELEMENTS)),
+            "the SSR path must admit a {MAX_TABLE_ELEMENTS}-element table — this host's fixed bound"
+        );
+        assert!(
+            !ssr_admits(one_table(MAX_TABLE_ELEMENTS + 1)),
+            "the SSR path must refuse a {}-element table",
+            MAX_TABLE_ELEMENTS + 1
+        );
     }
 
     #[test]

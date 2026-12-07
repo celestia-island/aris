@@ -19,6 +19,9 @@ wasmtime-wasi = { version = "48", features = ["default"] }
 
 [dev-dependencies]
 aris-wasm = { path = "../wasm" }
+# Read by the drift test only: the native defaults are checked against the
+# SSR crate's own constants instead of a copy.
+tairitsu-ssr = "0.6"
 
 [features]
 # Gate for the async-flag acceptance test. NOTE: this feature does NOT gate
