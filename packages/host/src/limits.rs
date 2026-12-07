@@ -103,6 +103,8 @@ pub struct PendingWorkFull {
     pub limit: usize,
 }
 
+impl std::error::Error for PendingWorkFull {}
+
 impl std::fmt::Display for PendingWorkFull {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
