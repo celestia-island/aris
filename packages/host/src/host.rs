@@ -1854,7 +1854,10 @@ pub struct TickReport {
 }
 
 impl TickReport {
-    /// Nothing ran this turn — the caller can sleep instead of spinning.
+    /// No guest callback ran this turn — the caller can park instead of
+    /// spinning. A turn that popped an event for a since-removed listener
+    /// did host work without running a callback, so this reads `true` for
+    /// such a turn; the popped event is the host's to drop.
     pub fn is_idle(&self) -> bool {
         self.fired == 0 && self.events == 0
     }
