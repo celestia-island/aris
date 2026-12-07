@@ -359,7 +359,9 @@ pub enum LifecycleState {
     /// Frozen by a pause: timers and frames stop firing; queued events stay
     /// queued, and the store is otherwise intact.
     Paused,
-    /// Halted: like paused, but `start` may bring it back.
+    /// Halted: the same freeze as paused, and `start` may bring it back —
+    /// with the caveat the block above names: that start dispatches the
+    /// whole queued set, so the hold does not survive it.
     Stopped,
     /// Torn down: every transition refuses from here on.
     Destroyed,
