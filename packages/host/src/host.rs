@@ -2306,6 +2306,55 @@ mod tick_tests {
         Ok(())
     }
 
+    /// A stop→start cycle (the shape a reload would take) does NOT hold the
+    /// queued events the way a pause does: on the next running turn the
+    /// whole queue dispatches. The queue's survival across pause is the
+    /// entry gate's doing, not a property of every path back to `Running`
+    /// (`MUT:claim2-reload`: body claim 2 asserting the pause holds events
+    /// across a stop→start resume).
+    #[test]
+    fn a_stop_start_cycle_dispatches_the_whole_queue() -> anyhow::Result<()> {
+        let (mut store, instance) = super::tick_tests::instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+
+        // Pause: nothing runs, and the queue holds.
+        store
+            .data_mut()
+            .transition(LifecycleState::Paused)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(tick(&mut store, &instance)?, TickReport::default());
+        assert_eq!(store.data().queue.len(), 1);
+
+        // Stop, then start again: the machine accepts both edges.
+        store
+            .data_mut()
+            .transition(LifecycleState::Stopped)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        // The whole queue dispatches on the first running turn — this is
+        // the documented reload shape, and the body says so.
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(
+            report.events, 1,
+            "the queued event dispatches after stop→start"
+        );
+        Ok(())
+    }
+
     /// Both halves run, and each reports its own count — this is what makes
     /// the turn's composition checkable at all (`MUT:tick-half`: either pump
     /// call dropped). The ORDER of the two is not checkable yet: swapping
