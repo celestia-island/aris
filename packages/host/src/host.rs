@@ -2023,17 +2023,21 @@ mod tick_tests {
         Ok(())
     }
 
-    /// The loop exits after `MAX_IDLE_TICKS` consecutive idle ticks, well
-    /// before the cap (`MUT:loop-idle-exit`: the idle-exit branch removed,
-    /// so the loop runs to `max_ticks` instead of parking early).
+    /// The loop parks after exactly `MAX_IDLE_TICKS` consecutive idle
+    /// ticks, before the cap. The equality pins the boundary arithmetic
+    /// (`MUT:loop-idle-exit`: the exit removed, so the loop runs to
+    /// `max_ticks`; `MUT:idle-boundary`: `>=` loosened to `>`, so it
+    /// parks one turn late). The constant's value is a policy choice —
+    /// retuning it moves both the loop and this assertion together,
+    /// which is why no mutation here reds on the value alone.
     #[test]
     fn pump_loop_exits_after_consecutive_idle_ticks() -> Result<()> {
         let (mut store, instance) = instantiate()?;
         // Nothing is armed or queued: every tick is idle from the start.
         let (last, ran) = pump_loop(&mut store, &instance, 50)?;
-        assert!(
-            ran <= MAX_IDLE_TICKS,
-            "the loop must exit on idle after at most {MAX_IDLE_TICKS} turns, ran {ran}"
+        assert_eq!(
+            ran, MAX_IDLE_TICKS,
+            "an idle store must park after exactly {MAX_IDLE_TICKS} turns, ran {ran}"
         );
         assert!(
             last.is_idle(),
