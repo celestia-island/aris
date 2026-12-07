@@ -1889,6 +1889,45 @@ pub fn tick(
     Ok(TickReport { fired, events })
 }
 
+/// The maximum number of consecutive idle ticks the production loop will
+/// run before returning control to the caller. When the tick loop goes
+/// idle, the caller can park (sleep, wait for host input, or exit).
+pub const MAX_IDLE_TICKS: usize = 3;
+
+/// Run the host's loop for up to `max_ticks` turns or until the loop goes
+/// idle for `MAX_IDLE_TICKS` consecutive turns — whichever comes first.
+///
+/// Returns the last turn's report (so the caller knows whether work is
+/// still pending) and the total number of turns actually run. A caller
+/// that needs the loop to keep going past `max_ticks` calls this again;
+/// `TickReport::is_idle` on the returned report tells it whether the
+/// store still has work to do.
+///
+/// (`MUT:loop-cap`: the `max_ticks` ceiling dropped;
+/// `MUT:loop-idle-exit`: the idle-exit branch dropped.)
+pub fn pump_loop(
+    store: &mut wasmtime::Store<HostDomState>,
+    instance: &wasmtime::component::Instance,
+    max_ticks: usize,
+) -> anyhow::Result<(TickReport, usize)> {
+    let mut last = TickReport::default();
+    let mut ran = 0usize;
+    let mut idle_run = 0usize;
+    for _ in 0..max_ticks {
+        last = tick(store, instance)?;
+        ran += 1;
+        if last.is_idle() {
+            idle_run += 1;
+            if idle_run >= MAX_IDLE_TICKS {
+                break;
+            }
+        } else {
+            idle_run = 0;
+        }
+    }
+    Ok((last, ran))
+}
+
 #[cfg(test)]
 mod tick_tests {
     use super::*;
@@ -1969,6 +2008,41 @@ mod tick_tests {
         let report = tick(&mut store, &instance)?;
         assert!(report.is_idle(), "an empty turn must report itself idle");
         assert_eq!(report, TickReport::default());
+        Ok(())
+    }
+
+    /// The production loop respects its cap: `ran` never exceeds
+    /// `max_ticks` (`MUT:loop-cap`: the ceiling removed from the loop,
+    /// letting the loop run past its cap until it goes idle).
+    #[test]
+    fn pump_loop_respects_its_cap() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        let (_, ran) = pump_loop(&mut store, &instance, 1)?;
+        assert_eq!(ran, 1, "exactly one tick when max_ticks is 1");
+        Ok(())
+    }
+
+    /// The loop parks after exactly `MAX_IDLE_TICKS` consecutive idle
+    /// ticks, before the cap. The equality pins the boundary arithmetic
+    /// (`MUT:loop-idle-exit`: the exit removed, so the loop runs to
+    /// `max_ticks`; `MUT:idle-boundary`: `>=` loosened to `>`, so it
+    /// parks one turn late). The constant's value is a policy choice —
+    /// retuning it moves both the loop and this assertion together,
+    /// which is why no mutation here reds on the value alone.
+    #[test]
+    fn pump_loop_exits_after_consecutive_idle_ticks() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        // Nothing is armed or queued: every tick is idle from the start.
+        let (last, ran) = pump_loop(&mut store, &instance, 50)?;
+        assert_eq!(
+            ran, MAX_IDLE_TICKS,
+            "an idle store must park after exactly {MAX_IDLE_TICKS} turns, ran {ran}"
+        );
+        assert!(
+            last.is_idle(),
+            "the loop parked because the last turn was idle"
+        );
         Ok(())
     }
 

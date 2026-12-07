@@ -43,11 +43,17 @@ impl Drop for AppDir {
 /// Run the binary on `app` and return its stdout; a failed run panics with
 /// both streams.
 fn stdout_of(app: &AppDir) -> String {
+    stdout_of_with(app, &[])
+}
+
+/// Same, with extra arguments appended after the four positionals.
+fn stdout_of_with(app: &AppDir, extra: &[&str]) -> String {
     let out = app.0.join("out.rgba");
     let output = Command::new(env!("CARGO_BIN_EXE_aris_app"))
         .arg(&app.0)
         .arg(&out)
         .args(["320", "240"])
+        .args(extra)
         .output()
         .expect("aris_app runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -112,5 +118,43 @@ fn aris_app_prints_the_limits_the_manifest_asked_for() {
     assert_eq!(
         line_of(&stdout, "this host's own:"),
         "[aris-app] fixed bounds, this host's own: timers<=10000 frames<=1000 queued-events<=10000"
+    );
+}
+
+/// `--ticks N` drives the host's loop and says what it did
+/// (`MUT:loop-wired`: the flag parsed but the loop not run, so the line
+/// disappears or reports 0 turns).
+#[test]
+fn aris_app_runs_the_event_loop_when_asked() {
+    let app = AppDir::new("name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n");
+    let stdout = stdout_of_with(&app, &["--ticks", "4"]);
+    let line = line_of(&stdout, "loop ran");
+    assert!(
+        line.contains("turn(s) of at most 4"),
+        "the ceiling the caller asked for must be named: {line}"
+    );
+    assert!(
+        line.contains("idle="),
+        "the last turn's state must be reported: {line}"
+    );
+    // The loop really ran: a binary that parses the flag but never calls
+    // `pump_loop` would print zero turns and still satisfy the two checks
+    // above (`MUT:loop-wired`).
+    assert!(
+        !line.contains("loop ran 0 turn(s)"),
+        "the loop must actually run when asked: {line}"
+    );
+}
+
+/// Without `--ticks` the binary renders immediately — the loop line is
+/// absent, which is what keeps the flag opt-in (`MUT:loop-always-on`: the
+/// loop run unconditionally, printing the line for a plain invocation).
+#[test]
+fn aris_app_skips_the_loop_without_the_flag() {
+    let app = AppDir::new("name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n");
+    let stdout = stdout_of(&app);
+    assert!(
+        !stdout.contains("loop ran"),
+        "the loop must not run unless asked:\n{stdout}"
     );
 }

@@ -1,12 +1,14 @@
 //! The app-host binary (P7 slice 4): read an `app.toml`, start the app
-//! through `start_app_from_manifest`, run `lifecycle::start`, and render
-//! the resulting DOM to pixels through the native funnel.
+//! through `start_app_from_manifest`, run `lifecycle::start`, and — when
+//! asked — drive the host's event loop before rendering the resulting DOM
+//! to pixels through the native funnel.
 //!
-//! The event loop (timers + rAF) needs aris-render's `JsRuntime` composed
-//! with the host's DOM — recorded in P7-residual as the next slice's work;
-//! this binary proves the manifest → component → DOM → pixels pipeline.
+//! Usage: aris_app <app-dir> <out.rgba> [width] [height] [--ticks N]
 //!
-//! Usage: aris_app <app-dir> <out.rgba> [width] [height]
+//! `--ticks N` runs up to N turns of `pump_loop` (which parks on its own
+//! once the store goes idle for `MAX_IDLE_TICKS` turns) before rendering,
+//! and prints how many turns ran and what the last one did. Without it the
+//! binary renders immediately, which is what it did before this flag.
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,24 @@ fn main() -> anyhow::Result<()> {
         .context("missing <out.rgba>")?;
     let width: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1200);
     let height: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(900);
+    // `--ticks N` (the flag may sit anywhere after the four positionals).
+    let mut ticks: usize = 0;
+    let rest: Vec<String> = args.collect();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--ticks" {
+            let n = rest.get(i + 1).context("--ticks needs a number")?;
+            ticks = n
+                .parse()
+                .with_context(|| format!("--ticks must be a number, got {n}"))?;
+            i += 2;
+        } else {
+            anyhow::bail!(
+                "unknown argument: {} (usage: aris_app <app-dir> <out.rgba> [width] [height] [--ticks N])",
+                rest[i]
+            );
+        }
+    }
 
     let manifest_path = Path::new(&app_dir).join("app.toml");
     let manifest = aris_host::manifest::AppManifest::parse(
@@ -78,6 +98,19 @@ fn main() -> anyhow::Result<()> {
             Ok(Err(e)) => anyhow::bail!("lifecycle::start rejected: {e}"),
             Err(e) => return Err(e.into()),
         }
+    }
+
+    // Drive the event loop when asked. `pump_loop` stops on its own once
+    // the store has been idle for `MAX_IDLE_TICKS` turns, so a `--ticks`
+    // larger than the actual work is a ceiling, not a promise.
+    if ticks > 0 {
+        let (last, ran) = aris_host::host::pump_loop(&mut store, &instance, ticks)?;
+        println!(
+            "[aris-app] loop ran {ran} turn(s) of at most {ticks}; last turn fired {} timer/frame callback(s), dispatched {} event(s), idle={}",
+            last.fired,
+            last.events,
+            last.is_idle()
+        );
     }
 
     // Render the resulting DOM through the native funnel.
