@@ -336,9 +336,11 @@ impl Capabilities {
 
 /// Where the app is in its lifecycle. These are states, not methods: the
 /// only way to move is `HostDomState::transition`, and the guest-facing WIT
-/// still exposes only `start`. `Running` is the state that does work;
-/// `Paused` and `Stopped` freeze it with their timers and events intact;
-/// `Destroyed` is final.
+/// still exposes only `start`. `Running` is the state that does work.
+/// `Paused` freezes the app with its timers and events intact: resuming
+/// runs what was held. `Stopped` freezes the same way, but a later start
+/// dispatches the whole queued set on its first running turn — the shape
+/// a reload would take. `Destroyed` is final.
 ///
 /// This is the host's own state, not a WIT surface: the WIT `lifecycle`
 /// interface still declares only `start`, because the repository's website
@@ -2097,7 +2099,10 @@ mod lifecycle_tests {
         let mut refused = 0;
         for from in all {
             for to in all {
-                if legal.contains(&(from, to)) || from == to {
+                // Self-edges are refused too: a transition that changes
+                // nothing is not an edge, and admitting one must red this
+                // test (`MUT:state-guard`: the matcher widened).
+                if legal.contains(&(from, to)) {
                     continue;
                 }
                 let mut s = state();
@@ -2113,8 +2118,9 @@ mod lifecycle_tests {
                 refused += 1;
             }
         }
-        // 25 ordered pairs minus 7 legal minus 5 self-edges.
-        assert_eq!(refused, 13, "every illegal pair was exercised");
+        // 25 ordered pairs minus 7 legal: the other 18 — 13 cross-state
+        // pairs plus 5 self-edges — all refuse.
+        assert_eq!(refused, 18, "every non-listed pair was exercised");
     }
 
     /// `destroy` is the one-way door: nothing moves out of `Destroyed`.
