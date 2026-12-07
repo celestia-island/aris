@@ -169,6 +169,6 @@ fn aris_app_reports_the_running_lifecycle_state() {
     let stdout = stdout_of(&app);
     assert_eq!(
         line_of(&stdout, "lifecycle state:"),
-        "[aris-app] lifecycle state: running"
+        "[aris-app] lifecycle state: Running"
     );
 }

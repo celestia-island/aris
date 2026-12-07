@@ -337,10 +337,11 @@ impl Capabilities {
 /// The host state that implements the browser-world interfaces: a
 /// `BaseDocument` the component mutates directly, the WASI context, and
 /// the event machinery (listeners + the deferred queue).
-/// Where the app is in its lifecycle. The transitions are the ones a page
-/// has: `start` builds the DOM, `pause` freezes timers and frames,
-/// `resume` unfreezes, `stop` halts but may restart, and `destroy` is the
-/// one-way door every later call refuses.
+/// Where the app is in its lifecycle. These are states, not methods: the
+/// only way to move is `HostDomState::transition`, and the guest-facing WIT
+/// still exposes only `start`. `Running` is the state that does work;
+/// `Paused` and `Stopped` freeze it with their timers and events intact;
+/// `Destroyed` is final.
 ///
 /// This is the host's own state, not a WIT surface: the WIT `lifecycle`
 /// interface still declares only `start`, because the repository's website
@@ -372,6 +373,10 @@ impl LifecycleState {
     }
 }
 
+/// The host state that implements the browser-world interfaces: a
+/// `BaseDocument` the component mutates directly, the WASI context, the
+/// lifecycle machine, and the event machinery (listeners + the deferred
+/// queue).
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
