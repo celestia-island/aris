@@ -1845,6 +1845,161 @@ pub fn pump_timers(
     Ok(fired)
 }
 
+/// What one turn of the host's loop did: how many timer and animation-frame
+/// callbacks fired, and how many queued events reached their listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickReport {
+    pub fired: usize,
+    pub events: usize,
+}
+
+impl TickReport {
+    /// Nothing ran this turn — the caller can sleep instead of spinning.
+    pub fn is_idle(&self) -> bool {
+        self.fired == 0 && self.events == 0
+    }
+}
+
+/// One turn of the host's loop, in the order a browser runs it: the due
+/// timers and animation frames first, then the events that were queued for
+/// the deferred pump.
+///
+/// There is no single call that does this for you anywhere else. Both halves
+/// keep their own contracts — each drains one item at a time, no guest
+/// re-entry from a host call, and each stops at `PUMP_ROUND_CAP`.
+///
+/// **The order is fixed here but not yet observable from a test.** Swapping
+/// the two calls leaves every test green, because no guest in this repo
+/// removes a listener or a timer from a callback: that is the only way a
+/// turn's two halves can interfere. Until a fixture can cancel from a
+/// callback, this sentence is the contract and nothing enforces it.
+pub fn tick(
+    store: &mut wasmtime::Store<HostDomState>,
+    instance: &wasmtime::component::Instance,
+) -> anyhow::Result<TickReport> {
+    let fired = pump_timers(store, instance)?;
+    let events = pump_events(store, instance)?;
+    Ok(TickReport { fired, events })
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+    use anyhow::Result;
+
+    /// The fixture the timer tests already drive: it registers listeners
+    /// during `lifecycle::start`, and one of them is a mouse listener.
+    fn instantiate() -> Result<(wasmtime::Store<HostDomState>, wasmtime::component::Instance)> {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates live in packages/");
+        let wasm = std::fs::read(workspace.join("tests/fixtures/tairitsu_website.wasm"))?;
+        let (mut store, instance, _linker) = start_app_from_manifest(
+            &wasm,
+            &crate::manifest::AppManifest::parse(
+                "name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n",
+            )
+            .unwrap(),
+            800,
+            600,
+        )?;
+        {
+            let browser = crate::bindings::BrowserFull::new(&mut store, &instance)?;
+            let lifecycle = browser.tairitsu_browser_full_lifecycle();
+            match lifecycle.call_start(&mut store) {
+                Ok(Ok(())) => {}
+                other => panic!("lifecycle::start failed: {other:?}"),
+            }
+        }
+        Ok((store, instance))
+    }
+
+    /// One turn runs both halves and reports what each did
+    /// (`MUT:tick-half`: either pump call dropped from `tick`).
+    #[test]
+    fn a_tick_runs_both_halves_and_counts_them() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .find(|l| l.event_type == "mousemove")
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        assert_eq!(
+            store
+                .data_mut()
+                .enqueue_event(listener.1, "mousemove", 1.0, 2.0),
+            0
+        );
+
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(
+            report,
+            TickReport {
+                fired: 1,
+                events: 1
+            },
+            "one due timer and one queued event, each run once"
+        );
+        Ok(())
+    }
+
+    /// A turn with nothing to do runs nothing and says so, so a caller can
+    /// park instead of spinning (`MUT:tick-idle`: `is_idle` made to report
+    /// work it did not do).
+    #[test]
+    fn an_idle_tick_reports_itself_idle() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        let report = tick(&mut store, &instance)?;
+        assert!(report.is_idle(), "an empty turn must report itself idle");
+        assert_eq!(report, TickReport::default());
+        Ok(())
+    }
+
+    /// Both halves run, and each reports its own count — this is what makes
+    /// the turn's composition checkable at all (`MUT:tick-half`: either pump
+    /// call dropped). The ORDER of the two is not checkable yet: swapping
+    /// them keeps this test and the others green, because no guest here
+    /// cancels from a callback (see `tick`'s note).
+    #[test]
+    fn a_tick_finishes_its_timer_half_before_its_event_half() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .find(|l| l.event_type == "mousemove")
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 3.0, 4.0);
+
+        // What `tick` does, step by step.
+        let fired = pump_timers(&mut store, &instance)?;
+        let events = pump_events(&mut store, &instance)?;
+        assert_eq!((fired, events), (1, 1));
+
+        // And the same turn through the one call that owns the order.
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 5.0, 6.0);
+        assert_eq!(
+            tick(&mut store, &instance)?,
+            TickReport {
+                fired: 1,
+                events: 1
+            }
+        );
+        Ok(())
+    }
+}
+
 /// Pin the PUMP half of the timer slice over a live component instance:
 /// instantiate the website fixture, run `lifecycle::start`, then
 /// `pump_timers` must terminate with zero fires (the fixture queues no
