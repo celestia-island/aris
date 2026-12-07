@@ -623,8 +623,9 @@ impl WasiView for HostDomState {
 
 impl HostDomState {
     /// Move to `next`, or refuse and say why. Every transition goes through
-    /// here, so the legal edges are in one place (`MUT:state-guard`: one
-    /// edge admitted that the table below does not list).
+    /// here, so the legal edges are in one place (`MUT:state-guard`: a
+    /// listed edge removed, or an unlisted one admitted — including a
+    /// self-edge, which the refusal test enumerates).
     ///
     /// Legal edges: idle→running, stopped→running, running→paused,
     /// paused→running, running→stopped, paused→stopped, stopped→destroyed.
