@@ -1925,11 +1925,17 @@ mod tick_tests {
     fn a_tick_runs_both_halves_and_counts_them() -> Result<()> {
         let (mut store, instance) = instantiate()?;
         schedule_timer(store.data_mut(), 0, 0, None)?;
+        // The fixture registers "mousemove" on more than one element and
+        // assigns ids in its own (varying) registration order, so a plain
+        // find() would pick a different listener per process. Selecting the
+        // lowest id keeps the subject deterministic — the same guard the
+        // event-pump tests carry.
         let listener = store
             .data()
             .listeners
             .values()
-            .find(|l| l.event_type == "mousemove")
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
             .map(|l| (l.id, l.target))
             .expect("the fixture registers a mousemove listener");
         assert_eq!(
@@ -1972,11 +1978,17 @@ mod tick_tests {
     fn a_tick_finishes_its_timer_half_before_its_event_half() -> Result<()> {
         let (mut store, instance) = instantiate()?;
         schedule_timer(store.data_mut(), 0, 0, None)?;
+        // The fixture registers "mousemove" on more than one element and
+        // assigns ids in its own (varying) registration order, so a plain
+        // find() would pick a different listener per process. Selecting the
+        // lowest id keeps the subject deterministic — the same guard the
+        // event-pump tests carry.
         let listener = store
             .data()
             .listeners
             .values()
-            .find(|l| l.event_type == "mousemove")
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
             .map(|l| (l.id, l.target))
             .expect("the fixture registers a mousemove listener");
         store
