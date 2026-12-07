@@ -1867,9 +1867,10 @@ impl TickReport {
 /// There is no single call that does this for you anywhere else. The two
 /// halves keep their own contracts — each drains one item at a time, with
 /// no guest re-entry from a host call. The timer half stops at
-/// `PUMP_ROUND_CAP`; the event half runs its queue to exhaustion (and
-/// today no host function enqueues from inside a callback, so it always
-/// terminates — see `pump_events`).
+/// `PUMP_ROUND_CAP`; the event half runs its queue to exhaustion —
+/// always terminating today, because no host function *dispatches*
+/// from inside a callback (guests may enqueue; that is what the queue
+/// is for — see `pump_events`).
 ///
 /// **The order is fixed here but not yet observable from a test.** Swapping
 /// the two calls leaves every test green. The website fixture imports the
