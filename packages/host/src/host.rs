@@ -402,8 +402,9 @@ pub struct HostDomState {
     pub lifecycle: LifecycleState,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
-    /// Monotone source for `QueuedEvent::propagation` (starts at 1, so 0
-    /// never names a propagation).
+    /// Monotone source for `QueuedEvent::propagation`: advanced when an
+    /// enqueue matches at least one listener (empty enqueues burn no id),
+    /// starting at 1 so 0 never names a propagation.
     pub next_propagation: u64,
     /// Propagations cancelled by a guest's `stop-propagation` call. The
     /// pump drops queued events whose id is in here; entries persist after
@@ -1382,6 +1383,8 @@ pub fn pump_events(
 
         // Publish the propagation being dispatched: a guest calling
         // `stop-propagation` from inside its callback cancels this one.
+        // Cleared after the call, so a stop-propagation made OUTSIDE any
+        // dispatch cancels nothing instead of a stale id.
         store.data_mut().dispatching_propagation = Some(ev.propagation);
 
         // Re-create the bindgen view per pumped event: it borrows the store
@@ -1403,10 +1406,12 @@ pub fn pump_events(
                     meta_key: false,
                 };
                 // The event handle is a literal 0 for now: the host does
-                // not mint DOM event objects yet, so prevent-default /
-                // stop-propagation (stubbed) have nothing to look up. The
-                // WIT's "unique handle to a DOM event" invites the wrong
-                // reading; minting real ones lands with the interaction
+                // not mint DOM event objects yet. stop-propagation does not
+                // need one — it cancels the propagation being dispatched
+                // (see dispatching_propagation) — while prevent-default
+                // stays a no-op until default actions exist. The WIT's
+                // "unique handle to a DOM event" invites the wrong reading;
+                // minting real ones lands with the interaction
                 // slice.
                 callbacks
                     .call_on_mouse_event(&mut *store, ev.listener_id, 0, data)
@@ -1421,6 +1426,9 @@ pub fn pump_events(
             }
         }
         pumped += 1;
+        // The dispatch is over: a stop-propagation made outside any dispatch
+        // must cancel nothing instead of a stale id.
+        store.data_mut().dispatching_propagation = None;
     }
     Ok(pumped)
 }
@@ -2576,10 +2584,15 @@ mod tick_tests {
         // (both dispatches run). If a fixture update starts stopping, this
         // assertion reds and the slice's gap statement must be revisited.
         assert_eq!(report.events, 2);
+        // The publication is cleared once the dispatch is over: a
+        // stop-propagation made outside any dispatch cancels nothing
+        // (`MUT:dispatch-publish` covers the publication itself, which is
+        // observable only through the hostcall path — no in-tree fixture
+        // stops from a callback).
         assert_eq!(
             store.data().dispatching_propagation,
-            Some(propagation),
-            "the pump must publish the propagation it dispatched"
+            None,
+            "the pump must clear the publication after the dispatch"
         );
         Ok(())
     }
