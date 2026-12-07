@@ -158,3 +158,17 @@ fn aris_app_skips_the_loop_without_the_flag() {
         "the loop must not run unless asked:\n{stdout}"
     );
 }
+
+/// The binary drives the host's lifecycle machine, not just the guest's
+/// export: it reports the state it moved to (`MUT:app-lifecycle`: the
+/// transition dropped from `main`, so the line disappears or reports a
+/// state other than running).
+#[test]
+fn aris_app_reports_the_running_lifecycle_state() {
+    let app = AppDir::new("name = \"t\"\nversion = \"0.1.0\"\nentry = \"x.wasm\"\n");
+    let stdout = stdout_of(&app);
+    assert_eq!(
+        line_of(&stdout, "lifecycle state:"),
+        "[aris-app] lifecycle state: running"
+    );
+}

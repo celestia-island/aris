@@ -337,6 +337,41 @@ impl Capabilities {
 /// The host state that implements the browser-world interfaces: a
 /// `BaseDocument` the component mutates directly, the WASI context, and
 /// the event machinery (listeners + the deferred queue).
+/// Where the app is in its lifecycle. The transitions are the ones a page
+/// has: `start` builds the DOM, `pause` freezes timers and frames,
+/// `resume` unfreezes, `stop` halts but may restart, and `destroy` is the
+/// one-way door every later call refuses.
+///
+/// This is the host's own state, not a WIT surface: the WIT `lifecycle`
+/// interface still declares only `start`, because the repository's website
+/// fixture is a pre-built component with no rebuildable source, and adding
+/// methods to that interface makes every existing fixture fail to
+/// instantiate (`instance export … does not have export 'pause'`). Widening
+/// the interface needs that fixture rebuilt first; until then this machine
+/// is what the pumps honour and what `aris_app` drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LifecycleState {
+    /// Nothing has started the app yet.
+    #[default]
+    Idle,
+    /// Running: timers and frames fire, queued events dispatch.
+    Running,
+    /// Frozen by a pause: timers and frames stop firing; queued events stay
+    /// queued, and the store is otherwise intact.
+    Paused,
+    /// Halted: like paused, but `start` may bring it back.
+    Stopped,
+    /// Torn down: every transition refuses from here on.
+    Destroyed,
+}
+
+impl LifecycleState {
+    /// Whether this state lets the pumps run.
+    pub fn runs_work(&self) -> bool {
+        matches!(self, LifecycleState::Running)
+    }
+}
+
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
@@ -351,6 +386,8 @@ pub struct HostDomState {
     /// installs the accessor that hands this object to the store, and until
     /// that runs a store built from this state has no growth limit.
     pub limiter: wasmtime::StoreLimits,
+    /// Where the app is in its lifecycle (`LifecycleState`).
+    pub lifecycle: LifecycleState,
     /// Registered listeners, keyed by listener id.
     pub listeners: std::collections::HashMap<u64, Listener>,
     /// Events queued for the deferred pump, in dispatch order.
@@ -500,6 +537,7 @@ impl HostDomState {
             width,
             height,
             capabilities,
+            lifecycle: LifecycleState::Idle,
             table: ResourceTable::new(),
             wasi: WasiCtxBuilder::new().inherit_stdio().build(),
             dom: HostDom::new(),
@@ -581,10 +619,41 @@ impl WasiView for HostDomState {
     }
 }
 
-impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
-    fn start(&mut self) -> Result<(), String> {
-        tracing::info!("[host] lifecycle::start — component begins building DOM");
+impl HostDomState {
+    /// Move to `next`, or refuse and say why. Every transition goes through
+    /// here, so the legal edges are in one place (`MUT:state-guard`: one
+    /// edge admitted that the table below does not list).
+    ///
+    /// Legal edges: idle→running, stopped→running, running→paused,
+    /// paused→running, running→stopped, paused→stopped, stopped→destroyed.
+    pub fn transition(&mut self, next: LifecycleState) -> Result<(), String> {
+        let now = self.lifecycle;
+        let legal = matches!(
+            (now, next),
+            (LifecycleState::Idle, LifecycleState::Running)
+                | (LifecycleState::Stopped, LifecycleState::Running)
+                | (LifecycleState::Running, LifecycleState::Paused)
+                | (LifecycleState::Paused, LifecycleState::Running)
+                | (LifecycleState::Running, LifecycleState::Stopped)
+                | (LifecycleState::Paused, LifecycleState::Stopped)
+                | (LifecycleState::Stopped, LifecycleState::Destroyed)
+        );
+        if !legal {
+            return Err(format!(
+                "cannot move from {now:?} to {next:?}; the lifecycle has no such edge"
+            ));
+        }
+        self.lifecycle = next;
+        tracing::info!("[host] lifecycle {now:?} -> {next:?}");
         Ok(())
+    }
+}
+
+impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
+    /// The WIT `lifecycle::start`. It moves the host machine to `Running`
+    /// so the pumps begin honouring work.
+    fn start(&mut self) -> Result<(), String> {
+        self.transition(LifecycleState::Running)
     }
 }
 
@@ -1232,6 +1301,10 @@ pub fn pump_events(
     store: &mut wasmtime::Store<HostDomState>,
     instance: &wasmtime::component::Instance,
 ) -> anyhow::Result<usize> {
+    // Same gate as `pump_timers`: nothing dispatches unless the app runs.
+    if !store.data().lifecycle.runs_work() {
+        return Ok(0);
+    }
     let mut pumped = 0usize;
     loop {
         // Pull one event; the borrow ends before the guest call.
@@ -1318,6 +1391,12 @@ mod p4_tests {
         let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
+        // The guest's exported `start` builds the DOM; the host's machine is
+        // what the pumps honour, and these tests drive the pumps.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
 
         let registered = store.data().listeners.len();
         eprintln!("[p4] the component registered {registered} listeners");
@@ -1403,6 +1482,12 @@ mod p4_tests {
         let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
+        // The guest's exported `start` builds the DOM; the host's machine is
+        // what the pumps honour, and these tests drive the pumps.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
 
         // Deterministic subject: the lowest-id listener of a FIXED
         // event type. Selecting by id alone is not reproducible — the
@@ -1472,6 +1557,12 @@ mod p4_tests {
         let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
+        // The guest's exported `start` builds the DOM; the host's machine is
+        // what the pumps honour, and these tests drive the pumps.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
 
         let first = store
             .data()
@@ -1568,6 +1659,12 @@ mod async_flag_tests {
         let browser_full = crate::bindings::BrowserFull::new(&mut store, &instance)?;
         let lifecycle = browser_full.tairitsu_browser_full_lifecycle();
         lifecycle.call_start(&mut store).ok();
+        // The guest's exported `start` builds the DOM; the host's machine is
+        // what the pumps honour, and these tests drive the pumps.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
 
         // Same dispatch + pump shape as the sync test.
         let first = store
@@ -1772,6 +1869,12 @@ pub fn pump_timers(
     store: &mut wasmtime::Store<HostDomState>,
     instance: &wasmtime::component::Instance,
 ) -> anyhow::Result<usize> {
+    // A paused, stopped or destroyed app fires no timers; the timers stay
+    // armed, so resuming picks them up again (`MUT:state-gate`: the check
+    // dropped from either pump, so a paused app keeps doing work).
+    if !store.data().lifecycle.runs_work() {
+        return Ok(0);
+    }
     let mut fired = 0usize;
     // NO entry pre-pass: an earlier revision drained the due set here first,
     // which left the loop below with nothing to find — the pump fired ZERO
@@ -1928,6 +2031,112 @@ pub fn pump_loop(
     Ok((last, ran))
 }
 
+/// The lifecycle machine on its own: every legal edge moves, every edge the
+/// table does not list refuses and says why.
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn state() -> HostDomState {
+        HostDomState::new(320, 240, Capabilities::core_only()).expect("a state")
+    }
+
+    /// The seven legal edges all move (`MUT:state-guard`: any edge the table
+    /// lists but the matcher omits).
+    #[test]
+    fn every_legal_edge_moves() {
+        let edges = [
+            (LifecycleState::Idle, LifecycleState::Running),
+            (LifecycleState::Running, LifecycleState::Paused),
+            (LifecycleState::Paused, LifecycleState::Running),
+            (LifecycleState::Running, LifecycleState::Stopped),
+            (LifecycleState::Paused, LifecycleState::Stopped),
+            (LifecycleState::Stopped, LifecycleState::Running),
+            (LifecycleState::Stopped, LifecycleState::Destroyed),
+        ];
+        for (from, to) in edges {
+            let mut s = state();
+            s.lifecycle = from;
+            s.transition(to)
+                .unwrap_or_else(|e| panic!("{from:?} -> {to:?} must move: {e}"));
+            assert_eq!(s.lifecycle, to);
+        }
+    }
+
+    /// Every edge outside the table refuses, and the refusal names both
+    /// states so a guest can read what it got wrong (`MUT:state-guard`: the
+    /// `legal` matcher widened, so an illegal edge silently moves).
+    #[test]
+    fn every_illegal_edge_refuses_and_says_why() {
+        let all = [
+            LifecycleState::Idle,
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            LifecycleState::Stopped,
+            LifecycleState::Destroyed,
+        ];
+        let legal = [
+            (LifecycleState::Idle, LifecycleState::Running),
+            (LifecycleState::Paused, LifecycleState::Running),
+            (LifecycleState::Running, LifecycleState::Paused),
+            (LifecycleState::Running, LifecycleState::Stopped),
+            (LifecycleState::Paused, LifecycleState::Stopped),
+            (LifecycleState::Stopped, LifecycleState::Running),
+            (LifecycleState::Stopped, LifecycleState::Destroyed),
+        ];
+        let mut refused = 0;
+        for from in all {
+            for to in all {
+                if legal.contains(&(from, to)) || from == to {
+                    continue;
+                }
+                let mut s = state();
+                s.lifecycle = from;
+                let err = s
+                    .transition(to)
+                    .expect_err(&format!("{from:?} -> {to:?} must refuse"));
+                assert!(
+                    err.contains(&format!("{from:?}")) && err.contains(&format!("{to:?}")),
+                    "the refusal must name both states, got: {err}"
+                );
+                assert_eq!(s.lifecycle, from, "a refused edge must not move");
+                refused += 1;
+            }
+        }
+        // 25 ordered pairs minus 7 legal minus 5 self-edges.
+        assert_eq!(refused, 13, "every illegal pair was exercised");
+    }
+
+    /// `destroy` is the one-way door: nothing moves out of `Destroyed`.
+    #[test]
+    fn destroyed_is_final() {
+        for to in [
+            LifecycleState::Idle,
+            LifecycleState::Running,
+            LifecycleState::Paused,
+            LifecycleState::Stopped,
+        ] {
+            let mut s = state();
+            s.lifecycle = LifecycleState::Destroyed;
+            assert!(
+                s.transition(to).is_err(),
+                "destroyed must refuse the move to {to:?}"
+            );
+        }
+    }
+
+    /// Only `Running` lets the pumps do work (`MUT:state-gate`: the gate
+    /// dropped, so a paused app keeps firing).
+    #[test]
+    fn only_running_does_work() {
+        assert!(!LifecycleState::Idle.runs_work());
+        assert!(LifecycleState::Running.runs_work());
+        assert!(!LifecycleState::Paused.runs_work());
+        assert!(!LifecycleState::Stopped.runs_work());
+        assert!(!LifecycleState::Destroyed.runs_work());
+    }
+}
+
 #[cfg(test)]
 mod tick_tests {
     use super::*;
@@ -1958,6 +2167,12 @@ mod tick_tests {
                 other => panic!("lifecycle::start failed: {other:?}"),
             }
         }
+        // The guest's exported `start` builds its DOM; the host's own
+        // machine is what the pumps honour, and only the host can move it.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
         Ok((store, instance))
     }
 
@@ -2042,6 +2257,49 @@ mod tick_tests {
         assert!(
             last.is_idle(),
             "the loop parked because the last turn was idle"
+        );
+        Ok(())
+    }
+
+    /// A paused app does no work: a due timer and a queued event both stay
+    /// put, and resuming lets them run (`MUT:state-gate`: the gate dropped
+    /// from either pump, so the paused turn does the work anyway).
+    #[test]
+    fn a_paused_app_does_no_work_and_resuming_lets_it() -> anyhow::Result<()> {
+        let (mut store, instance) = super::tick_tests::instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target))
+            .expect("the fixture registers a mousemove listener");
+        schedule_timer(store.data_mut(), 0, 0, None)?;
+        store
+            .data_mut()
+            .enqueue_event(listener.1, "mousemove", 1.0, 2.0);
+
+        // Pause: neither half may run.
+        store
+            .data_mut()
+            .transition(LifecycleState::Paused)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(tick(&mut store, &instance)?, TickReport::default());
+        assert_eq!(store.data().timers.len(), 1, "the timer stays armed");
+        assert_eq!(store.data().queue.len(), 1, "the event stays queued");
+
+        // Resume: both run.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(
+            tick(&mut store, &instance)?,
+            TickReport {
+                fired: 1,
+                events: 1
+            }
         );
         Ok(())
     }
@@ -2133,6 +2391,12 @@ mod timer_e2e {
                 other => panic!("lifecycle::start failed: {other:?}"),
             }
         }
+        // The guest's exported `start` builds its DOM; the host's own
+        // machine is what the pumps honour, and only the host can move it.
+        store
+            .data_mut()
+            .transition(LifecycleState::Running)
+            .expect("idle -> running is a legal edge");
         Ok((store, instance))
     }
 
