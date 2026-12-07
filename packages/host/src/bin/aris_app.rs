@@ -99,6 +99,15 @@ fn main() -> anyhow::Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    // The guest's exported `start` built its DOM; the host's own machine is
+    // what the pumps honour, so move it to the running state here.
+    store
+        .data_mut()
+        .transition(aris_host::host::LifecycleState::Running)
+        .map_err(|e| anyhow::anyhow!("lifecycle: {e}"))?;
+    // Print the state the store is actually in, not a literal: a binary that
+    // moved nothing must not be able to print "running" anyway.
+    println!("[aris-app] lifecycle state: {:?}", store.data().lifecycle);
 
     // Drive the event loop when asked. `pump_loop` stops on its own once
     // the store has been idle for `MAX_IDLE_TICKS` turns, so a `--ticks`
