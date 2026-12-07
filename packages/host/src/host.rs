@@ -1983,7 +1983,7 @@ mod tick_tests {
             .enqueue_event(listener.1, "mousemove", 3.0, 4.0);
 
         // What `tick` does, step by step (`MUT:tick-half` catches either
-        // half dropped or reordered).
+        // half dropped).
         let fired = pump_timers(&mut store, &instance)?;
         let events = pump_events(&mut store, &instance)?;
         assert_eq!((fired, events), (1, 1));
