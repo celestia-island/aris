@@ -454,29 +454,69 @@ pub struct PreopenDir {
 /// Build the guest's WASI context from the policy. The only place that
 /// touches `WasiCtxBuilder`, so the gating decision lives in `WasiPolicy`
 /// where it is testable.
-fn build_wasi_ctx(capabilities: &Capabilities) -> WasiCtx {
-    let policy = capabilities.wasi_policy();
-    let mut b = WasiCtxBuilder::new();
-    if policy.inherit_stdio {
-        b.inherit_stdio();
+/// The calls `apply_wasi_policy` may make, abstracted so tests can record
+/// them against a plain vector (`MUT:builder-stdio-arm` /
+/// `MUT:builder-env-arm` / `MUT:builder-preopen-arm`: a mapping arm dropped,
+/// so the recorder misses the call). The production impl forwards to
+/// `WasiCtxBuilder`.
+trait WasiBuilder {
+    fn inherit_stdio(&mut self);
+    fn set_env(&mut self, key: &str, value: &str);
+    fn preopen_dir(
+        &mut self,
+        host: &std::path::Path,
+        guest: &str,
+        read_only: bool,
+    ) -> Result<(), String>;
+}
+
+impl WasiBuilder for WasiCtxBuilder {
+    fn inherit_stdio(&mut self) {
+        self.inherit_stdio();
     }
-    for (k, v) in &policy.env {
-        b.env(k, v);
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
     }
-    if let Some(preopen) = &policy.preopen {
-        let _ = std::fs::create_dir_all(&preopen.host_path);
-        let perms = if preopen.read_only {
+    fn preopen_dir(
+        &mut self,
+        host: &std::path::Path,
+        guest: &str,
+        read_only: bool,
+    ) -> Result<(), String> {
+        let perms = if read_only {
             wasmtime_wasi::FsPerms::ReadOnly
         } else {
             wasmtime_wasi::FsPerms::ReadWrite
         };
+        let _ = self.preopened_dir(host, guest, perms);
+        Ok(())
+    }
+}
+
+/// The mapping from the gating decision to builder calls. Testable against
+/// a recorder, so a dropped arm is observable after all.
+fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) {
+    if policy.inherit_stdio {
+        b.inherit_stdio();
+    }
+    for (k, v) in &policy.env {
+        b.set_env(k, v);
+    }
+    if let Some(preopen) = &policy.preopen {
+        let _ = std::fs::create_dir_all(&preopen.host_path);
         // A failed mount is logged through the crate's sink (the same
         // `tracing` channel as the lifecycle trace), so it is inspectable
         // rather than silently dropped.
-        if let Err(e) = b.preopened_dir(&preopen.host_path, &preopen.guest_path, perms) {
+        if let Err(e) = b.preopen_dir(&preopen.host_path, &preopen.guest_path, preopen.read_only) {
             tracing::warn!("preopen {} unavailable: {e}", preopen.guest_path);
         }
     }
+}
+
+fn build_wasi_ctx(capabilities: &Capabilities) -> WasiCtx {
+    let policy = capabilities.wasi_policy();
+    let mut b = WasiCtxBuilder::new();
+    apply_wasi_policy(&policy, &mut b);
     b.build()
 }
 
@@ -2105,7 +2145,7 @@ mod p5_tests {
 /// (`Capabilities::wasi_policy_with`), so every mutation round B found
 /// surviving at the builder is now killable by direct assertion.
 mod wasi_policy_tests {
-    use crate::host::{Capabilities, PreopenDir, WasiPolicy};
+    use crate::host::{Capabilities, PreopenDir, WasiBuilder, WasiPolicy, apply_wasi_policy};
 
     fn caps(stdio: bool, env: bool, preopen: bool) -> Capabilities {
         Capabilities {
@@ -2211,6 +2251,76 @@ mod wasi_policy_tests {
         assert_eq!(
             Capabilities::with_fetch().wasi_policy(),
             WasiPolicy::default()
+        );
+    }
+
+    /// The builder's mapping arms follow the policy (`MUT:builder-stdio-arm`
+    /// / `MUT:builder-env-arm` / `MUT:builder-preopen-arm`): a recorder
+    /// impl sees exactly which calls a holder's and a non-holder's policy
+    /// produce, so a dropped mapping arm reds here instead of surviving.
+    #[test]
+    fn the_builder_arms_follow_the_policy() {
+        use std::cell::RefCell;
+        struct Recorder {
+            calls: RefCell<Vec<&'static str>>,
+            env: RefCell<Vec<(String, String)>>,
+            preopen: RefCell<Option<(String, bool)>>,
+        }
+        impl WasiBuilder for Recorder {
+            fn inherit_stdio(&mut self) {
+                self.calls.borrow_mut().push("stdio");
+            }
+            fn set_env(&mut self, key: &str, value: &str) {
+                self.env
+                    .borrow_mut()
+                    .push((key.to_owned(), value.to_owned()));
+            }
+            fn preopen_dir(
+                &mut self,
+                _host: &std::path::Path,
+                guest: &str,
+                read_only: bool,
+            ) -> Result<(), String> {
+                self.preopen
+                    .borrow_mut()
+                    .replace((guest.to_owned(), read_only));
+                Ok(())
+            }
+        }
+
+        // A non-holder's policy produces no builder calls at all.
+        let non_holder =
+            caps(false, false, false).wasi_policy_with(|| vec![("K".to_owned(), "v".to_owned())]);
+        let mut r = Recorder {
+            calls: RefCell::new(Vec::new()),
+            env: RefCell::new(Vec::new()),
+            preopen: RefCell::new(None),
+        };
+        apply_wasi_policy(&non_holder, &mut r);
+        assert!(r.calls.borrow().is_empty(), "no stdio call");
+        assert!(r.env.borrow().is_empty(), "no env calls");
+        assert!(r.preopen.borrow().is_none(), "no preopen call");
+
+        // A full holder's policy produces all three, with the read-only
+        // flag forwarded.
+        let holder =
+            caps(true, true, true).wasi_policy_with(|| vec![("K".to_owned(), "v".to_owned())]);
+        let mut r = Recorder {
+            calls: RefCell::new(Vec::new()),
+            env: RefCell::new(Vec::new()),
+            preopen: RefCell::new(None),
+        };
+        apply_wasi_policy(&holder, &mut r);
+        assert_eq!(*r.calls.borrow(), vec!["stdio"], "the stdio call");
+        assert_eq!(
+            *r.env.borrow(),
+            vec![("K".to_owned(), "v".to_owned())],
+            "the env call"
+        );
+        assert_eq!(
+            r.preopen.borrow().as_ref().map(|(g, ro)| (g.as_str(), *ro)),
+            Some(("/scratch", true)),
+            "the preopen call with read-only forwarded"
         );
     }
 }
