@@ -365,6 +365,14 @@ pub struct Capabilities {
     pub clock: bool,
     /// The `crypto` interface (getRandomValues / randomUUID).
     pub random: bool,
+    /// The guest inherits stdin/stdout/stderr.
+    pub stdio: bool,
+    /// The guest sees the host's environment variables.
+    pub env: bool,
+    /// The guest gets a read-only scratch directory mounted at /scratch.
+    /// Implemented via wasmtime-wasi's `preopened_dir` (takes
+    /// `impl AsRef<Path>` + FsPerms — no extra dependency).
+    pub preopen: bool,
 }
 
 impl Capabilities {
@@ -377,6 +385,9 @@ impl Capabilities {
             fetch: false,
             clock: false,
             random: false,
+            stdio: false,
+            env: false,
+            preopen: false,
         }
     }
 
@@ -386,6 +397,9 @@ impl Capabilities {
             fetch: true,
             clock: false,
             random: false,
+            stdio: false,
+            env: false,
+            preopen: false,
         }
     }
 }
@@ -619,7 +633,39 @@ impl HostDomState {
             cancelled_propagations: std::collections::HashSet::new(),
             dispatching_propagation: None,
             table: ResourceTable::new(),
-            wasi: WasiCtxBuilder::new().inherit_stdio().build(),
+            wasi: {
+                let mut b = WasiCtxBuilder::new();
+                // All three WASI knobs are capability-gated: a guest
+                // without the knob sees none of that surface. The stdio and
+                // env gates are code-inspected rather than mutation-tested
+                // (no host-side test can observe a WasiCtx's stdio/env
+                // state); the preopen gate mounts a fixed read-only scratch
+                // directory at /scratch.
+                if capabilities.stdio {
+                    b.inherit_stdio();
+                }
+                if capabilities.env {
+                    for (k, v) in std::env::vars() {
+                        b.env(&k, &v);
+                    }
+                }
+                if capabilities.preopen {
+                    // A fixed read-only scratch directory mounted at
+                    // /scratch: wasmtime-wasi's `preopened_dir` takes
+                    // `impl AsRef<Path>` + FsPerms, no extra dependency.
+                    let dir = std::env::temp_dir().join("aris-preopen-scratch");
+                    let _ = std::fs::create_dir_all(&dir);
+                    // A failed mount is logged through the crate's sink
+                    // (the same `tracing` channel as the lifecycle trace), so
+                    // it is inspectable rather than silently dropped.
+                    if let Err(e) =
+                        b.preopened_dir(&dir, "/scratch", wasmtime_wasi::FsPerms::ReadOnly)
+                    {
+                        tracing::warn!("preopen /scratch unavailable: {e}");
+                    }
+                }
+                b.build()
+            },
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
             queue: std::collections::VecDeque::new(),
