@@ -2405,6 +2405,10 @@ mod p7_wiring_tests {
             .map(|e| e.to_string())
             .ok_or("instantiate_pre must fail under deny-by-default")?;
         assert!(
+            err.contains("matching implementation was not found"),
+            "the failure must be the missing-registration mechanism: {err}"
+        );
+        assert!(
             err.contains("crypto"),
             "the failure must name the interface: {err}"
         );
