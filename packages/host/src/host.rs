@@ -2737,14 +2737,18 @@ mod tick_tests {
         Ok(())
     }
 
-    /// THE capture/bubble order, pinned end to end: one physical event on
-    /// the subject fans out to four listeners — an ancestor's capture
-    /// listener first, then the target's own listeners in registration
-    /// order, then the ancestor's bubble listener
+    /// THE capture/bubble order, pinned end to end across the real ancestor
+    /// chain: one physical event on the subject dispatches - the root-most
+    /// ancestor's capture listener first, the nearest ancestor's capture
+    /// listener second, the target's own listeners (registration order, the
+    /// capture flag NOT consulted at the target), the nearest ancestor's
+    /// bubble listener, and the root-most ancestor's bubble listener last.
+    /// The expected sequence is COMPUTED from the chain and the fixture's own
+    /// listeners (which may sit on the chain and interleave in the bubble
+    /// phase), not hardcoded
     /// (`MUT:phase-order`: the phases flattened to registration order;
-    /// `MUT:capture-filter`: the ancestor's capture flag ignored, so the
-    /// capture listener fires in the bubble phase; `MUT:chain-order`: the
-    /// ancestor chain reversed, so capture and bubble swap).
+    /// `MUT:capture-filter`: the ancestor's capture flag ignored;
+    /// `MUT:chain-order`: the ancestor chain not reversed).
     #[test]
     fn capture_then_target_then_bubble_is_the_dispatch_order() -> Result<()> {
         let (mut store, instance) = instantiate()?;
@@ -2757,19 +2761,52 @@ mod tick_tests {
             .map(|l| (l.id, l.target))
             .expect("the fixture registers a mousemove listener");
         let target = subject.1;
-        // The nearest ancestor of the subject — a real handle on its chain.
-        let ancestor = *store
-            .data()
-            .dom
-            .ancestor_chain(target)
-            .last()
-            .expect("the subject has a handled ancestor");
+        let chain = store.data().dom.ancestor_chain(target);
+        assert!(chain.len() >= 2, "the subject needs two handled ancestors");
+        let root_most = chain[0];
+        let nearest = *chain.last().unwrap();
 
-        // Four listeners, registered in a scrambled order on purpose: the
-        // dispatch order must come from the phases, not from registration.
-        // Two target listeners, registered on the target itself: at the target
-        // phase they fire in registration order and the capture flag is NOT
-        // consulted (target-1-capture registered after target-2 fires first).
+        // Where do the fixture's own listeners sit on the chain? They would
+        // interleave in the bubble phase (they are not capture listeners).
+        let fixture_on_chain: Vec<(usize, u64)> = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "mousemove")
+            .filter_map(|l| chain.iter().position(|&h| h == l.target).map(|p| (p, l.id)))
+            .collect();
+
+        // The four phase listeners, registered in a scrambled order on purpose.
+        let mut ids: Vec<(u64, &'static str)> = Vec::new();
+        for (target_h, capture, label) in [
+            (root_most, true, "root-cap"),
+            (nearest, true, "near-cap"),
+            (nearest, false, "near-bub"),
+            (root_most, false, "root-bub"),
+        ] {
+            let id = store.data_mut().next_listener_id;
+            store.data_mut().next_listener_id += 1;
+            store.data_mut().listeners.insert(
+                id,
+                Listener {
+                    id,
+                    target: target_h,
+                    event_type: "mousemove".into(),
+                    capture,
+                },
+            );
+            ids.push((id, label));
+        }
+        let by_label = |label: &str| -> u64 {
+            ids.iter()
+                .find(|(_, l)| *l == label)
+                .map(|(id, _)| *id)
+                .expect(label)
+        };
+        let root_cap = by_label("root-cap");
+        let near_cap = by_label("near-cap");
+        let near_bub = by_label("near-bub");
+        let root_bub = by_label("root-bub");
         let t2 = store.data_mut().next_listener_id;
         store.data_mut().next_listener_id += 1;
         store.data_mut().listeners.insert(
@@ -2792,75 +2829,34 @@ mod tick_tests {
                 capture: true,
             },
         );
-        let mut ids: Vec<(u64, &'static str)> = Vec::new();
-        for (target_h, type_, capture, label) in [
-            (ancestor, "mousemove", true, "ancestor-capture"),
-            (target, "mousemove", false, "target-2"),
-            (ancestor, "mousemove", false, "ancestor-bubble"),
-            (target, "mousemove", true, "target-1-capture"),
-        ] {
-            let id = store.data().next_listener_id;
-            store.data_mut().next_listener_id += 1;
-            store.data_mut().listeners.insert(
-                id,
-                Listener {
-                    id,
-                    target: target_h,
-                    event_type: type_.into(),
-                    capture,
-                },
-            );
-            ids.push((id, label));
-        }
-        let by_label = |label: &str| -> u64 {
-            ids.iter()
-                .find(|(_, l)| *l == label)
-                .map(|(id, _)| *id)
-                .expect(label)
-        };
-        let (ancestor_cap, target2, ancestor_bub, target1_cap) = (
-            by_label("ancestor-capture"),
-            by_label("target-2"),
-            by_label("ancestor-bubble"),
-            by_label("target-1-capture"),
-        );
 
         let dropped = store
             .data_mut()
             .enqueue_event(target, "mousemove", 1.0, 2.0);
         assert_eq!(dropped, 0, "all listeners must be queued");
-        assert_eq!(
-            store.data().queue.len(),
-            5,
-            "four new listeners + the fixture's own, one physical event"
-        );
 
-        // Capture ancestors root-most first: the ancestor's capture
-        // listener fires before anything on the target.
-        assert_eq!(store.data().queue[0].listener_id, ancestor_cap);
-        // At the target, registration order — the capture flag is NOT
-        // consulted (target-1-capture registered last fires after target-2).
-        let middle: Vec<u64> = store
-            .data()
-            .queue
-            .iter()
-            .skip(1)
-            .take(3)
-            .map(|q| q.listener_id)
-            .collect();
-        let mut expected_middle = vec![subject.0, target1_cap, target2];
-        expected_middle.sort_unstable();
-        assert_eq!(
-            middle, expected_middle,
-            "the target phase is registration order regardless of capture"
-        );
-        // Bubble ancestors nearest first: the ancestor's bubble listener
-        // fires after everything on the target.
-        assert_eq!(store.data().queue[4].listener_id, ancestor_bub);
+        let queue_ids: Vec<u64> = store.data().queue.iter().map(|q| q.listener_id).collect();
 
-        // One physical event → one propagation across all four dispatches.
-        let p = store.data().queue[0].propagation;
-        assert!(store.data().queue.iter().all(|q| q.propagation == p));
+        // The expected order, computed from the chain and registration ids:
+        // capture ancestors root-most first, the target's listeners in id
+        // order (ids are handed out in registration order), bubble ancestors
+        // nearest first, with the fixture's chain listeners interleaved by
+        // chain position.
+        let mut expected = vec![root_cap, near_cap];
+        let mut target_phase = [subject.0, t2, t1_cap];
+        target_phase.sort_unstable();
+        expected.extend(target_phase.iter().copied());
+        let mut bubble_entries: Vec<(usize, u64)> =
+            vec![(chain.len() - 1, near_bub), (0, root_bub)];
+        bubble_entries.extend(fixture_on_chain.iter().copied());
+        bubble_entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        expected.extend(bubble_entries.iter().map(|(_, id)| *id));
+
+        assert_eq!(queue_ids, expected, "the phases must order the dispatches");
+
+        // One physical event -> one propagation across all dispatches.
+        let prop = store.data().queue[0].propagation;
+        assert!(store.data().queue.iter().all(|q| q.propagation == prop));
         Ok(())
     }
 
