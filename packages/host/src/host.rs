@@ -369,10 +369,9 @@ pub struct Capabilities {
     pub stdio: bool,
     /// The guest sees the host's environment variables.
     pub env: bool,
-    /// The guest gets a preopened directory (read-only scratch).
-    /// Declared but not implemented: wasmtime-wasi's `preopened_dir` takes
-    /// `impl AsRef<Path>` and needs no new dependency, so the deferral is a
-    /// scoping choice, not a technical blocker.
+    /// The guest gets a read-only scratch directory mounted at /scratch.
+    /// Implemented via wasmtime-wasi's `preopened_dir` (takes
+    /// `impl AsRef<Path>` + FsPerms — no extra dependency).
     pub preopen: bool,
 }
 
