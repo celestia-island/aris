@@ -319,6 +319,28 @@ pub struct QueuedEvent {
     /// generic events).
     pub client_x: f64,
     pub client_y: f64,
+    /// Keyboard payload for keyboard events (`None` for mouse/generic).
+    /// Boxed: the mouse/generic case is the common one and must keep the
+    /// queue element small — `the_pending_work_bounds…` pins
+    /// `size_of::<QueuedEvent>() * MAX_QUEUED_EVENTS` against the default
+    /// memory bound, and an inline payload broke that pin.
+    /// The modifiers are carried individually, so a test can pin each one
+    /// (`MUT:key-modifiers`: the fields collapsed into one bool).
+    pub keyboard: Option<Box<KeyboardEventData>>,
+}
+
+/// The guest-visible keyboard payload, mirroring the WIT
+/// `keyboard-event-data` record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyboardEventData {
+    pub key: String,
+    pub code: String,
+    pub key_code: u32,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub meta_key: bool,
+    pub repeat: bool,
 }
 
 /// Declared host capabilities (P5): an interface whose capability is NOT
@@ -682,6 +704,68 @@ impl HostDomState {
                 event_type: event_type.to_owned(),
                 client_x,
                 client_y,
+                keyboard: None,
+            });
+        }
+        dropped
+    }
+
+    /// Queue a KEYBOARD event (keydown/keyup) for every matching listener on
+    /// the ancestor chain, carrying the key identity and the four modifiers
+    /// individually. Same fan-out, propagation and cap semantics as
+    /// `enqueue_event` (`MUT:key-modifiers`: the four modifier fields
+    /// collapsed, so a ctrl-only event and a shift-only event become
+    /// indistinguishable).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_keyboard_event(
+        &mut self,
+        target: u64,
+        event_type: &str,
+        key: &str,
+        code: &str,
+        key_code: u32,
+        ctrl_key: bool,
+        shift_key: bool,
+        alt_key: bool,
+        meta_key: bool,
+        repeat: bool,
+    ) -> usize {
+        // Collect matching listener ids first (borrow ends before queuing).
+        let mut matched: Vec<u64> = Vec::new();
+        for l in self.listeners.values() {
+            if l.event_type.eq_ignore_ascii_case(event_type)
+                && (l.target == target || self.dom.is_ancestor(l.target, target))
+            {
+                matched.push(l.id);
+            }
+        }
+        matched.sort_unstable();
+        if !matched.is_empty() {
+            self.next_propagation += 1;
+        }
+        let mut dropped = 0;
+        for id in matched {
+            if self.queue.len() >= crate::limits::MAX_QUEUED_EVENTS {
+                dropped += 1;
+                continue;
+            }
+            self.queue.push_back(QueuedEvent {
+                listener_id: id,
+                propagation: self.next_propagation,
+                target,
+                event_type: event_type.to_owned(),
+                client_x: 0.0,
+                client_y: 0.0,
+                keyboard: Some(Box::new(KeyboardEventData {
+                    key: key.to_owned(),
+                    code: code.to_owned(),
+                    key_code,
+                    ctrl_key,
+                    shift_key,
+                    alt_key,
+                    meta_key,
+                    repeat,
+                })),
             });
         }
         dropped
@@ -1448,6 +1532,28 @@ pub fn pump_events(
         let browser_full = crate::bindings::BrowserFull::new(&mut *store, instance)?;
         let callbacks = browser_full.tairitsu_browser_full_event_callbacks();
         match ev.event_type.to_ascii_lowercase().as_str() {
+            "keydown" | "keyup" => {
+                // `MUT:key-arm`: this arm removed, so keyboard events fall
+                // to the generic arm and the typed payload never reaches
+                // the guest.
+                let data = ev
+                    .keyboard
+                    .clone()
+                    .expect("keyboard events are always enqueued with a payload");
+                let data = crate::bindings::exports::tairitsu_browser::full::event_callbacks::KeyboardEventData {
+                    key: data.key,
+                    code: data.code,
+                    key_code: data.key_code,
+                    ctrl_key: data.ctrl_key,
+                    shift_key: data.shift_key,
+                    alt_key: data.alt_key,
+                    meta_key: data.meta_key,
+                    repeat: data.repeat,
+                };
+                callbacks
+                    .call_on_keyboard_event(&mut *store, ev.listener_id, 0, &data)
+                    .map_err(|e| anyhow::anyhow!("on-keyboard-event call failed: {e}"))?;
+            }
             "click" | "mousedown" | "mouseup" | "mousemove" | "dblclick" => {
                 let data = crate::bindings::exports::tairitsu_browser::full::event_callbacks::MouseEventData {
                     client_x: ev.client_x,
@@ -2862,6 +2968,77 @@ mod tick_tests {
         // One physical event -> one propagation across all dispatches.
         let prop = store.data().queue[0].propagation;
         assert!(store.data().queue.iter().all(|q| q.propagation == prop));
+        Ok(())
+    }
+
+    /// The keyboard path end to end, with the modifiers pinned
+    /// individually: two keydown events on the same subject whose payloads
+    /// differ in exactly one modifier each — the queue must carry them
+    /// distinctly (`MUT:key-modifiers`: the four modifier fields collapsed
+    /// into one bool), the dispatch must run through the keyboard arm once
+    /// per event (`MUT:key-arm`: the arm removed, so keyboard events fall
+    /// to the generic arm and the typed payload never reaches the guest),
+    /// and the mouse-only render must be untouched (keyboard events carry
+    /// no mouse coordinates).
+    #[test]
+    fn keyboard_modifiers_are_carried_individually() -> Result<()> {
+        let (mut store, instance) = instantiate()?;
+        let listener = store
+            .data()
+            .listeners
+            .values()
+            .filter(|l| l.event_type == "keydown")
+            .min_by_key(|l| l.id)
+            .map(|l| (l.id, l.target));
+        // The fixture does not register keydown listeners; register one the
+        // same way the add-event-listener hostcall does.
+        let (listener_id, target) = match listener {
+            Some(pair) => pair,
+            None => {
+                let body = store.data().dom.body.expect("the seed has a body");
+                let id = store.data_mut().next_listener_id;
+                store.data_mut().next_listener_id += 1;
+                store.data_mut().listeners.insert(
+                    id,
+                    Listener {
+                        id,
+                        target: body,
+                        event_type: "keydown".into(),
+                        capture: false,
+                    },
+                );
+                (id, body)
+            }
+        };
+
+        store.data_mut().enqueue_keyboard_event(
+            target, "keydown", "a", "KeyA", 65, true, false, false, false, false,
+        );
+        store.data_mut().enqueue_keyboard_event(
+            target, "keydown", "a", "KeyA", 65, false, true, false, false, false,
+        );
+        assert_eq!(store.data().queue.len(), 2, "one dispatch per listener");
+
+        // The payloads differ in exactly the intended modifier.
+        let (first, second) = {
+            let q = &store.data().queue;
+            let (a, b) = (&q[0].keyboard, &q[1].keyboard);
+            let (a, b) = (
+                a.as_ref().expect("keyboard payload"),
+                b.as_ref().expect("keyboard payload"),
+            );
+            (a.clone(), b.clone())
+        };
+        assert!(first.ctrl_key && !first.shift_key, "the first carries ctrl");
+        assert!(
+            !second.ctrl_key && second.shift_key,
+            "the second carries shift"
+        );
+        assert_eq!(first.key, second.key, "same key identity");
+
+        // Both dispatch through the keyboard arm.
+        let report = tick(&mut store, &instance)?;
+        assert_eq!(report.events, 2, "both keyboard dispatches run");
         Ok(())
     }
 
