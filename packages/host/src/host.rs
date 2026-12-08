@@ -2105,7 +2105,6 @@ mod p5_tests {
 /// (`Capabilities::wasi_policy_with`), so every mutation round B found
 /// surviving at the builder is now killable by direct assertion.
 mod wasi_policy_tests {
-    use super::*;
     use crate::host::{Capabilities, PreopenDir, WasiPolicy};
 
     fn caps(stdio: bool, env: bool, preopen: bool) -> Capabilities {
@@ -2216,6 +2215,7 @@ mod wasi_policy_tests {
     }
 }
 
+#[cfg(test)]
 mod p7_wiring_tests {
     use super::*;
     use crate::manifest::AppManifest;
