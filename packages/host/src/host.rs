@@ -2299,7 +2299,7 @@ mod wasi_policy_tests {
             env: RefCell::new(Vec::new()),
             preopen: RefCell::new(None),
         };
-        apply_wasi_policy(&non_holder, &mut r);
+        let _ = apply_wasi_policy(&non_holder, &mut r);
         assert!(r.calls.borrow().is_empty(), "no stdio call");
         assert!(r.env.borrow().is_empty(), "no env calls");
         assert!(r.preopen.borrow().is_none(), "no preopen call");
@@ -2347,6 +2347,7 @@ mod wasi_policy_tests {
             Some(("/scratch", true)),
             "the preopen call with read-only forwarded"
         );
+        let _ = apply_wasi_policy(&holder, &mut r);
     }
     /// The PRODUCTION impl forwards the real error (`MUT:preopen-err-swallowed`:
     /// the impl reverting to `let _ = ...; Ok(())` reds this - a missing host
