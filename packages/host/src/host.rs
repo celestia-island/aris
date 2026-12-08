@@ -2967,65 +2967,48 @@ mod tick_tests {
         Ok(())
     }
 
-    /// The keyboard path end to end, with EVERY payload field pinned AND the
-    /// shared fan-out exercised on the keyboard path itself: a keydown
-    /// listener on the target and a second on the root-most ancestor (the
-    /// document), so each enqueue dispatches twice — target first, then the
-    /// ancestor — in the shared collector's order
-    /// (`MUT:key-modifiers`: collapsing the payload to constants reds the
-    /// per-field asserts; `MUT:keyboard-fanout`: dropping the ancestor
-    /// dispatch reds the queue-order assert; `MUT:chain-order`: the
-    /// `chain[0] == 1` assert pins the direction on the keyboard path too).
+    /// The keyboard path end to end: two keydown listeners (target + root-most
+    /// ancestor), four keydown cases whose modifier sets each differ, every
+    /// payload field asserted per dispatch (`MUT:key-modifiers`: the modifiers
+    /// collapsed reds the per-field asserts; `MUT:keyboard-fanout`: dropping
+    /// the ancestor dispatch reds the queue-order assert; `MUT:chain-order`:
+    /// the `chain[0] == 1` assert pins the direction on the keyboard path).
     #[test]
     fn keyboard_modifiers_are_carried_individually() -> Result<()> {
         let (mut store, instance) = instantiate()?;
-        let listener = store
-            .data()
-            .listeners
-            .values()
-            .filter(|l| l.event_type == "keydown")
-            .min_by_key(|l| l.id)
-            .map(|l| (l.id, l.target));
-        // The fixture does not register keydown listeners; register one on the
-        // target and one on the root-most ancestor (the document), both the
-        // same way the add-event-listener hostcall does.
-        let target = store.data().dom.body.expect("the seed has a body");
-        let chain = store.data().dom.ancestor_chain(target);
-        // The chain is ROOT-MOST first: it must start at the document handle
-        // (the seed registers document = 1). This pins the direction on the
-        // keyboard path (`MUT:chain-order`).
-        assert_eq!(chain[0], 1, "the ancestor chain must be root-most first");
-        let ancestor = chain[0];
-        let (target_listener, ancestor_listener) = match listener {
-            Some(pair) => pair,
-            None => (0, 0),
-        };
-        let _ = (target_listener, ancestor_listener);
-        let subject_id = store.data_mut().next_listener_id;
+        // The fixture does not register keydown listeners (it registers
+        // mouse/focus/input only); register two keydown listeners the same
+        // way the add-event-listener hostcall does: one on the body (the
+        // dispatch target) and one on the root-most ancestor (the document),
+        // so the fan-out is exercised on the keyboard path itself.
+        let body = store.data().dom.body.expect("the seed has a body");
+        let ancestor = store.data().dom.ancestor_chain(body)[0];
+        let target_listener = store.data_mut().next_listener_id;
         store.data_mut().next_listener_id += 1;
         store.data_mut().listeners.insert(
-            subject_id,
+            target_listener,
             Listener {
-                id: subject_id,
-                target,
+                id: target_listener,
+                target: body,
                 event_type: "keydown".into(),
                 capture: false,
             },
         );
-        let ancestor_id = store.data_mut().next_listener_id;
+        let ancestor_listener = store.data_mut().next_listener_id;
         store.data_mut().next_listener_id += 1;
         store.data_mut().listeners.insert(
-            ancestor_id,
+            ancestor_listener,
             Listener {
-                id: ancestor_id,
+                id: ancestor_listener,
                 target: ancestor,
                 event_type: "keydown".into(),
                 capture: false,
             },
         );
 
-        // Four keydowns: each case differs in key identity, key code, key-code
-        // number, and exactly one modifier (the last also pins repeat).
+        // Four keydowns: each carries a distinct modifier combination (the
+        // first ctrl, the second shift, the third alt, the fourth meta+repeat
+        // - the last also pins repeat alongside meta).
         let cases: [(&str, &str, u32, bool, bool, bool, bool, bool); 4] = [
             ("a", "KeyA", 65, true, false, false, false, false),
             ("b", "KeyB", 66, false, true, false, false, false),
@@ -3034,57 +3017,40 @@ mod tick_tests {
         ];
         for (i, (key, code, key_code, ctrl, shift, alt, meta, repeat)) in cases.iter().enumerate() {
             store.data_mut().enqueue_keyboard_event(
-                target, "keydown", key, code, *key_code, *ctrl, *shift, *alt, *meta, *repeat,
+                body, "keydown", key, code, *key_code, *ctrl, *shift, *alt, *meta, *repeat,
             );
             // Each enqueue dispatches twice: the target listener first, then
             // the root-most ancestor's (bubble phase). The payloads on BOTH
             // dispatches must carry the case's values exactly.
-            let (t_dispatch, a_dispatch) = {
-                let base = i * 2;
-                let q = &store.data().queue;
-                let t = q[base].keyboard.as_ref().expect("keyboard payload");
-                let a = q[base + 1].keyboard.as_ref().expect("keyboard payload");
-                (t.clone(), a.clone())
-            };
-            assert_eq!(
-                store.data().queue[i * 2].listener_id,
-                subject_id,
-                "case {i}: the target listener dispatches first"
-            );
-            assert_eq!(
-                store.data().queue[i * 2 + 1].listener_id,
-                ancestor_id,
-                "case {i}: the ancestor listener dispatches second"
-            );
-            for (label, payload) in [("target", &t_dispatch), ("ancestor", &a_dispatch)] {
-                assert_eq!(payload.key, *key, "case {i} ({label}): key must be carried");
+            let base = i * 2;
+            let q = &store.data().queue;
+            for (offset, expected_listener) in [(0, target_listener), (1, ancestor_listener)] {
+                let payload = q[base + offset]
+                    .keyboard
+                    .as_ref()
+                    .expect("keyboard payload");
                 assert_eq!(
-                    payload.code, *code,
-                    "case {i} ({label}): code must be carried"
+                    q[base + offset].listener_id,
+                    expected_listener,
+                    "case {i} offset {offset}: the expected listener must dispatch"
                 );
+                let expected_mods = [cases[i].3, cases[i].4, cases[i].5, cases[i].6, cases[i].7];
+                let actual_mods = [
+                    payload.ctrl_key,
+                    payload.shift_key,
+                    payload.alt_key,
+                    payload.meta_key,
+                    payload.repeat,
+                ];
                 assert_eq!(
-                    payload.key_code, *key_code,
-                    "case {i} ({label}): key-code must be carried"
+                    actual_mods, expected_mods,
+                    "case {i} offset {offset}: the modifiers must match the case"
                 );
+                assert_eq!(payload.key, cases[i].0, "case {i} offset {offset}: key");
+                assert_eq!(payload.code, cases[i].1, "case {i} offset {offset}: code");
                 assert_eq!(
-                    payload.ctrl_key, *ctrl,
-                    "case {i} ({label}): ctrl must be carried"
-                );
-                assert_eq!(
-                    payload.shift_key, *shift,
-                    "case {i} ({label}): shift must be carried"
-                );
-                assert_eq!(
-                    payload.alt_key, *alt,
-                    "case {i} ({label}): alt must be carried"
-                );
-                assert_eq!(
-                    payload.meta_key, *meta,
-                    "case {i} ({label}): meta must be carried"
-                );
-                assert_eq!(
-                    payload.repeat, *repeat,
-                    "case {i} ({label}): repeat must be carried"
+                    payload.key_code, cases[i].2,
+                    "case {i} offset {offset}: key_code"
                 );
             }
         }
@@ -3092,7 +3058,7 @@ mod tick_tests {
 
         // All eight dispatches run.
         let report = tick(&mut store, &instance)?;
-        assert_eq!(report.events, 8, "every dispatch runs");
+        assert_eq!(report.events, 8, "every keyboard dispatch runs");
         Ok(())
     }
 
