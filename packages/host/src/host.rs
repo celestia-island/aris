@@ -218,11 +218,6 @@ impl HostDom {
         None
     }
 
-    /// True when the element at `ancestor_handle` is on the parent chain of
-    /// the element at `descendant_handle`. Both are ssr-style guest handles:
-    /// resolving them through the handle map is mandatory — a raw
-    /// `NodeId::from_u64(handle)` would only accidentally parse (slotmap
-    /// versions make the two id spaces disjoint).
     /// The ancestor handles of `handle`, ROOT-MOST first (the element's
     /// own parent comes last). Guests listen by handle, so only ancestors
     /// that carry a handle are returned; the element itself is not
@@ -246,6 +241,11 @@ impl HostDom {
         chain
     }
 
+    /// True when the element at `ancestor_handle` is on the parent chain of
+    /// the element at `descendant_handle`. Both are ssr-style guest handles:
+    /// resolving them through the handle map is mandatory — a raw
+    /// `NodeId::from_u64(handle)` would only accidentally parse (slotmap
+    /// versions make the two id spaces disjoint).
     pub fn is_ancestor(&self, ancestor_handle: u64, descendant_handle: u64) -> bool {
         if ancestor_handle == descendant_handle {
             return true;
