@@ -488,8 +488,9 @@ impl WasiBuilder for WasiCtxBuilder {
         } else {
             wasmtime_wasi::FsPerms::ReadWrite
         };
-        let _ = self.preopened_dir(host, guest, perms);
-        Ok(())
+        self.preopened_dir(host, guest, perms)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -2300,6 +2301,24 @@ mod wasi_policy_tests {
         assert!(r.calls.borrow().is_empty(), "no stdio call");
         assert!(r.env.borrow().is_empty(), "no env calls");
         assert!(r.preopen.borrow().is_none(), "no preopen call");
+
+        // A failing preopen_dir does not panic: the arm logs and moves on.
+        struct Failing;
+        impl WasiBuilder for Failing {
+            fn inherit_stdio(&mut self) {}
+            fn set_env(&mut self, _k: &str, _v: &str) {}
+            fn preopen_dir(
+                &mut self,
+                _host: &std::path::Path,
+                _guest: &str,
+                _read_only: bool,
+            ) -> Result<(), String> {
+                Err("no such dir".to_owned())
+            }
+        }
+        let holder = caps(true, true, true).wasi_policy_with(Vec::new);
+        let mut f = Failing;
+        apply_wasi_policy(&holder, &mut f);
 
         // A full holder's policy produces all three, with the read-only
         // flag forwarded.
