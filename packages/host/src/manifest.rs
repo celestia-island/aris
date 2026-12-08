@@ -96,6 +96,13 @@ impl AppManifest {
             fetch: self.capabilities.contains("fetch"),
             clock: self.capabilities.contains("clock"),
             random: self.capabilities.contains("random"),
+            // WASI knobs are capability-gated too (the stdio/env/preopen
+            // fields added in the provider slice); the manifest's
+            // capability list is a fetch/clock/random string set and does
+            // not carry WASI knobs yet, so they stay off here.
+            stdio: false,
+            env: false,
+            preopen: false,
         }
     }
 }

@@ -365,6 +365,12 @@ pub struct Capabilities {
     pub clock: bool,
     /// The `crypto` interface (getRandomValues / randomUUID).
     pub random: bool,
+    /// The guest inherits stdin/stdout/stderr.
+    pub stdio: bool,
+    /// The guest sees the host's environment variables.
+    pub env: bool,
+    /// The guest gets a preopened directory (read-only scratch).
+    pub preopen: bool,
 }
 
 impl Capabilities {
@@ -377,6 +383,9 @@ impl Capabilities {
             fetch: false,
             clock: false,
             random: false,
+            stdio: false,
+            env: false,
+            preopen: false,
         }
     }
 
@@ -386,6 +395,9 @@ impl Capabilities {
             fetch: true,
             clock: false,
             random: false,
+            stdio: false,
+            env: false,
+            preopen: false,
         }
     }
 }
@@ -619,7 +631,23 @@ impl HostDomState {
             cancelled_propagations: std::collections::HashSet::new(),
             dispatching_propagation: None,
             table: ResourceTable::new(),
-            wasi: WasiCtxBuilder::new().inherit_stdio().build(),
+            wasi: {
+                let mut b = WasiCtxBuilder::new();
+                // stdio/env are capability-gated: a guest without the knob
+                // sees none of that surface (`MUT:stdio-gate` /
+                // `MUT:env-gate`: the gate dropped, so a guest without the
+                // capability inherits stdio anyway). preopen is declared but
+                // not implemented (needs cap_std; see the field doc).
+                if capabilities.stdio {
+                    b.inherit_stdio();
+                }
+                if capabilities.env {
+                    for (k, v) in std::env::vars() {
+                        b.env(&k, &v);
+                    }
+                }
+                b.build()
+            },
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
             queue: std::collections::VecDeque::new(),
