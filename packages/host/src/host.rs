@@ -2967,15 +2967,15 @@ mod tick_tests {
         Ok(())
     }
 
-    /// The keyboard path end to end, with EVERY payload field pinned: four
-    /// keydown events whose key/code/key-code and modifier sets each differ —
-    /// the queue must carry them exactly as enqueued
-    /// (`MUT:key-modifiers`: the four modifier fields collapsed; the same
-    /// per-field asserts also pin key/code/key-code/repeat), and the dispatch
-    /// must run all four (`MUT:key-arm`: renaming the arm keys does NOT red
-    /// anything host-side — keydown falls to the generic arm and dispatches
-    /// anyway, so the arm routing itself is only guest-side observable; see
-    /// claim 4).
+    /// The keyboard path end to end, with EVERY payload field pinned AND the
+    /// shared fan-out exercised on the keyboard path itself: a keydown
+    /// listener on the target and a second on the root-most ancestor (the
+    /// document), so each enqueue dispatches twice — target first, then the
+    /// ancestor — in the shared collector's order
+    /// (`MUT:key-modifiers`: collapsing the payload to constants reds the
+    /// per-field asserts; `MUT:keyboard-fanout`: dropping the ancestor
+    /// dispatch reds the queue-order assert; `MUT:chain-order`: the
+    /// `chain[0] == 1` assert pins the direction on the keyboard path too).
     #[test]
     fn keyboard_modifiers_are_carried_individually() -> Result<()> {
         let (mut store, instance) = instantiate()?;
@@ -2986,26 +2986,43 @@ mod tick_tests {
             .filter(|l| l.event_type == "keydown")
             .min_by_key(|l| l.id)
             .map(|l| (l.id, l.target));
-        // The fixture does not register keydown listeners; register one the
+        // The fixture does not register keydown listeners; register one on the
+        // target and one on the root-most ancestor (the document), both the
         // same way the add-event-listener hostcall does.
-        let (listener_id, target) = match listener {
+        let target = store.data().dom.body.expect("the seed has a body");
+        let chain = store.data().dom.ancestor_chain(target);
+        // The chain is ROOT-MOST first: it must start at the document handle
+        // (the seed registers document = 1). This pins the direction on the
+        // keyboard path (`MUT:chain-order`).
+        assert_eq!(chain[0], 1, "the ancestor chain must be root-most first");
+        let ancestor = chain[0];
+        let (target_listener, ancestor_listener) = match listener {
             Some(pair) => pair,
-            None => {
-                let body = store.data().dom.body.expect("the seed has a body");
-                let id = store.data_mut().next_listener_id;
-                store.data_mut().next_listener_id += 1;
-                store.data_mut().listeners.insert(
-                    id,
-                    Listener {
-                        id,
-                        target: body,
-                        event_type: "keydown".into(),
-                        capture: false,
-                    },
-                );
-                (id, body)
-            }
+            None => (0, 0),
         };
+        let _ = (target_listener, ancestor_listener);
+        let subject_id = store.data_mut().next_listener_id;
+        store.data_mut().next_listener_id += 1;
+        store.data_mut().listeners.insert(
+            subject_id,
+            Listener {
+                id: subject_id,
+                target,
+                event_type: "keydown".into(),
+                capture: false,
+            },
+        );
+        let ancestor_id = store.data_mut().next_listener_id;
+        store.data_mut().next_listener_id += 1;
+        store.data_mut().listeners.insert(
+            ancestor_id,
+            Listener {
+                id: ancestor_id,
+                target: ancestor,
+                event_type: "keydown".into(),
+                capture: false,
+            },
+        );
 
         // Four keydowns: each case differs in key identity, key code, key-code
         // number, and exactly one modifier (the last also pins repeat).
@@ -3019,28 +3036,63 @@ mod tick_tests {
             store.data_mut().enqueue_keyboard_event(
                 target, "keydown", key, code, *key_code, *ctrl, *shift, *alt, *meta, *repeat,
             );
-            let payload = store.data().queue[i]
-                .keyboard
-                .as_ref()
-                .expect("keyboard events are queued with a payload");
-            assert_eq!(payload.key, *key, "case {i}: key must be carried");
-            assert_eq!(payload.code, *code, "case {i}: code must be carried");
+            // Each enqueue dispatches twice: the target listener first, then
+            // the root-most ancestor's (bubble phase). The payloads on BOTH
+            // dispatches must carry the case's values exactly.
+            let (t_dispatch, a_dispatch) = {
+                let base = i * 2;
+                let q = &store.data().queue;
+                let t = q[base].keyboard.as_ref().expect("keyboard payload");
+                let a = q[base + 1].keyboard.as_ref().expect("keyboard payload");
+                (t.clone(), a.clone())
+            };
             assert_eq!(
-                payload.key_code, *key_code,
-                "case {i}: key-code must be carried"
+                store.data().queue[(i * 2)].listener_id,
+                subject_id,
+                "case {i}: the target listener dispatches first"
             );
-            assert_eq!(payload.ctrl_key, *ctrl, "case {i}: ctrl must be carried");
-            assert_eq!(payload.shift_key, *shift, "case {i}: shift must be carried");
-            assert_eq!(payload.alt_key, *alt, "case {i}: alt must be carried");
-            assert_eq!(payload.meta_key, *meta, "case {i}: meta must be carried");
-            assert_eq!(payload.repeat, *repeat, "case {i}: repeat must be carried");
+            assert_eq!(
+                store.data().queue[(i * 2) + 1].listener_id,
+                ancestor_id,
+                "case {i}: the ancestor listener dispatches second"
+            );
+            for (label, payload) in [("target", &t_dispatch), ("ancestor", &a_dispatch)] {
+                assert_eq!(payload.key, *key, "case {i} ({label}): key must be carried");
+                assert_eq!(
+                    payload.code, *code,
+                    "case {i} ({label}): code must be carried"
+                );
+                assert_eq!(
+                    payload.key_code, *key_code,
+                    "case {i} ({label}): key-code must be carried"
+                );
+                assert_eq!(
+                    payload.ctrl_key, *ctrl,
+                    "case {i} ({label}): ctrl must be carried"
+                );
+                assert_eq!(
+                    payload.shift_key, *shift,
+                    "case {i} ({label}): shift must be carried"
+                );
+                assert_eq!(
+                    payload.alt_key, *alt,
+                    "case {i} ({label}): alt must be carried"
+                );
+                assert_eq!(
+                    payload.meta_key, *meta,
+                    "case {i} ({label}): meta must be carried"
+                );
+                assert_eq!(
+                    payload.repeat, *repeat,
+                    "case {i} ({label}): repeat must be carried"
+                );
+            }
         }
-        assert_eq!(store.data().queue.len(), 4, "one dispatch per case");
+        assert_eq!(store.data().queue.len(), 8, "four cases x two dispatches");
 
-        // All four dispatches run. The arm routing itself (keyboard vs generic)
-        // is not distinguishable from the host side — see claim 4.
+        // All eight dispatches run.
         let report = tick(&mut store, &instance)?;
-        assert_eq!(report.events, 4, "every keyboard dispatch runs");
+        assert_eq!(report.events, 8, "every dispatch runs");
         Ok(())
     }
 
