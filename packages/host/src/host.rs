@@ -2335,7 +2335,7 @@ mod wasi_policy_tests {
             env: RefCell::new(Vec::new()),
             preopen: RefCell::new(None),
         };
-        apply_wasi_policy(&holder, &mut r);
+        let _ = apply_wasi_policy(&holder, &mut r);
         assert_eq!(*r.calls.borrow(), vec!["stdio"], "the stdio call");
         assert_eq!(
             *r.env.borrow(),
