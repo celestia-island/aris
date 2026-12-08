@@ -2763,11 +2763,11 @@ mod tick_tests {
         let target = subject.1;
         let chain = store.data().dom.ancestor_chain(target);
         assert!(chain.len() >= 2, "the subject needs two handled ancestors");
-    // The chain is ROOT-MOST first: it must start at the document handle
-    // (the seed registers document = 1). This pins the direction: a
-    // reversed chain would start at the nearest ancestor instead
-    // (`MUT:chain-order`).
-    assert_eq!(chain[0], 1, "the ancestor chain must be root-most first");
+        // The chain is ROOT-MOST first: it must start at the document handle
+        // (the seed registers document = 1). This pins the direction: a
+        // reversed chain would start at the nearest ancestor instead
+        // (`MUT:chain-order`).
+        assert_eq!(chain[0], 1, "the ancestor chain must be root-most first");
         let root_most = chain[0];
         let nearest = *chain.last().unwrap();
 
