@@ -349,7 +349,10 @@ fn generate_interface_registration(
                     continue;
                 }
             }
-            code.push_str(&generate_function_stub(func, wit_name));
+            // GATED = unimplemented. A declared capability still must not
+            // hand the guest silent defaults (fake randomness, fake time) —
+            // every call into a gated interface fails closed.
+            code.push_str(&generate_function_stub(func, wit_name, true));
         }
 
         code.push_str("    let _ = instance;\n");
@@ -373,7 +376,7 @@ fn generate_interface_registration(
                     continue;
                 }
             }
-            code.push_str(&generate_function_stub(func, wit_name));
+            code.push_str(&generate_function_stub(func, wit_name, false));
         }
 
         code.push_str("    let _ = instance;\n");
@@ -448,7 +451,7 @@ fn generate_interface_registration(
 }
 
 /// Generate stub implementation for a single function
-fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
+fn generate_function_stub(func: &WitFunction, interface_name: &str, fail_closed: bool) -> String {
     let mut code = String::new();
     let func_name = &func.name;
 
@@ -520,8 +523,16 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str) -> String {
         }
     }
 
-    // Generate the return value
-    let return_stmt = if let Some(ret) = &func.return_type {
+    // Generate the return value. GATED interfaces fail closed: every call
+    // into an unimplemented gated interface is an error naming the
+    // operation, never a silent default (fake randomness / fake time are
+    // worse than a trap).
+    let return_stmt = if fail_closed {
+        format!(
+            "Err(crate::stubs::stub_error(\"{}\", \"{}\"))",
+            interface_name, func_name
+        )
+    } else if let Some(ret) = &func.return_type {
         get_stub_return_value(ret, interface_name, &func.name)
     } else {
         "Ok(())".to_string()
