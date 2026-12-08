@@ -370,6 +370,9 @@ pub struct Capabilities {
     /// The guest sees the host's environment variables.
     pub env: bool,
     /// The guest gets a preopened directory (read-only scratch).
+    /// Declared but not implemented: wasmtime-wasi's `preopened_dir` takes
+    /// `impl AsRef<Path>` and needs no new dependency, so the deferral is a
+    /// scoping choice, not a technical blocker (`MUT:preopen-doc`).
     pub preopen: bool,
 }
 
@@ -637,7 +640,9 @@ impl HostDomState {
                 // sees none of that surface (`MUT:stdio-gate` /
                 // `MUT:env-gate`: the gate dropped, so a guest without the
                 // capability inherits stdio anyway). preopen is declared but
-                // not implemented (needs cap_std; see the field doc).
+                // not implemented — a scoping deferral, not a technical
+                // blocker (wasmtime-wasi's `preopened_dir` takes
+                // `impl AsRef<Path>`; see the field doc).
                 if capabilities.stdio {
                     b.inherit_stdio();
                 }
