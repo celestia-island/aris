@@ -2217,6 +2217,7 @@ mod wasi_policy_tests {
 }
 
 mod p7_wiring_tests {
+    use super::*;
     use crate::manifest::AppManifest;
 
     /// P7: the manifest is the single source for what the linker registers.
