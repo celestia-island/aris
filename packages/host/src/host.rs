@@ -503,7 +503,8 @@ fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) -> Result<()
     if let Some(preopen) = &policy.preopen {
         let _ = std::fs::create_dir_all(&preopen.host_path);
         // A failed mount is propagated to the caller, which logs it through
-        // the crate's sink - observable by tests via the returned error.
+        // the crate's sink; tests observe it by calling this function
+        // directly and asserting the returned error.
         b.preopen_dir(&preopen.host_path, &preopen.guest_path, preopen.read_only)?;
     }
     Ok(())
