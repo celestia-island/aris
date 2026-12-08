@@ -493,7 +493,7 @@ impl WasiBuilder for WasiCtxBuilder {
 
 /// The mapping from the gating decision to builder calls. Testable against
 /// a recorder, so a dropped arm is observable after all.
-fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) {
+fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) -> Result<(), String> {
     if policy.inherit_stdio {
         b.inherit_stdio();
     }
@@ -502,13 +502,11 @@ fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) {
     }
     if let Some(preopen) = &policy.preopen {
         let _ = std::fs::create_dir_all(&preopen.host_path);
-        // A failed mount is logged through the crate's sink (the same
-        // `tracing` channel as the lifecycle trace), so it is inspectable
-        // rather than silently dropped.
-        if let Err(e) = b.preopen_dir(&preopen.host_path, &preopen.guest_path, preopen.read_only) {
-            tracing::warn!("preopen {} unavailable: {e}", preopen.guest_path);
-        }
+        // A failed mount is propagated to the caller, which logs it through
+        // the crate's sink - observable by tests via the returned error.
+        b.preopen_dir(&preopen.host_path, &preopen.guest_path, preopen.read_only)?;
     }
+    Ok(())
 }
 
 /// Build the guest's WASI context from the policy. The only place that
@@ -517,7 +515,9 @@ fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) {
 fn build_wasi_ctx(capabilities: &Capabilities) -> WasiCtx {
     let policy = capabilities.wasi_policy();
     let mut b = WasiCtxBuilder::new();
-    apply_wasi_policy(&policy, &mut b);
+    if let Err(e) = apply_wasi_policy(&policy, &mut b) {
+        tracing::warn!("wasi policy application failed: {e}");
+    }
     b.build()
 }
 
@@ -2146,7 +2146,9 @@ mod p5_tests {
 /// (`Capabilities::wasi_policy_with`), so every mutation round B found
 /// surviving at the builder is now killable by direct assertion.
 mod wasi_policy_tests {
-    use crate::host::{Capabilities, PreopenDir, WasiBuilder, WasiPolicy, apply_wasi_policy};
+    use crate::host::{
+        Capabilities, PreopenDir, WasiBuilder, WasiCtxBuilder, WasiPolicy, apply_wasi_policy,
+    };
 
     fn caps(stdio: bool, env: bool, preopen: bool) -> Capabilities {
         Capabilities {
@@ -2318,7 +2320,11 @@ mod wasi_policy_tests {
         }
         let holder = caps(true, true, true).wasi_policy_with(Vec::new);
         let mut f = Failing;
-        apply_wasi_policy(&holder, &mut f);
+        assert_eq!(
+            apply_wasi_policy(&holder, &mut f),
+            Err("no such dir".to_owned()),
+            "the preopen error must propagate to the caller"
+        );
 
         // A full holder's policy produces all three, with the read-only
         // flag forwarded.
@@ -2340,6 +2346,23 @@ mod wasi_policy_tests {
             r.preopen.borrow().as_ref().map(|(g, ro)| (g.as_str(), *ro)),
             Some(("/scratch", true)),
             "the preopen call with read-only forwarded"
+        );
+    }
+    /// The PRODUCTION impl forwards the real error (`MUT:preopen-err-swallowed`:
+    /// the impl reverting to `let _ = ...; Ok(())` reds this - a missing host
+    /// directory must surface as `Err`, not be swallowed).
+    #[test]
+    fn the_production_impl_propagates_a_failed_mount() {
+        let mut b = WasiCtxBuilder::new();
+        let result = WasiBuilder::preopen_dir(
+            &mut b,
+            std::path::Path::new("/nonexistent-aris-probe-xyz"),
+            "/scratch",
+            true,
+        );
+        assert!(
+            result.is_err(),
+            "a missing host directory must surface as Err, not be swallowed"
         );
     }
 }
