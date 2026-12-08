@@ -402,6 +402,124 @@ impl Capabilities {
             preopen: false,
         }
     }
+
+    /// What this capability set grants on the WASI surface, with the host's
+    /// environment read from `std::env`. See `wasi_policy_with` for the
+    /// injectable form the tests use.
+    pub fn wasi_policy(&self) -> WasiPolicy {
+        self.wasi_policy_with(|| std::env::vars().collect())
+    }
+
+    /// The injectable form: `env_source` supplies the candidate variables,
+    /// so a test can assert the gate without depending on the host's
+    /// environment (`MUT:stdio-gate` / `MUT:env-gate` /
+    /// `MUT:preopen-gate` / `MUT:preopen-perms`: a gate dropped or the
+    /// permission widened, so a non-holder's policy is no longer empty).
+    pub fn wasi_policy_with(
+        &self,
+        env_source: impl FnOnce() -> Vec<(String, String)>,
+    ) -> WasiPolicy {
+        WasiPolicy {
+            inherit_stdio: self.stdio,
+            env: if self.env { env_source() } else { Vec::new() },
+            preopen: self.preopen.then(|| PreopenDir {
+                host_path: std::env::temp_dir().join("aris-preopen-scratch"),
+                guest_path: "/scratch".to_owned(),
+                read_only: true,
+            }),
+        }
+    }
+}
+
+/// What a capability set grants on the WASI surface. Pure and inspectable so
+/// the builder and the tests share one source for the gating decision.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WasiPolicy {
+    /// stdin/stdout/stderr are inherited by the guest.
+    pub inherit_stdio: bool,
+    /// The environment variables the guest may read (empty when withheld).
+    pub env: Vec<(String, String)>,
+    /// The preopened directory, when granted.
+    pub preopen: Option<PreopenDir>,
+}
+
+/// A directory preopened into the guest's filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreopenDir {
+    pub host_path: std::path::PathBuf,
+    pub guest_path: String,
+    pub read_only: bool,
+}
+
+/// The calls `apply_wasi_policy` may make, abstracted so tests can record
+/// them against a plain vector (`MUT:builder-stdio-arm` /
+/// `MUT:builder-env-arm` / `MUT:builder-preopen-arm`: a mapping arm dropped,
+/// so the recorder misses the call). The production impl forwards to
+/// `WasiCtxBuilder`, propagating a failed preopen mount as `Err`.
+trait WasiBuilder {
+    fn inherit_stdio(&mut self);
+    fn set_env(&mut self, key: &str, value: &str);
+    fn preopen_dir(
+        &mut self,
+        host: &std::path::Path,
+        guest: &str,
+        read_only: bool,
+    ) -> Result<(), String>;
+}
+
+impl WasiBuilder for WasiCtxBuilder {
+    fn inherit_stdio(&mut self) {
+        self.inherit_stdio();
+    }
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
+    }
+    fn preopen_dir(
+        &mut self,
+        host: &std::path::Path,
+        guest: &str,
+        read_only: bool,
+    ) -> Result<(), String> {
+        let perms = if read_only {
+            wasmtime_wasi::FsPerms::ReadOnly
+        } else {
+            wasmtime_wasi::FsPerms::ReadWrite
+        };
+        self.preopened_dir(host, guest, perms)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The mapping from the gating decision to builder calls. Testable against
+/// a recorder, so a dropped arm is observable after all.
+fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) -> Result<(), String> {
+    if policy.inherit_stdio {
+        b.inherit_stdio();
+    }
+    for (k, v) in &policy.env {
+        b.set_env(k, v);
+    }
+    if let Some(preopen) = &policy.preopen {
+        let _ = std::fs::create_dir_all(&preopen.host_path);
+        // A failed mount is propagated to the caller, which logs it through
+        // the crate's sink; tests observe it by calling this function
+        // directly and asserting the returned error.
+        b.preopen_dir(&preopen.host_path, &preopen.guest_path, preopen.read_only)?;
+    }
+    Ok(())
+}
+
+/// Build the guest's WASI context from the policy. The only place that
+/// constructs `WasiCtxBuilder` directly; the gating decision lives in
+/// `WasiPolicy` where it is testable.
+fn build_wasi_ctx(capabilities: &Capabilities) -> WasiCtx {
+    let policy = capabilities.wasi_policy();
+    let mut b = WasiCtxBuilder::new();
+    if let Err(e) = apply_wasi_policy(&policy, &mut b) {
+        tracing::warn!("wasi policy application failed: {e}");
+    }
+    b.build()
 }
 
 /// Where the app is in its lifecycle. These are states, not methods: the
@@ -633,39 +751,7 @@ impl HostDomState {
             cancelled_propagations: std::collections::HashSet::new(),
             dispatching_propagation: None,
             table: ResourceTable::new(),
-            wasi: {
-                let mut b = WasiCtxBuilder::new();
-                // All three WASI knobs are capability-gated: a guest
-                // without the knob sees none of that surface. The stdio and
-                // env gates are code-inspected rather than mutation-tested
-                // (no host-side test can observe a WasiCtx's stdio/env
-                // state); the preopen gate mounts a fixed read-only scratch
-                // directory at /scratch.
-                if capabilities.stdio {
-                    b.inherit_stdio();
-                }
-                if capabilities.env {
-                    for (k, v) in std::env::vars() {
-                        b.env(&k, &v);
-                    }
-                }
-                if capabilities.preopen {
-                    // A fixed read-only scratch directory mounted at
-                    // /scratch: wasmtime-wasi's `preopened_dir` takes
-                    // `impl AsRef<Path>` + FsPerms, no extra dependency.
-                    let dir = std::env::temp_dir().join("aris-preopen-scratch");
-                    let _ = std::fs::create_dir_all(&dir);
-                    // A failed mount is logged through the crate's sink
-                    // (the same `tracing` channel as the lifecycle trace), so
-                    // it is inspectable rather than silently dropped.
-                    if let Err(e) =
-                        b.preopened_dir(&dir, "/scratch", wasmtime_wasi::FsPerms::ReadOnly)
-                    {
-                        tracing::warn!("preopen /scratch unavailable: {e}");
-                    }
-                }
-                b.build()
-            },
+            wasi: build_wasi_ctx(&capabilities),
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
             queue: std::collections::VecDeque::new(),
@@ -2053,6 +2139,233 @@ mod p5_tests {
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
         let mut store = wasmtime::Store::new(&engine, host);
         linker.instantiate(&mut store, &component).unwrap();
+    }
+}
+
+#[cfg(test)]
+/// The WASI policy tests: the gating decision is a pure function
+/// (`Capabilities::wasi_policy_with`), so every mutation round B found
+/// surviving at the builder is now killable by direct assertion.
+mod wasi_policy_tests {
+    use crate::host::{
+        Capabilities, PreopenDir, WasiBuilder, WasiCtxBuilder, WasiPolicy, apply_wasi_policy,
+    };
+
+    fn caps(stdio: bool, env: bool, preopen: bool) -> Capabilities {
+        Capabilities {
+            fetch: false,
+            clock: false,
+            random: false,
+            stdio,
+            env,
+            preopen,
+        }
+    }
+
+    const SAMPLE_ENV: [(&str, &str); 2] = [("ARIS_TEST_KEY", "v1"), ("PATH", "/bin")];
+
+    /// A holder's policy carries stdio, the env source's variables, and the
+    /// read-only preopen dir with its fixed paths.
+    #[test]
+    fn a_full_holder_gets_every_surface() {
+        let policy = caps(true, true, true).wasi_policy_with(|| {
+            SAMPLE_ENV
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        });
+        assert!(policy.inherit_stdio, "stdio must be inherited");
+        assert_eq!(
+            policy.env,
+            vec![
+                ("ARIS_TEST_KEY".to_owned(), "v1".to_owned()),
+                ("PATH".to_owned(), "/bin".to_owned()),
+            ],
+            "the env source's variables must flow through"
+        );
+        assert_eq!(
+            policy.preopen,
+            Some(PreopenDir {
+                host_path: std::env::temp_dir().join("aris-preopen-scratch"),
+                guest_path: "/scratch".to_owned(),
+                read_only: true,
+            }),
+            "the preopen dir must be read-only /scratch"
+        );
+    }
+
+    /// A non-holder's policy is empty on every axis: no stdio, no env, no
+    /// preopen — this is the deny arm each surviving mutation would break.
+    #[test]
+    fn a_non_holder_gets_an_empty_policy() {
+        let policy = caps(false, false, false).wasi_policy_with(|| {
+            SAMPLE_ENV
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        });
+        assert!(!policy.inherit_stdio, "stdio must be withheld");
+        assert!(policy.env.is_empty(), "the env source must not leak");
+        assert_eq!(policy.preopen, None, "no preopen dir");
+    }
+
+    /// Each knob independently: granting one surface must not leak the
+    /// others (`MUT:stdio-gate` / `MUT:env-gate` / `MUT:preopen-gate`).
+    #[test]
+    fn each_knob_grants_only_its_own_surface() {
+        let p = caps(true, false, false).wasi_policy_with(Vec::new);
+        assert!(p.inherit_stdio && p.env.is_empty() && p.preopen.is_none());
+        let p = caps(false, true, false).wasi_policy_with(Vec::new);
+        assert!(
+            !p.inherit_stdio && p.env.is_empty() && p.preopen.is_none(),
+            "env=true with an empty source still yields no variables"
+        );
+        let p =
+            caps(false, true, false).wasi_policy_with(|| vec![("K".to_owned(), "v".to_owned())]);
+        assert!(
+            !p.inherit_stdio
+                && p.env == vec![("K".to_owned(), "v".to_owned())]
+                && p.preopen.is_none()
+        );
+        let p = caps(false, false, true).wasi_policy_with(Vec::new);
+        assert!(!p.inherit_stdio && p.env.is_empty() && p.preopen.is_some());
+    }
+
+    /// The preopen grant is read-only (`MUT:preopen-perms`): widening it
+    /// reds this assert.
+    #[test]
+    fn the_preopen_grant_is_read_only() {
+        let policy = caps(false, false, true).wasi_policy_with(Vec::new);
+        assert_eq!(
+            policy.preopen.map(|d| d.read_only),
+            Some(true),
+            "the scratch dir must be read-only"
+        );
+    }
+
+    /// The production entry funnels through the same policy: `core_only`'s
+    /// set grants nothing, `with_fetch`'s neither (fetch is not a WASI
+    /// knob).
+    #[test]
+    fn the_production_constructors_grant_no_wasi_surface() {
+        assert_eq!(
+            Capabilities::core_only().wasi_policy(),
+            WasiPolicy::default()
+        );
+        assert_eq!(
+            Capabilities::with_fetch().wasi_policy(),
+            WasiPolicy::default()
+        );
+    }
+
+    /// The builder's mapping arms follow the policy (`MUT:builder-stdio-arm`
+    /// / `MUT:builder-env-arm` / `MUT:builder-preopen-arm`): a recorder
+    /// impl sees exactly which calls a holder's and a non-holder's policy
+    /// produce, so a dropped mapping arm reds here instead of surviving.
+    #[test]
+    fn the_builder_arms_follow_the_policy() {
+        use std::cell::RefCell;
+        struct Recorder {
+            calls: RefCell<Vec<&'static str>>,
+            env: RefCell<Vec<(String, String)>>,
+            preopen: RefCell<Option<(String, bool)>>,
+        }
+        impl WasiBuilder for Recorder {
+            fn inherit_stdio(&mut self) {
+                self.calls.borrow_mut().push("stdio");
+            }
+            fn set_env(&mut self, key: &str, value: &str) {
+                self.env
+                    .borrow_mut()
+                    .push((key.to_owned(), value.to_owned()));
+            }
+            fn preopen_dir(
+                &mut self,
+                _host: &std::path::Path,
+                guest: &str,
+                read_only: bool,
+            ) -> Result<(), String> {
+                self.preopen
+                    .borrow_mut()
+                    .replace((guest.to_owned(), read_only));
+                Ok(())
+            }
+        }
+
+        // A non-holder's policy produces no builder calls at all.
+        let non_holder =
+            caps(false, false, false).wasi_policy_with(|| vec![("K".to_owned(), "v".to_owned())]);
+        let mut r = Recorder {
+            calls: RefCell::new(Vec::new()),
+            env: RefCell::new(Vec::new()),
+            preopen: RefCell::new(None),
+        };
+        let _ = apply_wasi_policy(&non_holder, &mut r);
+        assert!(r.calls.borrow().is_empty(), "no stdio call");
+        assert!(r.env.borrow().is_empty(), "no env calls");
+        assert!(r.preopen.borrow().is_none(), "no preopen call");
+
+        // A failing preopen_dir does not panic: the arm logs and moves on.
+        struct Failing;
+        impl WasiBuilder for Failing {
+            fn inherit_stdio(&mut self) {}
+            fn set_env(&mut self, _k: &str, _v: &str) {}
+            fn preopen_dir(
+                &mut self,
+                _host: &std::path::Path,
+                _guest: &str,
+                _read_only: bool,
+            ) -> Result<(), String> {
+                Err("no such dir".to_owned())
+            }
+        }
+        let holder = caps(true, true, true).wasi_policy_with(Vec::new);
+        let mut f = Failing;
+        assert_eq!(
+            apply_wasi_policy(&holder, &mut f),
+            Err("no such dir".to_owned()),
+            "the preopen error must propagate to the caller"
+        );
+
+        // A full holder's policy produces all three, with the read-only
+        // flag forwarded.
+        let holder =
+            caps(true, true, true).wasi_policy_with(|| vec![("K".to_owned(), "v".to_owned())]);
+        let mut r = Recorder {
+            calls: RefCell::new(Vec::new()),
+            env: RefCell::new(Vec::new()),
+            preopen: RefCell::new(None),
+        };
+        let _ = apply_wasi_policy(&holder, &mut r);
+        assert_eq!(*r.calls.borrow(), vec!["stdio"], "the stdio call");
+        assert_eq!(
+            *r.env.borrow(),
+            vec![("K".to_owned(), "v".to_owned())],
+            "the env call"
+        );
+        assert_eq!(
+            r.preopen.borrow().as_ref().map(|(g, ro)| (g.as_str(), *ro)),
+            Some(("/scratch", true)),
+            "the preopen call with read-only forwarded"
+        );
+        let _ = apply_wasi_policy(&holder, &mut r);
+    }
+    /// The PRODUCTION impl forwards the real error (`MUT:preopen-err-swallowed`:
+    /// the impl reverting to `let _ = ...; Ok(())` reds this - a missing host
+    /// directory must surface as `Err`, not be swallowed).
+    #[test]
+    fn the_production_impl_propagates_a_failed_mount() {
+        let mut b = WasiCtxBuilder::new();
+        let result = WasiBuilder::preopen_dir(
+            &mut b,
+            std::path::Path::new("/nonexistent-aris-probe-xyz"),
+            "/scratch",
+            true,
+        );
+        assert!(
+            result.is_err(),
+            "a missing host directory must surface as Err, not be swallowed"
+        );
     }
 }
 
