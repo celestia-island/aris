@@ -451,14 +451,11 @@ pub struct PreopenDir {
     pub read_only: bool,
 }
 
-/// Build the guest's WASI context from the policy. The only place that
-/// touches `WasiCtxBuilder`, so the gating decision lives in `WasiPolicy`
-/// where it is testable.
 /// The calls `apply_wasi_policy` may make, abstracted so tests can record
 /// them against a plain vector (`MUT:builder-stdio-arm` /
 /// `MUT:builder-env-arm` / `MUT:builder-preopen-arm`: a mapping arm dropped,
 /// so the recorder misses the call). The production impl forwards to
-/// `WasiCtxBuilder`.
+/// `WasiCtxBuilder`, propagating a failed preopen mount as `Err`.
 trait WasiBuilder {
     fn inherit_stdio(&mut self);
     fn set_env(&mut self, key: &str, value: &str);
@@ -514,6 +511,9 @@ fn apply_wasi_policy(policy: &WasiPolicy, b: &mut impl WasiBuilder) {
     }
 }
 
+/// Build the guest's WASI context from the policy. The only place that
+/// constructs `WasiCtxBuilder` directly; the gating decision lives in
+/// `WasiPolicy` where it is testable.
 fn build_wasi_ctx(capabilities: &Capabilities) -> WasiCtx {
     let policy = capabilities.wasi_policy();
     let mut b = WasiCtxBuilder::new();
