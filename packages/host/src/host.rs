@@ -372,7 +372,7 @@ pub struct Capabilities {
     /// The guest gets a preopened directory (read-only scratch).
     /// Declared but not implemented: wasmtime-wasi's `preopened_dir` takes
     /// `impl AsRef<Path>` and needs no new dependency, so the deferral is a
-    /// scoping choice, not a technical blocker (`MUT:preopen-doc`).
+    /// scoping choice, not a technical blocker.
     pub preopen: bool,
 }
 
@@ -637,9 +637,9 @@ impl HostDomState {
             wasi: {
                 let mut b = WasiCtxBuilder::new();
                 // stdio/env are capability-gated: a guest without the knob
-                // sees none of that surface (`MUT:stdio-gate` /
-                // `MUT:env-gate`: the gate dropped, so a guest without the
-                // capability inherits stdio anyway). preopen is declared but
+                // sees none of that surface. The gates are code-inspected
+                // rather than mutation-tested (no host-side test can observe
+                // a WasiCtx's stdio/env state). preopen is declared but
                 // not implemented — a scoping deferral, not a technical
                 // blocker (wasmtime-wasi's `preopened_dir` takes
                 // `impl AsRef<Path>`; see the field doc).
