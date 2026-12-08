@@ -2411,6 +2411,129 @@ mod p7_wiring_tests {
         Ok(())
     }
 
+    /// Fail-closed at the generated-source level: every stub body of every
+    /// GATED interface calls `crate::stubs::stub_error`, naming the
+    /// interface and operation — never a silent default. A fake UUID is
+    /// data corruption and a fake clock is timing corruption; the trap is
+    /// the honest answer. wasmtime's `func_wrap` turns a stub's `Err` into
+    /// a guest-visible trap, so the generated `Err` IS the fail-closed
+    /// behaviour (`MUT:fail-closed`: the generator's `fail_closed` flag
+    /// reverted reds this).
+    #[test]
+    fn gated_stubs_fail_closed_in_the_generated_source() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
+        // Crypto's identity operation must error, not return an empty
+        // string (an empty UUID read as data is corruption).
+        assert!(
+            generated.contains("Err(crate::stubs::stub_error(\"crypto\", \"random-uuid\"))"),
+            "crypto#random-uuid must fail closed"
+        );
+        assert!(
+            generated.contains("Err(crate::stubs::stub_error(\"crypto\", \"get-random-values\"))"),
+            "crypto#get-random-values must fail closed"
+        );
+        // The clock: a stubbed now() returning 0.0 would make timing jump
+        // to the epoch — it must error too.
+        assert!(
+            generated.contains("Err(crate::stubs::stub_error(\"performance\", \"now\"))"),
+            "performance#now must fail closed"
+        );
+        // The fetch pair.
+        assert!(
+            generated.contains("Err(crate::stubs::stub_error(\"fetch-event\", \"get-client-id\"))"),
+            "fetch-event#get-client-id must fail closed"
+        );
+        assert!(
+            generated.contains(
+                "Err(crate::stubs::stub_error(\"fetch-later-result\", \"get-activated\"))"
+            ),
+            "fetch-later-result#get-activated must fail closed"
+        );
+        // And the old silent default for random-uuid must be GONE from the
+        // crypto section — a bare contains of the error would pass even
+        // with the default still emitted behind it. (Other ungated
+        // interfaces legitimately return empty strings as their scaffold
+        // defaults; only the crypto section is pinned here.)
+        let crypto_section = generated
+            .split("fn register_crypto_stubs(")
+            .nth(1)
+            .unwrap_or("")
+            .split("\nfn register_")
+            .next()
+            .unwrap_or("");
+        assert!(
+            crypto_section.contains("Err(crate::stubs::stub_error(\"crypto\", \"random-uuid\"))"),
+            "the crypto section must carry the fail-closed body"
+        );
+        assert!(
+            !crypto_section.contains("Ok((String::new(),))"),
+            "crypto's silent empty-string default must be gone from its section"
+        );
+        // Count-bound: the error stubs must number at least the gated
+        // interfaces' function count (3 crypto + 8 performance + 13
+        // fetch-event + 1 fetch-later-result at the current WIT).
+        let err_stubs = generated.matches("Err(crate::stubs::stub_error(").count();
+        assert!(
+            err_stubs >= 25,
+            "every gated stub body must fail closed; found only {err_stubs} error stubs"
+        );
+    }
+
+    /// The deny arm extends beyond crypto: each remaining gated interface
+    /// named at instantiation time, from a component that imports it.
+    #[test]
+    fn deny_by_default_rejects_each_gated_interface_by_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases: [(&str, &str); 3] = [
+            (
+                "fetch-event",
+                r#"(component
+      (import "tairitsu-browser:full/fetch-event@0.2.0" (instance $i
+        (export "get-client-id" (func (param "self" u64) (result string)))
+      ))
+    )
+    "#,
+            ),
+            (
+                "fetch-later-result",
+                r#"(component
+      (import "tairitsu-browser:full/fetch-later-result@0.2.0" (instance $i
+        (export "get-activated" (func (param "self" u64) (result bool)))
+      ))
+    )
+    "#,
+            ),
+            (
+                "performance",
+                r#"(component
+      (import "tairitsu-browser:full/performance@0.2.0" (instance $i
+        (export "now" (func (result f64)))
+      ))
+    )
+    "#,
+            ),
+        ];
+        for (interface, wat) in cases {
+            let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+            let caps = m.required_capabilities();
+            let mut config = wasmtime::Config::new();
+            config.wasm_component_model(true);
+            let engine = wasmtime::Engine::new(&config)?;
+            let linker = build_linker(&engine, caps)?;
+            let component = wasmtime::component::Component::new(&engine, wat)?;
+            let err = linker
+                .instantiate_pre(&component)
+                .err()
+                .map(|e| e.to_string())
+                .ok_or("instantiate_pre must fail under deny-by-default")?;
+            assert!(
+                err.contains(interface),
+                "the failure must name {interface}: {err}"
+            );
+        }
+        Ok(())
+    }
+
     /// P7: the one-call path — a manifest with no gated capabilities
     /// instantiates the fixture (which imports none of them) under
     /// deny-by-default, and the returned store carries the manifest's
