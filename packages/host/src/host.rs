@@ -632,36 +632,15 @@ impl HostDomState {
         }
     }
 
-    /// Queue an event for every listener whose type matches, in the DOM's
-    /// phase order: **capture** listeners on the ancestor chain (root-most
-    /// first), then the **target**'s own listeners (registration order,
-    /// capture flag irrelevant at the target), then **bubble** listeners on
-    /// the ancestors (nearest first). The `capture` flag decides which
-    /// ancestor phase a listener takes; on the target itself it is not
-    /// consulted. No guest re-entry happens here — the pump drains later.
-    ///
-    /// All dispatches of one call share one propagation id, which is what
-    /// `stop-propagation` cancels.
-    ///
-    /// At most `MAX_QUEUED_EVENTS` events wait on one store: once the queue
-    /// is full the remaining listeners are not queued, and the return value
-    /// says how many were dropped, so whoever calls this learns of the
-    /// truncation. Only tests call it today.
-    pub fn enqueue_event(
-        &mut self,
-        target: u64,
-        event_type: &str,
-        client_x: f64,
-        client_y: f64,
-    ) -> usize {
-        // The ancestor chain of the target, root-most first; each entry is
-        // (chain position, handle). Position 0 is the root-most ancestor,
-        // the last entry the target's own parent.
+    /// The phase-ordered listener ids for one physical event on `target`:
+    /// capture listeners on the ancestor chain (root-most first), then the
+    /// target's own listeners (registration order, capture flag irrelevant
+    /// at the target), then bubble listeners on the ancestors (nearest
+    /// first). Shared by the mouse and keyboard enqueue paths, so both get
+    /// identical fan-out (`MUT:shared-collector` would need a fourth phase
+    /// list to break).
+    fn collect_phased(&self, target: u64, event_type: &str) -> Vec<u64> {
         let chain = self.dom.ancestor_chain(target);
-        // Phase-collect matching listener ids (borrow ends before queuing):
-        // capture ancestors root-most first, the target's own listeners in
-        // registration order (id order — ids are handed out in registration
-        // order), bubble ancestors nearest first.
         let mut capture_phase: Vec<(usize, u64)> = Vec::new();
         let mut target_phase: Vec<u64> = Vec::new();
         let mut bubble_phase: Vec<(usize, u64)> = Vec::new();
@@ -688,6 +667,32 @@ impl HostDomState {
         matched.extend(capture_phase.iter().map(|(_, id)| *id));
         matched.extend(target_phase.iter().copied());
         matched.extend(bubble_phase.iter().map(|(_, id)| *id));
+        matched
+    }
+
+    /// Queue an event for every listener whose type matches, in the DOM's
+    /// phase order: **capture** listeners on the ancestor chain (root-most
+    /// first), then the **target**'s own listeners (registration order,
+    /// capture flag irrelevant at the target), then **bubble** listeners on
+    /// the ancestors (nearest first). The `capture` flag decides which
+    /// ancestor phase a listener takes; on the target itself it is not
+    /// consulted. No guest re-entry happens here — the pump drains later.
+    ///
+    /// All dispatches of one call share one propagation id, which is what
+    /// `stop-propagation` cancels.
+    ///
+    /// At most `MAX_QUEUED_EVENTS` events wait on one store: once the queue
+    /// is full the remaining listeners are not queued, and the return value
+    /// says how many were dropped, so whoever calls this learns of the
+    /// truncation. Only tests call it today.
+    pub fn enqueue_event(
+        &mut self,
+        target: u64,
+        event_type: &str,
+        client_x: f64,
+        client_y: f64,
+    ) -> usize {
+        let matched = self.collect_phased(target, event_type);
         if !matched.is_empty() {
             self.next_propagation += 1;
         }
@@ -711,11 +716,11 @@ impl HostDomState {
     }
 
     /// Queue a KEYBOARD event (keydown/keyup) for every matching listener on
-    /// the ancestor chain, carrying the key identity and the four modifiers
-    /// individually. Same fan-out, propagation and cap semantics as
-    /// `enqueue_event` (`MUT:key-modifiers`: the four modifier fields
-    /// collapsed, so a ctrl-only event and a shift-only event become
-    /// indistinguishable).
+    /// the ancestor chain — same phase-ordered fan-out as `enqueue_event`
+    /// (via the shared `collect_phased`) — carrying the key identity and
+    /// the four modifiers individually (`MUT:key-modifiers`: the four
+    /// modifier fields collapsed, so a ctrl-only event and a shift-only
+    /// event become indistinguishable).
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_keyboard_event(
         &mut self,
@@ -730,16 +735,7 @@ impl HostDomState {
         meta_key: bool,
         repeat: bool,
     ) -> usize {
-        // Collect matching listener ids first (borrow ends before queuing).
-        let mut matched: Vec<u64> = Vec::new();
-        for l in self.listeners.values() {
-            if l.event_type.eq_ignore_ascii_case(event_type)
-                && (l.target == target || self.dom.is_ancestor(l.target, target))
-            {
-                matched.push(l.id);
-            }
-        }
-        matched.sort_unstable();
+        let matched = self.collect_phased(target, event_type);
         if !matched.is_empty() {
             self.next_propagation += 1;
         }
@@ -2971,15 +2967,15 @@ mod tick_tests {
         Ok(())
     }
 
-    /// The keyboard path end to end, with the modifiers pinned
-    /// individually: two keydown events on the same subject whose payloads
-    /// differ in exactly one modifier each — the queue must carry them
-    /// distinctly (`MUT:key-modifiers`: the four modifier fields collapsed
-    /// into one bool), the dispatch must run through the keyboard arm once
-    /// per event (`MUT:key-arm`: the arm removed, so keyboard events fall
-    /// to the generic arm and the typed payload never reaches the guest),
-    /// and the mouse-only render must be untouched (keyboard events carry
-    /// no mouse coordinates).
+    /// The keyboard path end to end, with EVERY payload field pinned: four
+    /// keydown events whose key/code/key-code and modifier sets each differ —
+    /// the queue must carry them exactly as enqueued
+    /// (`MUT:key-modifiers`: the four modifier fields collapsed; the same
+    /// per-field asserts also pin key/code/key-code/repeat), and the dispatch
+    /// must run all four (`MUT:key-arm`: renaming the arm keys does NOT red
+    /// anything host-side — keydown falls to the generic arm and dispatches
+    /// anyway, so the arm routing itself is only guest-side observable; see
+    /// claim 4).
     #[test]
     fn keyboard_modifiers_are_carried_individually() -> Result<()> {
         let (mut store, instance) = instantiate()?;
@@ -3011,34 +3007,40 @@ mod tick_tests {
             }
         };
 
-        store.data_mut().enqueue_keyboard_event(
-            target, "keydown", "a", "KeyA", 65, true, false, false, false, false,
-        );
-        store.data_mut().enqueue_keyboard_event(
-            target, "keydown", "a", "KeyA", 65, false, true, false, false, false,
-        );
-        assert_eq!(store.data().queue.len(), 2, "one dispatch per listener");
-
-        // The payloads differ in exactly the intended modifier.
-        let (first, second) = {
-            let q = &store.data().queue;
-            let (a, b) = (&q[0].keyboard, &q[1].keyboard);
-            let (a, b) = (
-                a.as_ref().expect("keyboard payload"),
-                b.as_ref().expect("keyboard payload"),
+        // Four keydowns: each case differs in key identity, key code, key-code
+        // number, and exactly one modifier (the last also pins repeat).
+        let cases: [(&str, &str, u32, bool, bool, bool, bool, bool); 4] = [
+            ("a", "KeyA", 65, true, false, false, false, false),
+            ("b", "KeyB", 66, false, true, false, false, false),
+            ("c", "KeyC", 67, false, false, true, false, false),
+            ("d", "KeyD", 68, false, false, false, true, true),
+        ];
+        for (i, (key, code, key_code, ctrl, shift, alt, meta, repeat)) in cases.iter().enumerate() {
+            store.data_mut().enqueue_keyboard_event(
+                target, "keydown", key, code, *key_code, *ctrl, *shift, *alt, *meta, *repeat,
             );
-            (a.clone(), b.clone())
-        };
-        assert!(first.ctrl_key && !first.shift_key, "the first carries ctrl");
-        assert!(
-            !second.ctrl_key && second.shift_key,
-            "the second carries shift"
-        );
-        assert_eq!(first.key, second.key, "same key identity");
+            let payload = store.data().queue[i]
+                .keyboard
+                .as_ref()
+                .expect("keyboard events are queued with a payload");
+            assert_eq!(payload.key, *key, "case {i}: key must be carried");
+            assert_eq!(payload.code, *code, "case {i}: code must be carried");
+            assert_eq!(
+                payload.key_code, *key_code,
+                "case {i}: key-code must be carried"
+            );
+            assert_eq!(payload.ctrl_key, *ctrl, "case {i}: ctrl must be carried");
+            assert_eq!(payload.shift_key, *shift, "case {i}: shift must be carried");
+            assert_eq!(payload.alt_key, *alt, "case {i}: alt must be carried");
+            assert_eq!(payload.meta_key, *meta, "case {i}: meta must be carried");
+            assert_eq!(payload.repeat, *repeat, "case {i}: repeat must be carried");
+        }
+        assert_eq!(store.data().queue.len(), 4, "one dispatch per case");
 
-        // Both dispatch through the keyboard arm.
+        // All four dispatches run. The arm routing itself (keyboard vs generic)
+        // is not distinguishable from the host side — see claim 4.
         let report = tick(&mut store, &instance)?;
-        assert_eq!(report.events, 2, "both keyboard dispatches run");
+        assert_eq!(report.events, 4, "every keyboard dispatch runs");
         Ok(())
     }
 
