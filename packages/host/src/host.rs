@@ -3047,12 +3047,12 @@ mod tick_tests {
                 (t.clone(), a.clone())
             };
             assert_eq!(
-                store.data().queue[(i * 2)].listener_id,
+                store.data().queue[i * 2].listener_id,
                 subject_id,
                 "case {i}: the target listener dispatches first"
             );
             assert_eq!(
-                store.data().queue[(i * 2) + 1].listener_id,
+                store.data().queue[i * 2 + 1].listener_id,
                 ancestor_id,
                 "case {i}: the ancestor listener dispatches second"
             );
