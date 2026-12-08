@@ -655,12 +655,13 @@ impl HostDomState {
                     // `impl AsRef<Path>` + FsPerms, no extra dependency.
                     let dir = std::env::temp_dir().join("aris-preopen-scratch");
                     let _ = std::fs::create_dir_all(&dir);
-                    // A failed mount is recorded, not silently dropped: a
-                    // guest that needs /scratch must be able to tell.
+                    // A failed mount is logged through the crate's sink
+                    // (the same `tracing` channel as the lifecycle trace), so
+                    // it is inspectable rather than silently dropped.
                     if let Err(e) =
                         b.preopened_dir(&dir, "/scratch", wasmtime_wasi::FsPerms::ReadOnly)
                     {
-                        eprintln!("preopen /scratch unavailable: {e}");
+                        tracing::warn!("preopen /scratch unavailable: {e}");
                     }
                 }
                 b.build()
