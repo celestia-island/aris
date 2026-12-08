@@ -635,19 +635,32 @@ impl HostDomState {
             table: ResourceTable::new(),
             wasi: {
                 let mut b = WasiCtxBuilder::new();
-                // stdio/env are capability-gated: a guest without the knob
-                // sees none of that surface. The gates are code-inspected
-                // rather than mutation-tested (no host-side test can observe
-                // a WasiCtx's stdio/env state). preopen is declared but
-                // not implemented — a scoping deferral, not a technical
-                // blocker (wasmtime-wasi's `preopened_dir` takes
-                // `impl AsRef<Path>`; see the field doc).
+                // All three WASI knobs are capability-gated: a guest
+                // without the knob sees none of that surface. The stdio and
+                // env gates are code-inspected rather than mutation-tested
+                // (no host-side test can observe a WasiCtx's stdio/env
+                // state); the preopen gate mounts a fixed read-only scratch
+                // directory at /scratch.
                 if capabilities.stdio {
                     b.inherit_stdio();
                 }
                 if capabilities.env {
                     for (k, v) in std::env::vars() {
                         b.env(&k, &v);
+                    }
+                }
+                if capabilities.preopen {
+                    // A fixed read-only scratch directory mounted at
+                    // /scratch: wasmtime-wasi's `preopened_dir` takes
+                    // `impl AsRef<Path>` + FsPerms, no extra dependency.
+                    let dir = std::env::temp_dir().join("aris-preopen-scratch");
+                    let _ = std::fs::create_dir_all(&dir);
+                    // A failed mount is recorded, not silently dropped: a
+                    // guest that needs /scratch must be able to tell.
+                    if let Err(e) =
+                        b.preopened_dir(&dir, "/scratch", wasmtime_wasi::FsPerms::ReadOnly)
+                    {
+                        eprintln!("preopen /scratch unavailable: {e}");
                     }
                 }
                 b.build()
