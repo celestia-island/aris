@@ -2469,13 +2469,15 @@ mod p7_wiring_tests {
             !crypto_section.contains("Ok((String::new(),))"),
             "crypto's silent empty-string default must be gone from its section"
         );
-        // Count-bound: the error stubs must number at least the gated
-        // interfaces' function count (3 crypto + 8 performance + 13
-        // fetch-event + 1 fetch-later-result at the current WIT).
+        // Count-bound: the generated file carries 27 gated error stubs
+        // (3 crypto + 16 performance + 7 fetch-event + 1
+        // fetch-later-result) plus 2 pre-existing platform-helpers ones
+        // (their ops return strings a scaffold guest can pass through) —
+        // 29 total. A regression anywhere must drop the count.
         let err_stubs = generated.matches("Err(crate::stubs::stub_error(").count();
         assert!(
-            err_stubs >= 25,
-            "every gated stub body must fail closed; found only {err_stubs} error stubs"
+            err_stubs >= 27,
+            "every gated stub body must fail closed; found only {err_stubs} error stubs (expected at least 27)"
         );
     }
 
@@ -2526,6 +2528,10 @@ mod p7_wiring_tests {
                 .err()
                 .map(|e| e.to_string())
                 .ok_or("instantiate_pre must fail under deny-by-default")?;
+            assert!(
+                err.contains("matching implementation was not found"),
+                "the failure must be the missing-registration mechanism: {err}"
+            );
             assert!(
                 err.contains(interface),
                 "the failure must name {interface}: {err}"
