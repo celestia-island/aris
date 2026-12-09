@@ -5311,7 +5311,10 @@ mod capability_inventory_tests {
     }
 
     /// The three-way classification is exhaustive and disjoint: every WIT
-    /// interface lands in exactly one bucket (`MUT:inventory-counts`).
+    /// interface lands in exactly one bucket (`MUT:inventory-counts`:
+    /// any count changed reds this; `MUT:gated-drift`: the gated count
+    /// drift reds this; `MUT:manual-drift` is anchored on the
+    /// real-provider test).
     #[test]
     fn the_classification_is_exhaustive_and_disjoint() {
         let (manual, gated, scaffold) = classified();
@@ -5331,7 +5334,8 @@ mod capability_inventory_tests {
 
     /// The real providers are manual-registered: a declared clock, random or
     /// storage capability reaches a hand-written implementation, not a
-    /// fail-closed stub.
+    /// fail-closed stub (`MUT:manual-drift`: dropping performance from the
+    /// manual set reds this).
     #[test]
     fn the_real_providers_are_manual_registered() {
         let (manual, _, _) = classified();
@@ -5362,12 +5366,12 @@ mod capability_inventory_tests {
                     "capability `{cap}` names {iface}, which the host must serve"
                 );
             }
-            let _ = (manual.clone(), gated.clone());
         }
     }
 
     /// The guest-facing surface is unchanged by the provider slices: the
-    /// fixture imports no gated interface and no real-provider interface.
+    /// fixture's bytes reference no gated interface name (smoke check; the
+    /// mechanism-level pin is the core_only instantiation test).
     #[test]
     fn the_fixture_imports_none_of_the_gated_or_provider_interfaces() {
         let fixture_bytes = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
@@ -5378,5 +5382,13 @@ mod capability_inventory_tests {
                 "the fixture unexpectedly references {iface}"
             );
         }
+        // The byte scan is a smoke check: substrings like the CJK
+        // "性能" prose or the `onstorage` handler name are NOT interface
+        // references, and provider-interface names appear in fixture prose.
+        // The mechanism-level proof that the fixture imports none of the
+        // gated or provider surfaces is
+        // `core_fixture_instantiates_under_deny_by_default` (an
+        // instantiation under core_only succeeds only when the fixture
+        // imports no unregistered instance).
     }
 }
