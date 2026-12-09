@@ -29,15 +29,6 @@ import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-#: Where this script looks for prebuilt artifacts, relative to :data:`PROJECT_ROOT`.
-#: The override exists so a test can point the whole entry — board configs,
-#: prebuilt lookup and destination — at its own temporary directory instead of
-#: at the checkout, where a leftover fixture would change later runs.
-CONFIGS_ROOT = Path(os.environ.get("ARIS_CONFIGS_ROOT") or PROJECT_ROOT / "configs")
-
-#: Artifact root; :data:`PROJECT_ROOT` unless overridden (see above).
-ARTIFACT_ROOT = Path(os.environ.get("ARIS_OUTPUT_ROOT") or PROJECT_ROOT)
-
 # Prebuilt U-Boot download URLs keyed by board name.
 # These point to FriendlyELEC's official GitHub release assets.
 PREBUILT_URLS = {
@@ -48,9 +39,13 @@ PREBUILT_URLS = {
 }
 
 
-def find_prebuilt(board: str) -> dict[str, Path] | None:
-    """Look for prebuilt U-Boot artifacts in configs/board/<board>/uboot/."""
-    uboot_dir = CONFIGS_ROOT / "board" / board / "uboot"
+def find_prebuilt(board: str, configs_root: Path | None = None) -> dict[str, Path] | None:
+    """Look for prebuilt U-Boot artifacts in <configs>/board/<board>/uboot/.
+
+    ``configs_root`` defaults to ``<checkout>/configs``; a caller may pass
+    another root explicitly.
+    """
+    uboot_dir = (configs_root or PROJECT_ROOT / "configs") / "board" / board / "uboot"
     artifacts = {}
     for name in ("idbloader.img", "u-boot.itb"):
         p = uboot_dir / name
@@ -74,10 +69,10 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
         },
     }
 
-    # Both callers create the destination (`__main__` below and build.py before
-    # calling), so this is a second line of defence rather than the only one:
-    # a caller that resolves the directory but forgets to create it still gets
-    # its artifacts, instead of a copy into a missing directory.
+    # `__main__` below is the only direct caller and it creates the directory;
+    # build.py reaches this code through a subprocess and reads the artifacts
+    # out of the directory it passed. This mkdir is therefore a second line of
+    # defence, not the only one that keeps the copy from failing.
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Dry run: stop here, before the defconfig lookup and before any network
@@ -167,13 +162,14 @@ echo "BUILD_OK"
     return None
 
 
-def obtain_uboot(board: str, output_dir: Path, force_build: bool = False) -> dict[str, Path] | None:
+def obtain_uboot(board: str, output_dir: Path, force_build: bool = False,
+                 configs_root: Path | None = None) -> dict[str, Path] | None:
     """Main entry: obtain U-Boot artifacts for a board."""
     cf.step(f"Obtaining U-Boot for {board}")
 
     # Strategy 1: prebuilt in board directory
     if not force_build:
-        prebuilt = find_prebuilt(board)
+        prebuilt = find_prebuilt(board, configs_root)
         if prebuilt:
             cf.ok(f"  Found prebuilt: {list(prebuilt.keys())}")
             result = {}
@@ -194,11 +190,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Obtain U-Boot for a board")
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     parser.add_argument("--build", action="store_true", help="Build from source (Docker)")
+    parser.add_argument("--output-dir", default=None,
+                        help="Artifact directory to write into. build.py passes its own, "
+                             "because it is the side that reads the artifacts back; "
+                             "defaults to the layout module's path for this board.")
+    parser.add_argument("--configs-dir", default=None,
+                        help="Where to look for prebuilt artifacts "
+                             "(<dir>/board/<board>/uboot/). Defaults to the checkout's configs/.")
     args = parser.parse_args()
 
-    out = build_layout.board_output_dir(ARTIFACT_ROOT, args.board)
+    # The caller's directory wins: `build.py` looks for idbloader.img /
+    # u-boot.itb in the directory it built, so a child that wrote anywhere else
+    # would silently produce a loader-less image. Anything the child resolves
+    # for itself is only the default for a standalone run.
+    out = Path(args.output_dir) if args.output_dir else build_layout.board_output_dir(PROJECT_ROOT, args.board)
     out.mkdir(parents=True, exist_ok=True)
-    result = obtain_uboot(args.board, out, force_build=args.build)
+    result = obtain_uboot(args.board, out, force_build=args.build,
+                          configs_root=Path(args.configs_dir) if args.configs_dir else None)
     if result:
         print("\nU-Boot artifacts:")
         for name, path in result.items():

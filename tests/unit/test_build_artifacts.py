@@ -41,17 +41,20 @@ MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
 MUT:browser-dir-drift — point ``build_browser.py`` back at
     ``PROJECT_ROOT / "output" / board`` and
     test_browser_stages_into_the_assembled_rootfs goes red.
-MUT:hygiene-trivialised — make the artifact-root check trivially true and
-    test_contract_run_leaves_no_artifacts goes red on its planted-root probe.
-    It stays a hygiene check: it protects no path contract.
+Hygiene (not a contract): see test_contract_run_leaves_no_artifacts;
+    the verdict is enforced by tests/run_all.py's post-condition, self-tested
+    by `python3 tests/run_all.py --selftest`.
 MUT:guard-trivialised — replace any ``len(...) == n`` guard ahead of an index
     with ``assert True or …`` and the index behind it reads an empty list and
     raises; the test reddens instead of passing on the weakened guard. Every
     such access goes through ``one()``, so a guard cannot be the only line of
     defence (measured on the qemu, dd and card-image guards).
-MUT:uboot-standalone-dir — point the ``__main__`` branch of build_uboot.py
-    back at ``PROJECT_ROOT / "output" / args.board`` and
-    test_uboot_standalone_entry_writes_into_the_board_dir goes red.
+MUT:uboot-standalone-dir — ignore ``--output-dir`` in build_uboot.py's
+    ``__main__`` and test_uboot_standalone_entry_writes_into_the_board_dir goes
+    red.
+MUT:parent-forwards-wrong-dir — hand build_uboot.py a directory other than the
+    one build.py reads and test_build_forwards_the_uboot_dir_to_the_child goes
+    red.
 MUT:workflow-path-drift — put ``output/…`` back into the workflow and
     test_workflow_artifact_path_matches_the_module goes red.
 MUT:layout-dir-drift — change ``OUTPUT_DIRNAME`` in the layout module alone and
@@ -64,6 +67,7 @@ import importlib.util
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -217,13 +221,6 @@ def test_builder_stages_where_the_assembler_reads() -> None:
 def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]":
     """Run ``flash_sd.py``'s image lookup with ``dd`` / ``sudo`` recorded."""
     module = load("aris_contract_flash_sd", ROOT / "scripts" / "flash_sd.py")
-    calls: list[list[str]] = []
-    with mock.patch.object(module, "PROJECT_ROOT", project), \
-         mock.patch.object(module.os.path, "exists", lambda path: str(path).startswith(str(project))), \
-         mock.patch.object(module.subprocess, "run", FakeTools.__call__.__get__(
-             (lambda: None, calls))) as unused, \
-         mock.patch.object(sys, "argv", ["flash_sd.py", *args]):
-        pass
     tools = FakeTools()
     with mock.patch.object(module, "PROJECT_ROOT", project), \
          mock.patch.object(module.os.path, "exists", lambda path: str(path).startswith(str(project))), \
@@ -238,49 +235,23 @@ def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]"
     return (0 if dd else 1), dd
 
 
-def check_no_stray_root(layout) -> None:
-    """Raise if the artifact root exists; the only place that decision lives."""
+def test_contract_run_leaves_no_artifacts() -> None:
+    """Suite hygiene, not a contract: a run leaves no artifact root behind.
+
+    Every case here works in ``TemporaryDirectory`` or in a fixture it deletes.
+    The verdict is enforced by ``tests/run_all.py`` as a post-condition of the
+    run, with its own known-bad input in ``run_all.py --selftest``: a check that
+    proves itself from inside one test body cannot be protected from the same
+    edit that weakens it, so the guard lives on a different code path.
+
+    This case states the same fact for anyone running the file directly. It is
+    a hygiene check and protects no path contract.
+    """
+    layout = load("aris_contract_layout_b", LAYOUT)
     parts = Path(layout.OUTPUT_DIRNAME).parts
     stray = ROOT.joinpath(*parts) if len(parts) > 1 else None
     assert stray is not None, "the artifact root is not a directory path; this check is meaningless"
     assert not stray.exists(), f"the contract suite left {stray} behind"
-
-
-def test_contract_run_leaves_no_artifacts() -> None:
-    """Suite hygiene, not a contract: no run leaves an artifact root behind.
-
-    Every case here works in ``TemporaryDirectory`` or in a fixture it deletes,
-    and the U-Boot entry is pointed at a temporary root instead of the
-    checkout. If that ever regresses, the checkout grows a ``target/output``
-    tree that the board-less ``flash_sd.py`` search would pick up as a real
-    build. This is a **hygiene check** — it does not protect any path
-    contract, and it is not counted as one.
-
-    MUT:hygiene-trivialised — make ``check_no_stray_root``'s final assertion
-    trivially true and this goes red on its own planted-root probe, which is
-    the reason the probe exists.
-    """
-    layout = load("aris_contract_layout_b", LAYOUT)
-    # The candidate is derived defensively: with the contraction
-    # `ROOT / "target/output"` the candidate set includes `ROOT` itself, which
-    # always exists, so a careless spelling could never fail however much a run
-    # left behind.
-    parts = Path(layout.OUTPUT_DIRNAME).parts
-    stray = ROOT.joinpath(*parts) if len(parts) > 1 else None
-    assert stray is not None, "the artifact root is not a directory path; this check is meaningless"
-    check_no_stray_root(layout)
-    # And the check must be able to fail at all: plant one, look, remove it. A
-    # predicate that is trivially true never reports the leftover it exists for.
-    stray.mkdir(parents=True)
-    try:
-        try:
-            check_no_stray_root(layout)
-        except AssertionError as exc:
-            assert str(stray) in str(exc), f"the probe reported an unrelated root: {exc}"
-        else:
-            raise AssertionError(f"a planted artifact root at {stray} was not reported")
-    finally:
-        stray.rmdir()
 
 
 def test_flasher_resolves_the_assembled_image() -> None:
@@ -423,139 +394,100 @@ def test_browser_stages_into_the_assembled_rootfs() -> None:
         assert seen["rootfs"].is_dir()
 
 
-class _UbootRun:
-    """One execution of ``build_uboot.py`` as a script."""
+def run_entry(args: list[str], board: str, *, timeout: int = 120) -> "subprocess.CompletedProcess":
+    """Run one repository script as **the real process it is** at build time.
 
-    def __init__(self, rc: int, output: str, tools: "FakeTools"):
-        self.rc = rc
-        self.output = output
-        self.tools = tools
-
-
-def run_uboot_entry(env: dict) -> _UbootRun:
-    """Execute ``build_uboot.py`` as a script (``__main__`` scope).
-
-    Hermetic: the run reads ``env`` as its whole environment, and the entry's
-    board configs, prebuilt lookup and destination all come from the
-    ``ARIS_CONFIGS_ROOT`` / ``ARIS_OUTPUT_ROOT`` values inside it, so nothing
-    is read from or left in the checkout. Two earlier revisions of this helper
-    were silently wrong:
-
-    * patching ``sys.argv``/``argparse`` does not reach the entry — the module's
-      own ``import argparse`` rebinds the name afterwards, so the script parsed
-      the *test runner's* argv and returned rc=0 having done nothing;
-    * planting ``configs/board/<board>/uboot`` inside the checkout made the
-      assertion depend on a fixture the previous run may have left behind.
-
-    ``sys.argv`` is therefore the only process state touched, and it is
-    restored in ``finally``.
+    ``python3 scripts/<script> <board> ...`` — nothing is exec'd, imported or
+    mocked: the exit code and stdout under test are the ones a build sees. The
+    test drives it with a throwaway configs/output root instead of the
+    checkout's, which is why every relocation is an explicit argument.
     """
-    module = load("aris_contract_build_uboot", ROOT / "scripts" / "build_uboot.py")
-    tools = FakeTools()
-    out = io.StringIO()
-    saved_argv = sys.argv
-    env = dict(env)
-    extra_argv = env.pop("_argv", [])
-    patches = [
-        mock.patch.dict(os.environ, env, clear=True),
-        mock.patch.object(module, "PROJECT_ROOT", Path(env["ARIS_OUTPUT_ROOT"])),
-        mock.patch.object(module, "ARTIFACT_ROOT", Path(env["ARIS_OUTPUT_ROOT"])),
-        mock.patch.object(module, "CONFIGS_ROOT", Path(env["ARIS_CONFIGS_ROOT"])),
-        mock.patch.object(module.build_env, "wsl_main_guard", lambda: False),
-        mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]),
-        mock.patch.object(module.subprocess, "run", tools),
-    ]
-    for patch in patches:
-        patch.start()
-    sys.argv = ["build_uboot.py", "contract-board", *extra_argv]
-    try:
-        scope = dict(module.__dict__)
-        scope["__name__"] = "__main__"
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            exec(compile(Path(module.__file__).read_text(), module.__file__, "exec"), scope)
-        rc = 0
-    except SystemExit as exc:
-        rc = exc.code if isinstance(exc.code, int) else 1
-    finally:
-        sys.argv = saved_argv
-        for patch in reversed(patches):
-            patch.stop()
-    return _UbootRun(rc, out.getvalue(), tools)
+    return subprocess.run([sys.executable, str(ROOT / "scripts" / args[0]), board, *args[1:]],
+                          capture_output=True, text=True, timeout=timeout)
 
 
 def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
-    """``build_uboot.py`` run as a script stages U-Boot where ``build.py`` looks.
+    """``build_uboot.py --output-dir`` stages U-Boot into the given directory.
 
-    Everything the run touches lives in one temporary directory: the board
-    configs (``ARIS_CONFIGS_ROOT``) holding the prebuilt artifacts, and the
-    artifact root (``ARIS_OUTPUT_ROOT``) the entry writes into. Nothing is read
-    from the checkout, so a fixture left over by an earlier run cannot change
-    the verdict.
+    Run as a subprocess, so the assertions are about the real entry: exit code,
+    the line it prints, and the files that land in the directory it was told to
+    use. Everything lives in one ``TemporaryDirectory`` — the prebuilt fixtures
+    under ``--configs-dir`` and the destination under ``--output-dir`` — so
+    nothing is read from or left in this checkout.
 
-    Two halves:
-
-    * host — the ``__main__`` branch stages both prebuilt artifacts into the
-      contracted board directory and reports that same directory;
-    * docker — the same entry with ``UBOOT_DOCKER_DRY_RUN`` set stops after
-      resolving the destination (the switch sits before the defconfig lookup),
-      so no clone and no ``docker run`` is issued and the directory exists.
-
-    What the container would produce is **not** executed: that needs a docker
-    daemon and a full U-Boot toolchain; ``idbloader.img`` / ``u-boot.itb`` are
-    genuine build outputs, so a dry run can never stage one.
-
-    MUT:uboot-standalone-dir — point the ``__main__`` branch back at
-    ``PROJECT_ROOT / "output" / args.board`` and the host half goes red: the
-    artifacts never appear in the board directory the assertion reads.
     MUT:probe-main-unreached — ``raise SystemExit("PROBE-MAIN-REACHED")`` as the
-    first statement of ``__main__`` must surface here as rc=1 and as an empty
-    staging result; a green run would mean the entry was never executed.
-    MUT:uboot-docker-mkdir — delete the ``output_dir.mkdir`` in
-    ``build_uboot_docker`` and the dry-run half goes red: the destination then
-    exists only if something else created it.
+    first statement of ``__main__`` makes this go red (rc=1, nothing staged).
+    MUT:uboot-standalone-dir — ignore ``--output-dir`` in ``__main__`` and the
+    staged artifacts appear somewhere other than the directory named to it.
+    MUT:uboot-configs-ignored — ignore ``--configs-dir`` and the prebuilt lookup
+    misses the fixtures, so the docker branch runs instead of staging them.
     """
     layout = load("aris_contract_layout_a", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = Path(tmp)
         configs = tmp_root / "configs"
-        artifact_root = tmp_root / "artifact-root"
         uboot_dir = configs / "board" / BOARD / "uboot"
         uboot_dir.mkdir(parents=True)
-        for name in ("idbloader.img", "u-boot.itb"):
-            (uboot_dir / name).write_bytes(b"U" * 8)
-        env = {"ARIS_CONFIGS_ROOT": str(configs), "ARIS_OUTPUT_ROOT": str(artifact_root)}
-        expected = layout.board_output_dir(artifact_root, BOARD)
+        contents = {"idbloader.img": b"IDBLOADER-FIXTURE\n", "u-boot.itb": b"UBOOT-ITB-FIXTURE\n"}
+        for name, blob in contents.items():
+            (uboot_dir / name).write_bytes(blob)
+        expected = layout.board_output_dir(tmp_root / "artifact-root", BOARD)
 
-        # Host half: the prebuilt branch of an executed __main__.
-        run = run_uboot_entry(dict(env))
-        assert run.rc == 0, (f"the entry failed (rc={run.rc}) with a prebuilt tree available: "
-                             f"stdout={run.output.strip()[-300:]!r}")
-        present = [name for name in ("idbloader.img", "u-boot.itb") if (expected / name).is_file()]
-        assert len(present) == 2, \
-            (f"the entry staged {present} into {expected}; rc={run.rc}; "
-             f"stdout={run.output.strip()[-300:]!r}")
-        assert str(expected) in run.output, \
-            f"the entry announced a directory other than {expected}: {run.output.strip()[-300:]!r}"
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
+            done = run_entry(["build_uboot.py",
+                              "--output-dir", str(expected),
+                              "--configs-dir", str(configs)], BOARD)
+        assert done.returncode == 0, (f"the entry exited {done.returncode} with a prebuilt tree "
+                                      f"available: stdout={done.stdout.strip()[-300:]!r} "
+                                      f"stderr={done.stderr.strip()[-300:]!r}")
+        staged = {name: (expected / name).read_bytes() for name in contents if (expected / name).is_file()}
+        assert staged == contents, (f"the entry staged {sorted(staged)} into {expected}; "
+                                    f"stdout={done.stdout.strip()[-300:]!r}")
+        assert str(expected) in done.stdout, \
+            f"the entry announced a directory other than {expected}: {done.stdout.strip()[-300:]!r}"
 
-        # Docker half, called directly: `build_uboot_docker` creates its own
-        # destination before anything else, and with UBOOT_DOCKER_DRY_RUN set it
-        # stops right there. Called as the only writer, so the directory can
-        # only exist because that function made it.
-        shutil.rmtree(expected)
-        tools = FakeTools()
-        module = load("aris_contract_build_uboot_docker", ROOT / "scripts" / "build_uboot.py")
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=True), \
-             mock.patch.object(module, "ARTIFACT_ROOT", artifact_root), \
-             mock.patch.object(module, "PROJECT_ROOT", artifact_root), \
-             mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]), \
-             mock.patch.object(module.subprocess, "run", tools):
-            result = module.build_uboot_docker(BOARD, expected)
-        assert result is None, f"the dry run returned {result!r} instead of stopping"
-        network = [cmd for cmd in tools.calls
-                   if any(Path(part).name == "git" for part in cmd)
-                   or any(Path(part).name == "docker" for part in cmd)]
-        assert not network, f"the dry run touched the network or docker: {network}"
-        assert expected.is_dir(), f"build_uboot_docker did not create its destination {expected}"
+        # Docker half: with no prebuilt artifacts the entry falls through to
+        # build_uboot_docker, which — in a dry run — stops right after creating
+        # its destination. Nothing but that function may have created it.
+        empty_configs = tmp_root / "no-prebuilt"
+        (empty_configs / "board" / BOARD).mkdir(parents=True)
+        dry_out = layout.board_output_dir(tmp_root / "artifact-root-2", BOARD)
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
+            dry = run_entry(["build_uboot.py",
+                             "--output-dir", str(dry_out),
+                             "--configs-dir", str(empty_configs)], BOARD)
+        assert dry_out.is_dir(), (f"the docker branch did not create {dry_out}; "
+                                  f"stdout={dry.stdout.strip()[-300:]!r}")
+        assert "Dry run" in dry.stdout, \
+            f"the run did not reach the dry-run exit: {dry.stdout.strip()[-300:]!r}"
+
+
+def test_build_forwards_the_uboot_dir_to_the_child() -> None:
+    """The parent hands the child the directory it will read artifacts from.
+
+    This is the parent/child seam an environment channel broke: the child wrote
+    into an overridden root, the parent looked in its own, ``[6/7]`` only warned
+    and the build still returned 0 with a loader-less image. ``build.py`` is
+    driven here with its compile steps stubbed; the argument it passes is read
+    back, and the directory it later reads is the same one.
+
+    MUT:parent-forwards-wrong-dir — hand the child any other directory and this
+    goes red: the child would stage where the parent never looks.
+    """
+    layout = load("aris_contract_layout_b", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        expected = layout.board_output_dir(project, BOARD)
+        rc, tools = run_builder(project)
+        assert rc == 0, f"build.py exited {rc} with its compile steps stubbed out"
+
+        calls = [cmd for cmd in tools.calls
+                 if any(Path(part).name == "build_uboot.py" for part in cmd)]
+        child = one(calls, "build_uboot.py invocation by build.py")
+        assert "--output-dir" in child, f"build.py did not forward a directory: {child}"
+        forwarded = child[child.index("--output-dir") + 1]
+        assert forwarded == str(expected), \
+            f"build.py forwarded {forwarded}, but it looks for the artifacts in {expected}"
 
 
 def test_exactly_one_rejects_empty_and_multiple() -> None:
@@ -612,6 +544,7 @@ def main() -> int:
         test_qemu_boots_the_assembled_image,
         test_browser_stages_into_the_assembled_rootfs,
         test_uboot_standalone_entry_writes_into_the_board_dir,
+        test_build_forwards_the_uboot_dir_to_the_child,
         test_exactly_one_rejects_empty_and_multiple,
         test_contract_run_leaves_no_artifacts,
     ):

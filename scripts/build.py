@@ -279,8 +279,10 @@ def main() -> int:
     cf.step("[6/7] Obtaining U-Boot")
     uboot_script = PROJECT_ROOT / "scripts" / "build_uboot.py"
     uboot_artifacts = None
+    # The child writes where *this* process will look for the artifacts: the
+    # directory is passed explicitly instead of being resolved twice.
     uboot_result = subprocess.run(
-        [sys.executable, str(uboot_script), board],
+        [sys.executable, str(uboot_script), board, "--output-dir", str(output_dir)],
         cwd=PROJECT_ROOT, capture_output=True, text=True,
     )
     if uboot_result.returncode == 0:

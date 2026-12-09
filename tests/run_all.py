@@ -18,6 +18,57 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 
+#: Build artifacts that must not survive a test run of this repository. A
+#: leftover `target/output/board/sdcard.img` is what the board-less
+#: `scripts/flash_sd.py` search would pick up as a real build.
+ARTIFACT_RESIDUE = ("target/output",)
+
+
+def artifact_residue(root=None):
+    """Paths under ``root`` that a finished test run must not leave behind."""
+    root = root or ARIS_ROOT
+    return [os.path.join(root, rel) for rel in ARTIFACT_RESIDUE
+            if os.path.exists(os.path.join(root, rel))]
+
+
+def report_artifact_residue(root=None):
+    """Print and judge the residue; True when the tree is clean.
+
+    This is a **post-condition of the runner**, deliberately outside the test
+    files: a check that proves itself from inside one body cannot be protected
+    from the same edit that weakens it, whereas a condition in the runner is
+    verified by ``--selftest`` below on a different code path.
+    """
+    residue = artifact_residue(root)
+    for path in residue:
+        print(f"  RESIDUE: {path}")
+    if residue:
+        print(f"  test run left {len(residue)} build artifact path(s) behind")
+        return False
+    return True
+
+
+def selftest() -> int:
+    """Prove the residue post-condition can fail (its known-bad input)."""
+    import tempfile
+
+    ran = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        planted = os.path.join(tmp, ARTIFACT_RESIDUE[0])
+        os.makedirs(planted)
+        ran += 1
+        if report_artifact_residue(tmp):
+            print("  [!!] a planted artifact root was not reported")
+            return 1
+        ran += 1
+        os.rmdir(planted)
+        if not report_artifact_residue(tmp):
+            print("  [!!] a clean tree was reported as dirty")
+            return 1
+        ran += 1
+    print(f"selftest ok ({ran} assertions)")
+    return 0
+
 
 def run_test(name, cmd, timeout=120):
     """Run a test and return (passed, output, duration)."""
@@ -51,6 +102,9 @@ def run_test(name, cmd, timeout=120):
 
 
 def main():
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Skip slow tests (image build, QEMU)")
     args = parser.parse_args()
@@ -60,6 +114,14 @@ def main():
     print("=" * 60)
 
     results = []
+
+    # ── Runner selftest ────────────────────────────────────
+    # The runner's own post-condition (no build artifacts left behind) is
+    # checked here on a planted root; without this lane it could be deleted
+    # and stay green.
+    results.append(("Runner residue selftest",
+        run_test("Runner residue selftest",
+            [sys.executable, os.path.abspath(__file__), "--selftest"], 30)))
 
     # ── Capability gate ────────────────────────────────────
     # The engine must not grow vendor-private interfaces or new stubs.
@@ -143,6 +205,10 @@ def main():
     print("=" * 60)
     print("  Summary")
     print("=" * 60)
+
+    # Post-condition: the run must not have left build artifacts in the tree.
+    results.append(("No build artifacts left behind",
+        (report_artifact_residue(), 0.0)))
 
     passed = 0
     failed = 0
