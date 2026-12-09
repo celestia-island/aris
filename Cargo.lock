@@ -236,6 +236,7 @@ dependencies = [
  "blitz-dom",
  "blitz-traits",
  "getrandom 0.4.3",
+ "reqwest",
  "serde_json",
  "tairitsu-ssr",
  "toml 0.9.12+spec-1.1.0",
