@@ -96,6 +96,8 @@ BOARD_TOKEN = "${{ inputs.board }}"
 def load(name: str, path: Path):
     """Execute one repository script from its source under a private name.
 
+    MUT:load-via-pyccache — the claim below is the one this identifier
+    restores; see the MUT block at the end of this docstring.
     The source is read, ``compile``d and ``exec``ed — the import machinery is
     never asked. That matters for the mutations: Python's bytecode cache is
     keyed by ``(int(mtime), size)``, so a file edited and restored within one
@@ -209,6 +211,9 @@ def run_assembler(project: Path, layout) -> "tuple[int, FakeTools]":
 def run_builder(project: Path, fake=None, core_rc: int = 0) -> "tuple[int, FakeTools]":
     """Run ``build.py``'s ``main`` with its compile / kernel / U-Boot steps stubbed.
 
+    MUT:core-failure-swallowed — make ``build_aris_core`` return True
+    unconditionally and the ``core_rc=1`` case stops failing, which is what
+    test_build_fails_when_aris_core_fails reports.
     ``build_aris_core`` is deliberately **not** stubbed: the ``[2/7]`` step's
     return-code check is what test_build_fails_when_aris_core_fails drives, and
     a `lambda: True` stub would never execute it. ``core_rc`` is what the
@@ -318,6 +323,9 @@ def test_flasher_resolves_the_assembled_image() -> None:
         fresh = layout.image_path(project, BOARD)
         fresh.parent.mkdir(parents=True)
         fresh.write_bytes(b"x" * 16)
+        # MUT:flasher-name-drift — reading the retired ``image.img`` name here
+        # is the edit this fixture is built to catch; MUT:flasher-oldest-wins
+        # covers the reverse sort.
         # An older image under one of two *contracted* names, plus a stale
         # file under the retired name: the newest contracted image must win,
         # the retired name must never be a candidate.
@@ -357,6 +365,8 @@ def test_flasher_resolves_the_assembled_image() -> None:
 def run_qemu(project: Path) -> "tuple[int, list[list[str]]]":
     """Run ``qemu_test.py``'s ``main`` far enough to see what it boots.
 
+    MUT:qemu-image-name-drift — point ``qemu_test.py`` back at the retired
+    ``image.img`` and the planted image is not what it resolves either.
     ``main`` bails out before building the QEMU argv when the image it resolved
     does not exist, so the image is planted first; ``qemu-system-aarch64`` is
     faked on ``PATH`` and the real ``subprocess.run`` is recorded. The
@@ -572,13 +582,12 @@ def test_board_name_rejects_escapes() -> None:
 
 
 def test_board_output_dir_is_absolute_below_its_root() -> None:
-    """A relative root is resolved, and the result never leaves it.
+    """A relative root is resolved, and the result stays below it.
+    MUT:board-output-root-relative — skip ``resolve()`` on the root and the
+    result is no longer absolute, which is the assertion below.
 
     A relative root would reach ``sudo dd if=<relative>``, whose working
     directory is ``/``.
-
-    MUT:board-output-root-relative — skip ``resolve()`` and this goes red for
-    a relative root.
     """
     layout = load("aris_contract_layout_c", LAYOUT)
     out = layout.board_output_dir("scripts", "nanopi-r3s")
@@ -634,6 +643,9 @@ def test_entry_points_reject_an_invalid_board() -> None:
             assert "escape" in out and "path separator" in out, \
                 f"{script} refused without naming the violated rule: {out}"
             if script == "flash_sd.py":
+                # MUT:entry-board-gate-missing — move the board gate below the
+                # device check and this fixture (whose device never exists)
+                # reports "Device not found" instead of the board refusal.
                 # The gate runs before the device check: the refusal must name
                 # the board name, and must not be the "device not found" of the
                 # path it was given (which does not exist in this fixture).
@@ -665,14 +677,15 @@ def _run_qemu_desktop(project: Path, *argv: str) -> str:
 def test_qemu_ignition_finds_the_staged_kernel() -> None:
     """``qemu_ignition.get_linux_kernel`` finds the file its hint line names.
 
+    MUT:ignition-kernel-candidate — put the per-board spelling back and this
+    goes red (the planted file is not found); MUT:ignition-hint-text covers the
+    hint/ candidate binding below.
+
     This is the script's first implementation test. Its former candidate was a
     per-board directory for a board called ``linux-arm64`` — a position no board
-    in this repository has and the build chain never writes, so the candidate
-    could never match and the hint that teaches the user to place
-    ``linux-arm64-Image`` under the artifact root led nowhere.
-
-    MUT:ignition-kernel-candidate — put the per-board spelling back and this
-    goes red (the planted file is not found).
+    in this repository has, so the candidate could not match and the hint that
+    teaches the user to place ``linux-arm64-Image`` under the artifact root led
+    nowhere.
 
     Also covers ``get_kei_kernel``, which had no implementation test at all.
     """
@@ -692,8 +705,10 @@ def test_qemu_ignition_finds_the_staged_kernel() -> None:
         got = module.get_linux_kernel()
         assert got == staged, f"get_linux_kernel returned {got!r}, expected the staged {staged}"
 
-        # A per-board directory for a board that does not exist is not the
-        # candidate: the name must stay the flat ``linux-arm64-Image``.
+        # MUT:ignition-kernel-candidate — put the per-board spelling back and
+        # this candidate check is the one that reddens.
+        # A per-board directory for a board this repository does not define is
+        # not the candidate: the name must stay the flat ``linux-arm64-Image``.
         elsewhere = layout.board_output_dir(project, "linux-arm64")
         elsewhere.mkdir(parents=True)
         staged.unlink()
@@ -1318,11 +1333,14 @@ def test_uuid_str_to_bytes_matches_bytes_le() -> None:
     """A UUID becomes the 16 bytes GPT stores, for every valid input.
 
     The hand-written parser this replaced sliced the fourth group as
-    ``[4:6]``; that group has four hex digits, so the slice was always empty and
-    ``int("", 16)`` raised for **every** valid UUID — ``write_gpt`` never ran.
+    ``[4:6]``; that group has four hex digits, so the slice was empty and every
+    valid UUID raised there instead of producing bytes. That is the defect the
+    identifier below restores; this paragraph is its history.
+    MUT:uuid-group-pair — the same claim, anchored on the line it qualifies.
 
     MUT:uuid-group-pair — slice the fourth group as ``[4:6]`` again and this
-    goes red with a ``ValueError`` on the first id it is given.
+    goes red with a ``ValueError`` on the first id it is given. The paragraph
+    above is the history of the defect this identifier restores.
     """
     module = load("aris_contract_build_image_uuid", ROOT / "scripts" / "build_image.py")
     for text in (module.GPT_TYPE_LINUX,
@@ -1352,6 +1370,8 @@ def test_real_entry_writes_the_gpt_table() -> None:
     ``truncate`` / ``mkfs.ext4`` first on ``PATH``, and then reads the produced
     image back.
 
+    MUT:mkfs-absolute-path — call the absolute path again and the log has no
+    ``mkfs.ext4`` entry at all.
     The stand-ins append their argv to a log, and the log is asserted: the
     parser looks the tool up with ``shutil.which``, so the stand-in really is
     what ran. Before that, ``mkfs.ext4`` was called by absolute path, the
@@ -1508,16 +1528,14 @@ def module_GPT_TYPE_LINUX() -> str:
 
 def test_runner_skips_a_missing_command() -> None:
     """A lane whose command is absent is a SKIP in the summary, never a pass.
+    MUT:missing-command-passes — restore ``return True, duration`` in the
+    ``FileNotFoundError`` branch and the summary counts it as a pass instead.
 
     ``python3`` / ``cargo`` missing from PATH used to make ``run_test`` return
     "passed" (the ``FileNotFoundError`` branch returned ``True``), so every lane
-    went green without anything running. This drives the runner's real
-    ``main``: every lane is stubbed except one, whose command does not exist, so
-    the numbers asserted below are the ones the summary actually prints.
-
-    MUT:missing-command-passes — restore ``return True, duration`` in the
-    ``FileNotFoundError`` branch and this goes red: the summary says
-    ``1/2 tests passed`` with no SKIPPED line.
+    went green without anything running. This drives the runner's real ``main``
+    with one lane whose command is absent, so the numbers asserted below are the
+    ones the summary actually prints.
     """
     runner = load("aris_contract_run_all", ROOT / "tests" / "run_all.py")
     missing = "aris-no-such-command-2f9c1"
@@ -1574,11 +1592,12 @@ def test_runner_selftest_pins_its_assertion_count() -> None:
     assert f"selftest ok ({runner.EXPECTED_RESIDUE_SELFTEST_ASSERTIONS} assertions)" in text, \
         f"the selftest ran a different number of assertions: {text!r}"
 
+    # MUT:residue-set-narrowed / MUT:selftest-count-derived — an edit to either
+    # side reddens this equality or the count check above.
     # The pinned residue set must equal the one the post-condition walks. This
     # is a value comparison on purpose: CPython interns the two equal constant
     # tuples, so they are the same object and "a separate object" is not a
-    # property this code has or needs. What catches an edit is this equality
-    # plus the assertion count above, both of which fail from either side.
+    # property this code has or needs.
     assert set(runner.find_residue_paths()) == set(runner.EXPECTED_ARTIFACT_RESIDUE), \
         f"the post-condition walks {runner.find_residue_paths()!r}, pinned {runner.EXPECTED_ARTIFACT_RESIDUE!r}"
 
@@ -1615,6 +1634,8 @@ def test_quick_lane_count_is_pinned() -> None:
         sys.argv = argv
     text = out.getvalue()
     assert rc == 0, f"the stubbed quick run did not pass: {text[-800:]!r}"
+    # MUT:quick-lane-added / MUT:quick-lane-constant-drift — either edit moves
+    # this count away from the pinned constant.
     # The measured count is every lane the run executed, including the
     # post-condition lane, which is recorded without going through ``run_test``.
     executed = len(lanes) + 1

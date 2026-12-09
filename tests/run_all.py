@@ -42,6 +42,9 @@ ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 #: (``ARTIFACT_RESIDUE is EXPECTED_ARTIFACT_RESIDUE`` is True). That is fine —
 #: the check that catches an edit is the set-equality assertion in the selftest
 #: plus the pinned assertion count, both of which fail on either edit.
+#:
+#: MUT:residue-set-narrowed — drop a member from ARTIFACT_RESIDUE and the
+#: selftest's set-equality check reports "residue set is […], pinned […]".
 EXPECTED_ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
 #: Number of assertions :func:`residue_selftest` must run, pinned outside it.
@@ -49,6 +52,8 @@ EXPECTED_ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 #: final clean-tree check — ``1 + len(EXPECTED_ARTIFACT_RESIDUE) + 1``.
 #: Written as a literal on purpose: deriving it from the residue tuple would let
 #: a deleted ``ran += 1`` follow the tuple it is supposed to disagree with.
+#: MUT:selftest-count-derived — derive this count instead of pinning it and the
+#: count check stops disagreeing with the run.
 EXPECTED_RESIDUE_SELFTEST_ASSERTIONS = 4
 
 #: Lanes a ``--quick`` run must execute. A lane that quietly joins the skip list
@@ -136,10 +141,18 @@ def selftest_reports_a_clean_tree(tmp) -> int:
 def residue_selftest() -> int:
     """Prove :func:`report_residue` can fail — and can pass — on known inputs.
 
+    MUT:postcondition-trivialised / MUT:postcondition-always-fails — one
+    trivialises the post-condition in each direction; see the block below.
     Three assertions with **opposite** failure directions, each its own
     function, so neither "always True" nor "always False" survives both. The
     planted paths come from :data:`EXPECTED_ARTIFACT_RESIDUE` (the pinned copy),
     not from the tuple the post-condition reads.
+
+    MUT:postcondition-trivialised — make :func:`report_residue` return True
+    unconditionally and the "planted residue … was not reported" assertion fires.
+    MUT:postcondition-always-fails — make it return False unconditionally and the
+    clean-tree assertion fires instead; the two directions are why one trivial
+    edit cannot satisfy both.
     """
     import tempfile
 
@@ -166,6 +179,8 @@ def residue_selftest() -> int:
 def run_test(name, cmd, timeout=120):
     """Run a test and return ``(status, duration)``.
 
+    MUT:missing-command-passes — return ``"pass"`` from the
+    ``FileNotFoundError`` branch instead and the lane is counted as a pass.
     ``status`` is ``"pass"``, ``"fail"`` or ``"skip"``. A missing command is a
     **skip**, never a pass: python3 or cargo absent from PATH would otherwise
     turn every lane green without anything running (#36).
