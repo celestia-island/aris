@@ -34,9 +34,15 @@ jobs:
       - name: Build firmware
         # Entry points are the Python scripts; the setup-cross.sh / build.sh
         # this job used to call never existed in this repository.
-        # build.py builds aris-core from the
-        # firmware workspace; scripts/build_image.py (called by it) writes
-        # output/<board>/sdcard.img.
+        # build.py builds aris-core from the firmware workspace;
+        # scripts/build_image.py (called by it) writes
+        # target/output/<board>/sdcard.img.
+        #
+        # The artifact directory and image name are owned by
+        # scripts/utils/build_layout.py. Change that module first, then copy
+        # the new path into the upload step below: the contract test
+        # tests/unit/test_build_artifacts.py fails while the literal here and
+        # the module disagree.
         run: |
           python3 scripts/setup_cross.py
           python3 scripts/build.py ${{ inputs.board }} --arch ${{ inputs.arch }}
@@ -45,5 +51,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aris-${{ inputs.board }}-${{ inputs.arch }}
-          path: output/${{ inputs.board }}/sdcard.img
+          # Owned by scripts/utils/build_layout.py — keep the contract test in
+          # tests/unit/test_build_artifacts.py green when editing this literal.
+          path: target/output/${{ inputs.board }}/sdcard.img
           if-no-files-found: error

@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -222,7 +223,9 @@ def main() -> int:
     args = parser.parse_args()
 
     board = args.board
-    output_dir = PROJECT_ROOT / "output" / board
+    # The artifact directory is owned by scripts/utils/build_layout.py:
+    # build.py stages into it and flash_sd.py looks for the image in it.
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
 
     cf.section(f"aris image assembly: {board}")
 
@@ -285,7 +288,7 @@ def main() -> int:
     # ── Assemble SD card ──
     cf.blank()
     cf.step("Assembling SD card image")
-    sdcard = output_dir / "sdcard.img"
+    sdcard = build_layout.image_path(PROJECT_ROOT, board)
 
     # Create base image
     subprocess.run(["truncate", "-s", str(TOTAL_LBA * SECTOR), str(sdcard)], check=True)

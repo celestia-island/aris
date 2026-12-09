@@ -91,6 +91,8 @@ build-board BOARD:
 
 # ── Flash ──────────────────────────────────────────────────
 
+# Image path and name come from scripts/utils/build_layout.py; pass the same
+# BOARD you built with.
 flash-sd DEVICE="/dev/sdb":
     {{python_cmd}} scripts/flash_sd.py {{DEVICE}}
 

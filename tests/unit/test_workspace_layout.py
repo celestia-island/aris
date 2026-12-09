@@ -186,6 +186,10 @@ def load_source(name: str, path: Path):
     bytecode — observed on this very test while mutating ``cwd=FIRMWARE_DIR``
     to ``cwd=PROJECT_ROOT`` (both 12 characters): the restored source was
     correct, the test still saw the mutant.
+
+    ``register=False`` is for modules executed only for their side effects
+    (``reload_layout`` below): the registered copy is expected to be the one
+    imported from the real ``scripts/utils`` directory.
     """
     import types
 
@@ -196,11 +200,42 @@ def load_source(name: str, path: Path):
     return module
 
 
+def load_layout():
+    """Register ``build_layout`` as imported from ``scripts/utils``.
+
+    Resolved the way the build scripts resolve it (``sys.path`` entry), not by
+    file path: a file-path registration leaves ``module.__file__`` pointing at
+    the test's own copy, and the tests that read the layout source from
+    ``build_layout.__file__`` would then inspect that copy instead of the
+    shipped module.
+    """
+    import importlib
+
+    utils_dir = str(ROOT / "scripts" / "utils")
+    if utils_dir not in sys.path:
+        sys.path.insert(0, utils_dir)
+    sys.modules.pop("build_layout", None)
+    return importlib.import_module("build_layout")
+
+
+def reload_layout():
+    """Drop the registered ``build_layout`` so the next ``load_layout`` re-executes it.
+
+    The artifact contract re-reads the layout module after the test module has
+    been rewritten in place: without this the contract would grade the copy
+    imported at start-up rather than the one just changed.
+    """
+    sys.modules.pop("build_layout", None)
+
+
 def check_build_script() -> None:
     script = ROOT / "scripts" / "build.py"
-    # build.py does `import build_env`; preload it cache-free as well.
+    # build.py does `import build_env` / `build_layout`; preload both
+    # cache-free as well. build_layout's working directory is imported
+    # early by the artifact contract check, so it registers through it.
     sys.path.insert(0, str(ROOT / "scripts" / "utils"))
     load_source("build_env", ROOT / "scripts" / "utils" / "build_env.py")
+    load_layout()
     module = load_source("aris_build_script", script)
     seen: dict = {}
 

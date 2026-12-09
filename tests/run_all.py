@@ -114,6 +114,12 @@ def main():
     results.append(("Build shim (build_env)",
         run_test("Build shim (build_env)",
             ["python3", os.path.join(SCRIPT_DIR, "unit", "test_build_env.py")], 30)))
+    # Where the build chain puts a board's artifacts, told by build.py,
+    # build_image.py, flash_sd.py and the CI workflow. Pure Python, no
+    # cross-compiler and no toolchain invocation.
+    results.append(("Build artifact contract",
+        run_test("Build artifact contract",
+            ["python3", os.path.join(SCRIPT_DIR, "unit", "test_build_artifacts.py")], 30)))
 
     # ── Rust tests ────────────────────────────────────────────
     results.append(("Rust unit tests",

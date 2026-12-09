@@ -29,9 +29,10 @@ Acquisition strategy per engine:
 
 The resulting binary + its runtime libraries are placed in
 ``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` — the staging
-directory ``scripts/build.py`` assembles its rootfs in. (``scripts/build_image.py``
-reads a rootfs from ``output/<board>/rootfs`` instead, so nothing in this
-repository moves the staged tree into an image.)
+directory ``scripts/build.py`` assembles its rootfs in. ``scripts/build_image.py``
+reads the same directory (owned by ``scripts/utils/build_layout.py``) and writes
+``target/output/<board>/sdcard.img``, pads every partition to the fixed sizes
+below and drops whatever does not fit into the partition with a ``WARN``.
 
 Usage::
 

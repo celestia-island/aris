@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -31,8 +32,8 @@ def main() -> int:
     args = parser.parse_args()
 
     board = args.board
-    output_dir = PROJECT_ROOT / "target" / "output" / board
-    image_path = output_dir / "image.img"
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
+    image_path = build_layout.image_path(PROJECT_ROOT, board)
 
     if not image_path.exists():
         cf.fail(f"Image not found: {image_path}")

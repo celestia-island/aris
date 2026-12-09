@@ -28,6 +28,7 @@ except ModuleNotFoundError:
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -235,7 +236,9 @@ def main() -> int:
                                                    "serial", "sensor", "bin",
                                                    "api", "manifest"])
 
-    output_dir = PROJECT_ROOT / "target" / "output" / board
+    # Artifact directory: owned by scripts/utils/build_layout.py so that the
+    # image assembler, the flasher and CI resolve the same place.
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     cf.section(f"aris build: {board}")
@@ -290,7 +293,9 @@ def main() -> int:
     if not uboot_artifacts:
         cf.warn("  U-Boot not available (image will boot only if U-Boot is pre-installed)")
 
-    # [7/7] Image assembly
+    # [7/7] Image assembly. The assembler resolves the same artifact
+    # directory through scripts/utils/build_layout.py, so no directory is
+    # passed on the command line; it takes only the board.
     cf.blank()
     cf.step("[7/7] Assembling SD card image")
     image_script = PROJECT_ROOT / "scripts" / "build_image.py"
@@ -304,7 +309,7 @@ def main() -> int:
     cf.info(f"  rootfs:  {rootfs}")
     if kernel:
         cf.info(f"  kernel:  {output_dir / 'Image'}")
-    sdcard = output_dir / "sdcard.img"
+    sdcard = build_layout.image_path(PROJECT_ROOT, board)
     if sdcard.exists():
         cf.info(f"  image:   {sdcard}")
     else:

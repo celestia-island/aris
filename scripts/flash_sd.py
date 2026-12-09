@@ -14,17 +14,16 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def find_latest_image() -> Path | None:
-    output_dir = PROJECT_ROOT / "output"
-    if not output_dir.exists():
-        return None
-    images = sorted(output_dir.glob("*/image.img"), key=lambda p: p.stat().st_mtime)
-    return images[-1] if images else None
+    # Candidate files are exactly the ones build_image.py writes; a stale
+    # image under an older name is never a candidate (see the module).
+    return build_layout.find_latest_image(PROJECT_ROOT)
 
 
 def main() -> int:
@@ -42,7 +41,7 @@ def main() -> int:
         return 1
 
     if args.board:
-        image_path = PROJECT_ROOT / "output" / args.board / "image.img"
+        image_path = build_layout.image_path(PROJECT_ROOT, args.board)
     else:
         image_path = find_latest_image()
 

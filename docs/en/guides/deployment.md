@@ -45,7 +45,7 @@ Provisioning a new device follows these steps:
 
 ```mermaid
 flowchart TB
-    FLASH["Flash firmware\n(just flash-sd)"] --> FIRST["First boot\nserial console"]
+    FLASH["Flash firmware\n(just flash-board)"] --> FIRST["First boot\nserial console"]
     FIRST --> ID["Generate device identity\n(/data/device.toml)"]
     ID --> NET["Configure networking\n(WAN DHCP + LAN static)"]
     NET --> REG["Register with entelecheia\n(WebSocket handshake)"]
