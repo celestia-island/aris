@@ -636,19 +636,26 @@ pub fn fetch_sync(
     })
 }
 
-/// A pending async fetch: the thread's result arrives on the channel unless
-/// cancelled first.
+/// A pending async fetch. A cancelled fetch delivers nothing (the worker
+/// checks the flag before sending and after completing); an uncancelled
+/// fetch's result arrives on the channel.
 pub struct PendingFetch {
     pub receiver: std::sync::mpsc::Receiver<Result<FetchResponse, String>>,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Start a fetch on a background thread. `cancel` sets the flag; the caller
-/// polls the receiver (`try_recv`) — a cancelled fetch's late result is
-/// discarded by the caller.
-pub fn fetch_async_start(req: &FetchRequest, timeout: std::time::Duration) -> PendingFetch {
+/// Start a fetch on a background thread with a caller-owned cancellation
+/// flag. The worker checks the flag BEFORE sending and after completing, so
+/// a cancelled fetch delivers nothing — a caller polling sees the channel
+/// stay empty. An in-flight HTTP call itself is bounded by the timeout, not
+/// interruptible. Tests pass their own flag to set cancellation
+/// deterministically before the worker starts.
+pub fn fetch_async_start_with_flag(
+    req: &FetchRequest,
+    timeout: std::time::Duration,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> PendingFetch {
     let owned = req.clone();
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = cancelled.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -670,6 +677,12 @@ pub fn fetch_async_start(req: &FetchRequest, timeout: std::time::Duration) -> Pe
         receiver: rx,
         cancelled,
     }
+}
+
+/// Start a fetch with a fresh cancellation flag.
+pub fn fetch_async_start(req: &FetchRequest, timeout: std::time::Duration) -> PendingFetch {
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    fetch_async_start_with_flag(req, timeout, cancelled)
 }
 
 /// Whether a pending fetch was cancelled.
@@ -4702,7 +4715,10 @@ mod real_storage_tests {
 /// swallowed into a default `reds the refused case`).
 #[cfg(test)]
 mod fetch_provider_tests {
-    use super::{FetchRequest, FetchResponse, fetch_async_start, fetch_is_cancelled, fetch_sync};
+    use super::{
+        FetchRequest, FetchResponse, fetch_async_start, fetch_async_start_with_flag,
+        fetch_is_cancelled, fetch_sync,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -4716,7 +4732,24 @@ mod fetch_provider_tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
         let addr = listener.local_addr().unwrap().to_string();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            // Accept with a deadline: a cancelled worker never connects, so
+            // the server must not block forever waiting for one.
+            listener.set_nonblocking(true).expect("set nonblocking");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return; // no connection arrived in time
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            listener.set_nonblocking(false).expect("restore blocking");
+            let (mut stream, _) = (stream, ());
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf);
             if respond {
@@ -4834,23 +4867,35 @@ mod fetch_provider_tests {
         server.join().unwrap();
     }
 
-    /// Cancel: a cancelled fetch's poll convention — the flag is set, and
-    /// the caller discards the late result. The flag itself is pinned.
+    /// Cancel before start: the worker's pre-send check sees the flag and
+    /// produces nothing — against a REAL responding server, the channel
+    /// stays empty (`MUT:async-cancel`: the pre-send check dropped, so the
+    /// cancelled fetch delivers and this test reds). The flag itself is
+    /// pinned by `fetch_is_cancelled`.
     #[test]
-    fn cancel_sets_the_flag() {
-        let (url, server) = one_shot_server("200 OK".to_owned(), "never read".to_owned(), false);
+    fn cancel_before_start_delivers_nothing() {
+        let (url, server) = one_shot_server("200 OK".to_owned(), "would deliver".to_owned(), true);
         let req = FetchRequest {
             url,
             method: "GET".into(),
             headers: vec![],
             body: None,
         };
-        let pending = fetch_async_start(&req, std::time::Duration::from_secs(5));
-        assert!(!fetch_is_cancelled(&pending));
-        pending
-            .cancelled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(fetch_is_cancelled(&pending), "cancel must set the flag");
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pending =
+            fetch_async_start_with_flag(&req, std::time::Duration::from_secs(5), cancelled.clone());
+        assert!(
+            fetch_is_cancelled(&pending),
+            "the caller-owned flag must be visible through the handle"
+        );
+        // The channel stays empty: a delivery would be Ok(...) here.
+        let outcome = pending
+            .receiver
+            .recv_timeout(std::time::Duration::from_millis(300));
+        assert!(
+            outcome.is_err(),
+            "a cancelled fetch must deliver nothing; got {outcome:?}"
+        );
         server.join().unwrap();
     }
 
