@@ -96,7 +96,7 @@ def build_uboot_docker(board: str, output_dir: Path, *,
     flag behaved differently depending on what happened to be on disk.
 
     MUT:dry-run-mkdir — move the ``mkdir`` back above the ``dry_run`` return and
-    test_dry_run_creates_nothing goes red (the directory appears).
+    test_dry_run_succeeds_and_creates_nothing goes red ("the dry run created …").
     MUT:uboot-docker-mkdir — delete the ``mkdir`` entirely and
     test_docker_branch_creates_its_own_destination goes red (a real run leaves
     no destination).
