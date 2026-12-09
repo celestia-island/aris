@@ -16,6 +16,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -63,6 +64,11 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
         },
     }
 
+    # Resolve the destination as late as possible and never trust a caller to
+    # have made it: `build.py` reads the artifacts out of this directory, and
+    # running this script alone used to leave it to `__main__`.
+    output_dir.mkdir(parents=True, exist_ok=True)
+
     cfg = board_cfg.get(board)
     if not cfg:
         cf.fail(f"No U-Boot build config for board '{board}'")
@@ -74,8 +80,13 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
     uboot_src = PROJECT_ROOT / "uboot-src"
     docker_image = "ubuntu:22.04"
 
-    # Clone U-Boot if not present
+    # Clone U-Boot if not present. With UBOOT_DOCKER_DRY_RUN set, the network
+    # clone is never issued: idbloader.img / u-boot.itb are real U-Boot build outputs,
+    # so a dry run can only take the "not an U-Boot tree" exit.
     if not (uboot_src / ".git").exists():
+        if os.environ.get("UBOOT_DOCKER_DRY_RUN"):
+            cf.info("  Dry run: not cloning mainline U-Boot")
+            return None
         cf.pending("  Cloning mainline U-Boot...")
         subprocess.run(
             ["git", "clone", "--depth=1",

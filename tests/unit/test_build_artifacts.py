@@ -25,12 +25,15 @@ the module or in the workflow fails here instead of passing on whatever was
 imported before the edit.
 
 MUT:assembler-dir-drift — point ``build_image.py`` back at ``output/<board>``
-    and test_assembler_reads_the_builder_s_staging_tree goes red (the planted
+    and test_builder_stages_where_the_assembler_reads goes red (the planted
     rootfs is not found: "Rootfs not found", exit 1).
 MUT:flasher-name-drift — point ``flash_sd.py`` back at ``*/image.img`` and
     test_flasher_resolves_the_assembled_image goes red.
+X5 pin: the older-image board is named ``aaa-board`` so the name order and
+    the mtime order disagree; ``contract-board`` sorts after it, so a
+    "first by name" selector would redden the assertion below.
 MUT:flasher-oldest-wins — reverse the mtime sort (``images[-1:]`` →
-    ``images[:1]``, same length) in ``find_latest_image`` and
+    ``images[:1]``, same length, newest dropped) in ``find_latest_image`` and
     the same test goes red on the board-less branch.
 MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
     ``output_dir / "image.img"`` and test_qemu_boots_the_assembled_image goes
@@ -38,6 +41,14 @@ MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
 MUT:browser-dir-drift — point ``build_browser.py`` back at
     ``PROJECT_ROOT / "output" / board`` and
     test_browser_stages_into_the_assembled_rootfs goes red.
+MUT:guard-trivialised — replace any ``len(...) == n`` guard ahead of an index
+    with ``assert True or …`` and the index behind it reads an empty list and
+    raises; the test reddens instead of passing on the weakened guard. Every
+    such access goes through ``one()``, so a guard cannot be the only line of
+    defence (measured on the qemu, dd and card-image guards).
+MUT:uboot-standalone-dir — point the ``__main__`` branch of build_uboot.py
+    back at ``PROJECT_ROOT / "output" / args.board`` and
+    test_uboot_standalone_entry_writes_into_the_board_dir goes red.
 MUT:workflow-path-drift — put ``output/…`` back into the workflow and
     test_workflow_artifact_path_matches_the_module goes red.
 MUT:layout-dir-drift — change ``OUTPUT_DIRNAME`` in the layout module alone and
@@ -45,7 +56,11 @@ MUT:layout-dir-drift — change ``OUTPUT_DIRNAME`` in the layout module alone an
     module from disk instead of the copy imported at start-up.
 """
 
+import contextlib
 import importlib.util
+import io
+import os
+import shutil
 import sys
 import tempfile
 import types
@@ -101,6 +116,17 @@ class FakeTools:
         return [cmd for cmd in self.calls if predicate([Path(part).name for part in cmd])]
 
 
+def one(collected, what):
+    """The single element of a recorded collection, or a loud failure.
+
+    Every consumer of a recorded subprocess argv goes through this instead of
+    ``collected[0]``: a guard that is weakened upstream then fails here with a
+    message rather than reaching an index that happens to be safe.
+    """
+    assert len(collected) == 1, f"expected exactly one {what}, got {len(collected)}: {collected}"
+    return collected[0]
+
+
 def plant_staging_tree(board_dir: Path) -> Path:
     """What ``scripts/build.py`` leaves behind for the assembler."""
     rootfs = board_dir / "rootfs"
@@ -153,9 +179,8 @@ def test_builder_stages_where_the_assembler_reads() -> None:
         rc, tools = run_builder(project)
         assert rc == 0, f"build.py exited {rc} with its compile steps stubbed out"
         asm = [cmd for cmd in tools.calls if any(Path(part).name == "build_image.py" for part in cmd)]
-        assert len(asm) == 1, f"build.py invoked the assembler {len(asm)} times: {asm}"
-        assert asm[0][-1] == BOARD, \
-            f"the assembler was called as {asm[0]!r}, expected the board as its last argument"
+        call = one(asm, "assembler invocation by build.py")
+        assert call[-1] == BOARD, f"the assembler was called as {call!r}, expected the board as its last argument"
         # The builder already made the board directory it reports.
         assert board_dir.is_dir(), \
             f"build.py did not stage into {board_dir}; the assembler resolves the same path from the layout module"
@@ -167,8 +192,11 @@ def test_builder_stages_where_the_assembler_reads() -> None:
         assert rc == 0, f"build_image.py exited {rc}: the staging tree at {board_dir / 'rootfs'} was not found"
         assert image.is_file(), f"build_image.py wrote nothing at the contracted path {image}"
         staged = [cmd for cmd in tools.calls if Path(cmd[0]).name == "truncate"]
-        assert staged and staged[-1][-1] == str(image), \
-            f"the card image was truncated at {staged[-1][-1] if staged else None}, expected {image}"
+        # Partition files and the card image are all truncate'd; the card is
+        # the one at the contracted path.
+        assert len(staged) > 1, f"the assembler truncated {len(staged)} file(s): {staged}"
+        card = [cmd for cmd in staged if cmd[-1] == str(image)]
+        assert len(card) == 1, f"the card image was truncated {len(card)} times at {image} of {len(staged)} truncates"
 
 
 def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]":
@@ -204,7 +232,11 @@ def test_flasher_resolves_the_assembled_image() -> None:
     ("-b BOARD did not reach dd: flash_sd.py looked outside the contracted
     path": the candidate does not exist, so nothing is flashed).
     MUT:flasher-oldest-wins — reverse the mtime sort (``images[0]``) and this
-    goes red: the board-less branch then dd's the older board's image.
+    goes red: the board-less branch then dd's ``aaa-board``'s image, whose
+    name sorts before the fresh board's.
+    MUT:flasher-oldest-wins also covers the empty case: ``images[0]`` on an empty
+    list raises, so a guard that stopped guarding is not the test's only line of
+    defence.
     """
     layout = load("aris_contract_layout_b", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -216,7 +248,10 @@ def test_flasher_resolves_the_assembled_image() -> None:
         # An older image under one of two *contracted* names, plus a stale
         # file under the retired name: the newest contracted image must win,
         # the retired name must never be a candidate.
-        older_board, older = "older-board", project / layout.OUTPUT_DIRNAME / "older-board" / layout.IMAGE_NAME
+        # Named to sort BEFORE the fresh board ("aaa" < "contract"): with the
+        # names reversed, "pick the newest" and "pick the first by name" agree
+        # and the fixture could not tell them apart.
+        older_board, older = "aaa-board", project / layout.OUTPUT_DIRNAME / "aaa-board" / layout.IMAGE_NAME
         older.parent.mkdir(parents=True)
         older.write_bytes(b"")
         import os as _os
@@ -228,14 +263,21 @@ def test_flasher_resolves_the_assembled_image() -> None:
         _os.utime(retired, (1_900_000_000, 1_900_000_000))
 
         rc, dd = run_flasher(project, ["-b", BOARD, str(project)])
-        assert dd, "-b BOARD did not reach dd: flash_sd.py looked outside the contracted path"
-        assert f"if={fresh}" in dd[0], f"-b BOARD flashed {dd[0]}, expected if={fresh}"
+        assert f"if={fresh}" in one(dd, "dd call from -b BOARD"), \
+            f"-b BOARD flashed {one(dd, 'dd call')}, expected if={fresh}"
 
         rc, dd = run_flasher(project, [str(project)])
         assert dd, "the board-less flasher found no image although the assembled one exists"
-        assert f"if={fresh}" in dd[0], \
-            (f"the board-less flasher picked {dd[0]}, expected the newest contracted image {fresh} "
+        # Count the dd exactly once before indexing it: an assertion that is
+        # made trivially true must not be the only thing standing between the
+        # test and an empty list (the index would be reached and pass).
+        assert f"if={fresh}" in one(dd, "dd call"), \
+            (f"the board-less flasher picked {one(dd, 'dd call')}, expected the newest contracted image {fresh} "
              f"(newer mtime) over {older_board}'s {older} and the retired {retired}")
+        # The selector on its own, not only through the flasher: reversing its
+        # sort must redden this line whether or not the flasher path is intact.
+        found = layout.find_latest_image(project)
+        assert found == fresh, f"find_latest_image returned {found}, expected the newest {fresh}"
 
 
 def run_qemu(project: Path) -> "tuple[int, list[list[str]]]":
@@ -278,11 +320,11 @@ def test_qemu_boots_the_assembled_image() -> None:
         rc, calls = run_qemu(project)
         qemu = [cmd for cmd in calls if any(Path(part).name == "qemu-system-aarch64" for part in cmd)]
         assert qemu, f"qemu_test.py never reached QEMU (rc={rc}); it resolved {layout.image_path(project, BOARD)}"
-        drives = [part for part in qemu[0] if part.startswith("file=")]
-        assert drives, f"the QEMU argv carries no -drive file=: {qemu[0]}"
-        drives = [drives[0].split(",")[0][len("file="):]]
-        assert drives == [str(layout.image_path(project, BOARD))], \
-            f"qemu_test.py boots {drives}, the assembler writes {[str(layout.image_path(project, BOARD))]}"
+        argv = one(qemu, f"QEMU invocation (rc={rc})")
+        drives = [part for part in argv if part.startswith("file=")]
+        booted = one(drives, f"-drive file= entry in {argv}").split(",")[0][len("file="):]
+        assert booted == str(layout.image_path(project, BOARD)), \
+            f"qemu_test.py boots {booted}, the assembler writes {layout.image_path(project, BOARD)}"
 
 
 def test_browser_stages_into_the_assembled_rootfs() -> None:
@@ -319,6 +361,115 @@ def test_browser_stages_into_the_assembled_rootfs() -> None:
         assert seen["rootfs"].is_dir()
 
 
+class _UbootRun:
+    """One execution of ``build_uboot.py`` as a script."""
+
+    def __init__(self, rc: int, output: str, tools: "FakeTools"):
+        self.rc = rc
+        self.output = output
+        self.tools = tools
+
+
+def run_uboot_entry(project: Path, argv: list[str]) -> _UbootRun:
+    """Run ``build_uboot.py`` as a script (``__main__`` scope), capturing output.
+
+    The entry's ``__main__`` branch is what decides the output directory, so it
+    is executed the way ``python3 scripts/build_uboot.py`` does rather than
+    called as a function. ``sys``, ``argparse`` and ``sys.argv`` are deliberately
+    not patched — only the entry may consume a script's command line. Patching
+    them is what made an earlier revision of this test report "rc=0, nothing
+    happened": the module-level ``import argparse`` rebinds the name the entry
+    then reads.
+    """
+    module = load("aris_contract_build_uboot", ROOT / "scripts" / "build_uboot.py")
+    tools = FakeTools()
+    out = io.StringIO()
+    patches = [
+        mock.patch.object(module, "PROJECT_ROOT", project),
+        mock.patch.object(module.build_env, "wsl_main_guard", lambda: False),
+        mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]),
+        mock.patch.object(module.subprocess, "run", tools),
+    ]
+    for patch in patches:
+        patch.start()
+    code = compile(Path(module.__file__).read_text(), module.__file__, "exec")
+    saved_argv = sys.argv
+    sys.argv = ["build_uboot.py", BOARD, *argv]
+    scope = dict(module.__dict__)
+    scope["__name__"] = "__main__"
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            exec(code, scope)
+        rc = 0
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = saved_argv
+        for patch in reversed(patches):
+            patch.stop()
+    return _UbootRun(rc, out.getvalue(), tools)
+
+
+def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
+    """``build_uboot.py`` run alone stages U-Boot where ``build.py`` looks.
+
+    Host branch, driven for real: prebuilt artifacts planted under
+    ``configs/board/<board>/uboot/`` are staged by the entry's own branch and
+    the directory it announces is read back.
+
+    Docker branch, dry run: the destination directory is created and the entry
+    reports where the artifacts would go, with no network clone and no
+    ``docker run``. What the container would produce is **not** executed — it
+    needs a docker daemon plus a full U-Boot toolchain (≈2 GB) and a board key
+    with a defconfig, none of which this lane has; with the dry-run switch the
+    branch can only reach the "not an U-Boot tree" exit, because
+    ``idbloader.img`` / ``u-boot.itb`` are real build outputs.
+
+    MUT:uboot-standalone-dir — point the ``__main__`` branch of
+    ``build_uboot.py`` back at ``PROJECT_ROOT / "output" / args.board`` and the
+    host half goes red: the prebuilt artifacts are never staged into the board
+    directory the assertion reads.
+    """
+    fixture_board_dir = ROOT / "configs" / "board" / BOARD
+    # The entry resolves PROJECT_ROOT from the module file: the fixture must sit
+    # under this checkout, and the artifacts land under the same root.
+    project = ROOT
+    layout = load("aris_contract_layout_a", LAYOUT)
+    expected = layout.board_output_dir(project, BOARD)
+    if expected.exists():
+        shutil.rmtree(expected)
+    uboot_dir = fixture_board_dir / "uboot"
+    uboot_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("idbloader.img", "u-boot.itb"):
+        (uboot_dir / name).write_bytes(b"U" * 8)
+    try:
+        run = run_uboot_entry(project, [])
+        present = [name for name in ("idbloader.img", "u-boot.itb")
+                   if (expected / name).is_file()]
+        assert len(present) == 2, \
+            (f"build_uboot.py alone staged {present} into {expected}; rc={run.rc}; "
+             f"output={run.output.strip()[-300:]!r}")
+        assert str(expected) in run.output, f"the entry announced a directory other than {expected}"
+
+        # Docker branch, dry run.
+        shutil.rmtree(expected)
+        # The docker branch would clone into `<root>/uboot-src`, which this
+        # repository does not ignore; the dry run must not create it.
+        stray = project / "uboot-src"
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}):
+            run = run_uboot_entry(project, ["--build"])
+        assert not stray.exists(), f"the dry run created {stray}"
+        clones = [cmd for cmd in run.tools.calls if any(Path(p).name == "git" for p in cmd)]
+        dockers = [cmd for cmd in run.tools.calls if any(Path(p).name == "docker" for p in cmd)]
+        assert not clones, f"the dry run issued a network clone: {clones}"
+        assert not dockers, f"the dry run reached docker: {dockers}"
+        assert expected.is_dir(), (f"the --build branch did not resolve {expected}; "
+                                   f"output={run.output.strip()[-300:]!r}")
+    finally:
+        shutil.rmtree(fixture_board_dir, ignore_errors=True)
+        shutil.rmtree(expected, ignore_errors=True)
+
+
 def workflow_artifact_path() -> str:
     """The ``path:`` the upload step reads, exactly as written in the YAML."""
     literal = None
@@ -351,6 +502,7 @@ def main() -> int:
         test_flasher_resolves_the_assembled_image,
         test_qemu_boots_the_assembled_image,
         test_browser_stages_into_the_assembled_rootfs,
+        test_uboot_standalone_entry_writes_into_the_board_dir,
     ):
         test()
         print(f"ok  {test.__name__}")
