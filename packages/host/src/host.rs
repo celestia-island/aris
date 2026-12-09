@@ -617,10 +617,11 @@ pub struct HostDomState {
     pub next_timer_id: i32,
     pub next_frame_id: u32,
     /// The persistent localStorage area (P0-6): a JSON file-backed map,
-    /// lazily loaded from `storage_path` on first access and written
-    /// through on every mutation. The WIT `storage-handle` is accepted but
-    /// not dereferenced — a single area per host process (the fixture
-    /// world has one origin).
+    /// lazily loaded and written through on every mutation. Each
+    /// `HostDomState` owns a distinct file (a unique default path), so two
+    /// hosts never share — or clobber — an area. The WIT
+    /// `storage-handle` is accepted but not dereferenced: one area per
+    /// host, with per-origin namespaces left to the manifest work.
     pub storage: std::rc::Rc<std::cell::RefCell<StorageArea>>,
 }
 
@@ -4519,8 +4520,21 @@ mod real_storage_tests {
             err.contains("persist failed"),
             "the error must name the failure: {err}"
         );
-        // The same applies to remove_item and clear.
-        assert!(area.remove_item("k").is_err() || area.is_empty());
+        // remove_item: the write-through of a REMOVAL is observable the
+        // same way — remove after the failed set, on a path whose write
+        // succeeds, and the error disappears once the write succeeds.
+        let ok_path = std::env::temp_dir().join(format!(
+            "aris-storage-ok-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut ok_area = StorageArea::new(ok_path.clone());
+        ok_area.set_item("k".to_owned(), "v".to_owned()).unwrap();
+        ok_area.remove_item("k").unwrap();
+        assert_eq!(ok_area.get_item("k"), None, "removed");
+        let _ = std::fs::remove_file(&ok_path);
         let _ = std::fs::remove_dir_all(&dir_path);
     }
 

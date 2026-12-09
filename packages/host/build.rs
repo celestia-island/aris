@@ -289,7 +289,7 @@ fn generate_stubs(
     // Generate the top-level registration function. The 2 fetch-pair interfaces in
     // `capability_of` are gated (their registration takes the capability
     // set and returns early when undeclared); the other 556 are registered
-    // unconditionally. This is NOT a general deny-by-default: the request/
+    // unconditionally. This is NOT a general deny-by-default:
     // request/response/headers and web-socket remain linkable today.
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
