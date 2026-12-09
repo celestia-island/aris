@@ -24,9 +24,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+#: Where this script looks for prebuilt artifacts, relative to :data:`PROJECT_ROOT`.
+#: The override exists so a test can point the whole entry — board configs,
+#: prebuilt lookup and destination — at its own temporary directory instead of
+#: at the checkout, where a leftover fixture would change later runs.
+CONFIGS_ROOT = Path(os.environ.get("ARIS_CONFIGS_ROOT") or PROJECT_ROOT / "configs")
+
+#: Artifact root; :data:`PROJECT_ROOT` unless overridden (see above).
+ARTIFACT_ROOT = Path(os.environ.get("ARIS_OUTPUT_ROOT") or PROJECT_ROOT)
 
 # Prebuilt U-Boot download URLs keyed by board name.
 # These point to FriendlyELEC's official GitHub release assets.
@@ -40,7 +50,7 @@ PREBUILT_URLS = {
 
 def find_prebuilt(board: str) -> dict[str, Path] | None:
     """Look for prebuilt U-Boot artifacts in configs/board/<board>/uboot/."""
-    uboot_dir = PROJECT_ROOT / "configs" / "board" / board / "uboot"
+    uboot_dir = CONFIGS_ROOT / "board" / board / "uboot"
     artifacts = {}
     for name in ("idbloader.img", "u-boot.itb"):
         p = uboot_dir / name
@@ -64,10 +74,19 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
         },
     }
 
-    # Resolve the destination as late as possible and never trust a caller to
-    # have made it: `build.py` reads the artifacts out of this directory, and
-    # running this script alone used to leave it to `__main__`.
+    # Both callers create the destination (`__main__` below and build.py before
+    # calling), so this is a second line of defence rather than the only one:
+    # a caller that resolves the directory but forgets to create it still gets
+    # its artifacts, instead of a copy into a missing directory.
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Dry run: stop here, before the defconfig lookup and before any network
+    # or docker activity. What it proves is the destination, nothing else —
+    # idbloader.img / u-boot.itb are real U-Boot build outputs, so a dry run
+    # can never stage anything.
+    if os.environ.get("UBOOT_DOCKER_DRY_RUN"):
+        cf.info("  Dry run: destination resolved, no clone, no container")
+        return None
 
     cfg = board_cfg.get(board)
     if not cfg:
@@ -80,13 +99,8 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
     uboot_src = PROJECT_ROOT / "uboot-src"
     docker_image = "ubuntu:22.04"
 
-    # Clone U-Boot if not present. With UBOOT_DOCKER_DRY_RUN set, the network
-    # clone is never issued: idbloader.img / u-boot.itb are real U-Boot build outputs,
-    # so a dry run can only take the "not an U-Boot tree" exit.
+    # Clone U-Boot if not present
     if not (uboot_src / ".git").exists():
-        if os.environ.get("UBOOT_DOCKER_DRY_RUN"):
-            cf.info("  Dry run: not cloning mainline U-Boot")
-            return None
         cf.pending("  Cloning mainline U-Boot...")
         subprocess.run(
             ["git", "clone", "--depth=1",
@@ -182,7 +196,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", action="store_true", help="Build from source (Docker)")
     args = parser.parse_args()
 
-    out = PROJECT_ROOT / "target" / "output" / args.board
+    out = build_layout.board_output_dir(ARTIFACT_ROOT, args.board)
     out.mkdir(parents=True, exist_ok=True)
     result = obtain_uboot(args.board, out, force_build=args.build)
     if result:

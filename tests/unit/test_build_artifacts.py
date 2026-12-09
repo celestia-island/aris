@@ -41,9 +41,9 @@ MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
 MUT:browser-dir-drift — point ``build_browser.py`` back at
     ``PROJECT_ROOT / "output" / board`` and
     test_browser_stages_into_the_assembled_rootfs goes red.
-MUT:uboot-fixture-left-behind — delete the artifact-root clean-up at the end of
-    test_uboot_standalone_entry_writes_into_the_board_dir and
-    test_contract_run_leaves_no_artifacts goes red.
+MUT:hygiene-trivialised — make the artifact-root check trivially true and
+    test_contract_run_leaves_no_artifacts goes red on its planted-root probe.
+    It stays a hygiene check: it protects no path contract.
 MUT:guard-trivialised — replace any ``len(...) == n`` guard ahead of an index
     with ``assert True or …`` and the index behind it reads an empty list and
     raises; the test reddens instead of passing on the weakened guard. Every
@@ -122,10 +122,22 @@ class FakeTools:
 def one(collected, what):
     """The single element of a recorded collection, or a loud failure.
 
-    Every consumer of a recorded subprocess argv goes through this instead of
-    ``collected[0]``: a guard that is weakened upstream then fails here with a
-    message rather than reaching an index that happens to be safe.
+    ``exactly_one`` is used by every consumer of a recorded subprocess argv
+    instead of ``collected[0]``, and is itself tested by
+    test_exactly_one_rejects_empty_and_multiple: a guard that is weakened
+    upstream fails here with a message rather than reaching an index that
+    happens to be safe.
+
+    MUT:one-weakened — drop the count check here (``if not collected: raise``)
+    and test_exactly_one_rejects_empty_and_multiple goes red on the
+    two-element case; the call sites still pass, which is exactly why the
+    helper needs its own test.
     """
+    return exactly_one(collected, what)
+
+
+def exactly_one(collected, what):
+    """``collected[0]`` after proving there is exactly one element."""
     assert len(collected) == 1, f"expected exactly one {what}, got {len(collected)}: {collected}"
     return collected[0]
 
@@ -226,19 +238,49 @@ def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]"
     return (0 if dd else 1), dd
 
 
+def check_no_stray_root(layout) -> None:
+    """Raise if the artifact root exists; the only place that decision lives."""
+    parts = Path(layout.OUTPUT_DIRNAME).parts
+    stray = ROOT.joinpath(*parts) if len(parts) > 1 else None
+    assert stray is not None, "the artifact root is not a directory path; this check is meaningless"
+    assert not stray.exists(), f"the contract suite left {stray} behind"
+
+
 def test_contract_run_leaves_no_artifacts() -> None:
-    """Running the suite creates nothing under the artifact root.
+    """Suite hygiene, not a contract: no run leaves an artifact root behind.
 
-    Every test works on a throwaway root or on a fixture it deletes; a refused
-    artifact left behind would look like a build output on the next `df`/`git
-    status` and would be flashed by the board-less `flash_sd.py` search.
+    Every case here works in ``TemporaryDirectory`` or in a fixture it deletes,
+    and the U-Boot entry is pointed at a temporary root instead of the
+    checkout. If that ever regresses, the checkout grows a ``target/output``
+    tree that the board-less ``flash_sd.py`` search would pick up as a real
+    build. This is a **hygiene check** — it does not protect any path
+    contract, and it is not counted as one.
 
-    MUT:uboot-fixture-left-behind — drop the artifact-root clean-up at the end
-    of test_uboot_standalone_entry_writes_into_the_board_dir and this goes red.
+    MUT:hygiene-trivialised — make ``check_no_stray_root``'s final assertion
+    trivially true and this goes red on its own planted-root probe, which is
+    the reason the probe exists.
     """
     layout = load("aris_contract_layout_b", LAYOUT)
-    stray = ROOT / layout.OUTPUT_DIRNAME
-    assert not stray.exists(), f"the contract suite left {stray} behind"
+    # The candidate is derived defensively: with the contraction
+    # `ROOT / "target/output"` the candidate set includes `ROOT` itself, which
+    # always exists, so a careless spelling could never fail however much a run
+    # left behind.
+    parts = Path(layout.OUTPUT_DIRNAME).parts
+    stray = ROOT.joinpath(*parts) if len(parts) > 1 else None
+    assert stray is not None, "the artifact root is not a directory path; this check is meaningless"
+    check_no_stray_root(layout)
+    # And the check must be able to fail at all: plant one, look, remove it. A
+    # predicate that is trivially true never reports the leftover it exists for.
+    stray.mkdir(parents=True)
+    try:
+        try:
+            check_no_stray_root(layout)
+        except AssertionError as exc:
+            assert str(stray) in str(exc), f"the probe reported an unrelated root: {exc}"
+        else:
+            raise AssertionError(f"a planted artifact root at {stray} was not reported")
+    finally:
+        stray.rmdir()
 
 
 def test_flasher_resolves_the_assembled_image() -> None:
@@ -246,15 +288,16 @@ def test_flasher_resolves_the_assembled_image() -> None:
 
     ``-b BOARD`` must hit the contracted path, and the board-less search must
     prefer that image over an older one under the older ``image.img`` name.
-    MUT:flasher-name-drift — restore the ``*/image.img`` glob and this goes red
-    ("-b BOARD did not reach dd: flash_sd.py looked outside the contracted
-    path": the candidate does not exist, so nothing is flashed).
+    The selector is checked on its own first, on a fixture built for it, so a
+    wrong direction is reported by the assertion that owns it rather than by
+    whatever the flasher happens to do next.
+
+    MUT:flasher-name-drift — restore the ``output/<board>/image.img`` lookup and
+    this goes red in the board-less sample ("the board-less flasher found no
+    image …"): the retired name is the only candidate left.
     MUT:flasher-oldest-wins — reverse the mtime sort (``images[0]``) and this
-    goes red: the board-less branch then dd's ``aaa-board``'s image, whose
-    name sorts before the fresh board's.
-    MUT:flasher-oldest-wins also covers the empty case: ``images[0]`` on an empty
-    list raises, so a guard that stopped guarding is not the test's only line of
-    defence.
+    goes red on the selector assertion first: ``aaa-board``'s image is older
+    but sorts first.
     """
     layout = load("aris_contract_layout_b", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -280,22 +323,23 @@ def test_flasher_resolves_the_assembled_image() -> None:
         retired.write_bytes(b"")
         _os.utime(retired, (1_900_000_000, 1_900_000_000))
 
+        # 1. The selector alone, on its own fixture: nothing downstream can
+        #    mask its direction, and no flasher run is needed to check it.
+        found = layout.find_latest_image(project)
+        assert found == fresh, \
+            (f"find_latest_image returned {found}, expected the newest contracted image {fresh} "
+             f"(newer mtime) over {older_board}'s {older} and the retired {retired}")
+
+        # 2. The flasher's board-less search, through its own code path.
+        rc, dd = run_flasher(project, [str(project)])
+        assert dd, "the board-less flasher found no image although the assembled one exists"
+        assert f"if={fresh}" in one(dd, "dd call from the board-less search"), \
+            f"the board-less flasher picked {one(dd, 'dd call')}, expected the assembled {fresh}"
+
+        # 3. `-b BOARD`, which must not consult the search at all.
         rc, dd = run_flasher(project, ["-b", BOARD, str(project)])
         assert f"if={fresh}" in one(dd, "dd call from -b BOARD"), \
             f"-b BOARD flashed {one(dd, 'dd call')}, expected if={fresh}"
-
-        rc, dd = run_flasher(project, [str(project)])
-        assert dd, "the board-less flasher found no image although the assembled one exists"
-        # Count the dd exactly once before indexing it: an assertion that is
-        # made trivially true must not be the only thing standing between the
-        # test and an empty list (the index would be reached and pass).
-        assert f"if={fresh}" in one(dd, "dd call"), \
-            (f"the board-less flasher picked {one(dd, 'dd call')}, expected the newest contracted image {fresh} "
-             f"(newer mtime) over {older_board}'s {older} and the retired {retired}")
-        # The selector on its own, not only through the flasher: reversing its
-        # sort must redden this line whether or not the flasher path is intact.
-        found = layout.find_latest_image(project)
-        assert found == fresh, f"find_latest_image returned {found}, expected the newest {fresh}"
 
 
 def run_qemu(project: Path) -> "tuple[int, list[list[str]]]":
@@ -388,36 +432,47 @@ class _UbootRun:
         self.tools = tools
 
 
-def run_uboot_entry(project: Path, argv: list[str]) -> _UbootRun:
-    """Run ``build_uboot.py`` as a script (``__main__`` scope), capturing output.
+def run_uboot_entry(env: dict) -> _UbootRun:
+    """Execute ``build_uboot.py`` as a script (``__main__`` scope).
 
-    The entry's ``__main__`` branch is what decides the output directory, so it
-    is executed the way ``python3 scripts/build_uboot.py`` does rather than
-    called as a function. ``sys``, ``argparse`` and ``sys.argv`` are deliberately
-    not patched — only the entry may consume a script's command line. Patching
-    them is what made an earlier revision of this test report "rc=0, nothing
-    happened": the module-level ``import argparse`` rebinds the name the entry
-    then reads.
+    Hermetic: the run reads ``env`` as its whole environment, and the entry's
+    board configs, prebuilt lookup and destination all come from the
+    ``ARIS_CONFIGS_ROOT`` / ``ARIS_OUTPUT_ROOT`` values inside it, so nothing
+    is read from or left in the checkout. Two earlier revisions of this helper
+    were silently wrong:
+
+    * patching ``sys.argv``/``argparse`` does not reach the entry — the module's
+      own ``import argparse`` rebinds the name afterwards, so the script parsed
+      the *test runner's* argv and returned rc=0 having done nothing;
+    * planting ``configs/board/<board>/uboot`` inside the checkout made the
+      assertion depend on a fixture the previous run may have left behind.
+
+    ``sys.argv`` is therefore the only process state touched, and it is
+    restored in ``finally``.
     """
     module = load("aris_contract_build_uboot", ROOT / "scripts" / "build_uboot.py")
     tools = FakeTools()
     out = io.StringIO()
+    saved_argv = sys.argv
+    env = dict(env)
+    extra_argv = env.pop("_argv", [])
     patches = [
-        mock.patch.object(module, "PROJECT_ROOT", project),
+        mock.patch.dict(os.environ, env, clear=True),
+        mock.patch.object(module, "PROJECT_ROOT", Path(env["ARIS_OUTPUT_ROOT"])),
+        mock.patch.object(module, "ARTIFACT_ROOT", Path(env["ARIS_OUTPUT_ROOT"])),
+        mock.patch.object(module, "CONFIGS_ROOT", Path(env["ARIS_CONFIGS_ROOT"])),
         mock.patch.object(module.build_env, "wsl_main_guard", lambda: False),
         mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]),
         mock.patch.object(module.subprocess, "run", tools),
     ]
     for patch in patches:
         patch.start()
-    code = compile(Path(module.__file__).read_text(), module.__file__, "exec")
-    saved_argv = sys.argv
-    sys.argv = ["build_uboot.py", BOARD, *argv]
-    scope = dict(module.__dict__)
-    scope["__name__"] = "__main__"
+    sys.argv = ["build_uboot.py", "contract-board", *extra_argv]
     try:
+        scope = dict(module.__dict__)
+        scope["__name__"] = "__main__"
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            exec(code, scope)
+            exec(compile(Path(module.__file__).read_text(), module.__file__, "exec"), scope)
         rc = 0
     except SystemExit as exc:
         rc = exc.code if isinstance(exc.code, int) else 1
@@ -429,65 +484,99 @@ def run_uboot_entry(project: Path, argv: list[str]) -> _UbootRun:
 
 
 def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
-    """``build_uboot.py`` run alone stages U-Boot where ``build.py`` looks.
+    """``build_uboot.py`` run as a script stages U-Boot where ``build.py`` looks.
 
-    Host branch, driven for real: prebuilt artifacts planted under
-    ``configs/board/<board>/uboot/`` are staged by the entry's own branch and
-    the directory it announces is read back.
+    Everything the run touches lives in one temporary directory: the board
+    configs (``ARIS_CONFIGS_ROOT``) holding the prebuilt artifacts, and the
+    artifact root (``ARIS_OUTPUT_ROOT``) the entry writes into. Nothing is read
+    from the checkout, so a fixture left over by an earlier run cannot change
+    the verdict.
 
-    Docker branch, dry run: the destination directory is created and the entry
-    reports where the artifacts would go, with no network clone and no
-    ``docker run``. What the container would produce is **not** executed — it
-    needs a docker daemon plus a full U-Boot toolchain (≈2 GB) and a board key
-    with a defconfig, none of which this lane has; with the dry-run switch the
-    branch can only reach the "not an U-Boot tree" exit, because
-    ``idbloader.img`` / ``u-boot.itb`` are real build outputs.
+    Two halves:
 
-    MUT:uboot-standalone-dir — point the ``__main__`` branch of
-    ``build_uboot.py`` back at ``PROJECT_ROOT / "output" / args.board`` and the
-    host half goes red: the prebuilt artifacts are never staged into the board
-    directory the assertion reads.
+    * host — the ``__main__`` branch stages both prebuilt artifacts into the
+      contracted board directory and reports that same directory;
+    * docker — the same entry with ``UBOOT_DOCKER_DRY_RUN`` set stops after
+      resolving the destination (the switch sits before the defconfig lookup),
+      so no clone and no ``docker run`` is issued and the directory exists.
+
+    What the container would produce is **not** executed: that needs a docker
+    daemon and a full U-Boot toolchain; ``idbloader.img`` / ``u-boot.itb`` are
+    genuine build outputs, so a dry run can never stage one.
+
+    MUT:uboot-standalone-dir — point the ``__main__`` branch back at
+    ``PROJECT_ROOT / "output" / args.board`` and the host half goes red: the
+    artifacts never appear in the board directory the assertion reads.
+    MUT:probe-main-unreached — ``raise SystemExit("PROBE-MAIN-REACHED")`` as the
+    first statement of ``__main__`` must surface here as rc=1 and as an empty
+    staging result; a green run would mean the entry was never executed.
+    MUT:uboot-docker-mkdir — delete the ``output_dir.mkdir`` in
+    ``build_uboot_docker`` and the dry-run half goes red: the destination then
+    exists only if something else created it.
     """
-    fixture_board_dir = ROOT / "configs" / "board" / BOARD
-    # The entry resolves PROJECT_ROOT from the module file: the fixture must sit
-    # under this checkout, and the artifacts land under the same root.
-    project = ROOT
     layout = load("aris_contract_layout_a", LAYOUT)
-    expected = layout.board_output_dir(project, BOARD)
-    if expected.exists():
-        shutil.rmtree(expected)
-    uboot_dir = fixture_board_dir / "uboot"
-    uboot_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("idbloader.img", "u-boot.itb"):
-        (uboot_dir / name).write_bytes(b"U" * 8)
-    try:
-        run = run_uboot_entry(project, [])
-        present = [name for name in ("idbloader.img", "u-boot.itb")
-                   if (expected / name).is_file()]
-        assert len(present) == 2, \
-            (f"build_uboot.py alone staged {present} into {expected}; rc={run.rc}; "
-             f"output={run.output.strip()[-300:]!r}")
-        assert str(expected) in run.output, f"the entry announced a directory other than {expected}"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        artifact_root = tmp_root / "artifact-root"
+        uboot_dir = configs / "board" / BOARD / "uboot"
+        uboot_dir.mkdir(parents=True)
+        for name in ("idbloader.img", "u-boot.itb"):
+            (uboot_dir / name).write_bytes(b"U" * 8)
+        env = {"ARIS_CONFIGS_ROOT": str(configs), "ARIS_OUTPUT_ROOT": str(artifact_root)}
+        expected = layout.board_output_dir(artifact_root, BOARD)
 
-        # Docker branch, dry run.
+        # Host half: the prebuilt branch of an executed __main__.
+        run = run_uboot_entry(dict(env))
+        assert run.rc == 0, (f"the entry failed (rc={run.rc}) with a prebuilt tree available: "
+                             f"stdout={run.output.strip()[-300:]!r}")
+        present = [name for name in ("idbloader.img", "u-boot.itb") if (expected / name).is_file()]
+        assert len(present) == 2, \
+            (f"the entry staged {present} into {expected}; rc={run.rc}; "
+             f"stdout={run.output.strip()[-300:]!r}")
+        assert str(expected) in run.output, \
+            f"the entry announced a directory other than {expected}: {run.output.strip()[-300:]!r}"
+
+        # Docker half, called directly: `build_uboot_docker` creates its own
+        # destination before anything else, and with UBOOT_DOCKER_DRY_RUN set it
+        # stops right there. Called as the only writer, so the directory can
+        # only exist because that function made it.
         shutil.rmtree(expected)
-        # The docker branch would clone into `<root>/uboot-src`, which this
-        # repository does not ignore; the dry run must not create it.
-        stray = project / "uboot-src"
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}):
-            run = run_uboot_entry(project, ["--build"])
-        assert not stray.exists(), f"the dry run created {stray}"
-        clones = [cmd for cmd in run.tools.calls if any(Path(p).name == "git" for p in cmd)]
-        dockers = [cmd for cmd in run.tools.calls if any(Path(p).name == "docker" for p in cmd)]
-        assert not clones, f"the dry run issued a network clone: {clones}"
-        assert not dockers, f"the dry run reached docker: {dockers}"
-        assert expected.is_dir(), (f"the --build branch did not resolve {expected}; "
-                                   f"output={run.output.strip()[-300:]!r}")
-    finally:
-        shutil.rmtree(fixture_board_dir, ignore_errors=True)
-        shutil.rmtree(expected, ignore_errors=True)
-        # Leave no artifact root behind either: the fixture is not a build.
-        shutil.rmtree(project / layout.OUTPUT_DIRNAME, ignore_errors=True)
+        tools = FakeTools()
+        module = load("aris_contract_build_uboot_docker", ROOT / "scripts" / "build_uboot.py")
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=True), \
+             mock.patch.object(module, "ARTIFACT_ROOT", artifact_root), \
+             mock.patch.object(module, "PROJECT_ROOT", artifact_root), \
+             mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]), \
+             mock.patch.object(module.subprocess, "run", tools):
+            result = module.build_uboot_docker(BOARD, expected)
+        assert result is None, f"the dry run returned {result!r} instead of stopping"
+        network = [cmd for cmd in tools.calls
+                   if any(Path(part).name == "git" for part in cmd)
+                   or any(Path(part).name == "docker" for part in cmd)]
+        assert not network, f"the dry run touched the network or docker: {network}"
+        assert expected.is_dir(), f"build_uboot_docker did not create its destination {expected}"
+
+
+def test_exactly_one_rejects_empty_and_multiple() -> None:
+    """``exactly_one`` fails on an empty collection and on two elements.
+
+    Its call sites only ever see a single element when the code under test is
+    correct, so a weakened count check would pass them all. This test pins the
+    check itself.
+
+    MUT:one-weakened — drop the count check in ``one`` (or in ``exactly_one``)
+    and the two-element case below stops raising, which this test reports.
+    """
+    for empty, what in (([], "empty"), ([1, 2], "two elements")):
+        try:
+            got = exactly_one(empty, what)
+        except AssertionError as exc:
+            assert "expected exactly one" in str(exc) or "got" in str(exc), \
+                f"exactly_one({empty!r}) raised an unexpected message: {exc}"
+        else:
+            raise AssertionError(f"exactly_one({empty!r}) returned {got!r} instead of failing")
+    assert exactly_one(["only"], "single") == "only"
 
 
 def workflow_artifact_path() -> str:
@@ -523,6 +612,7 @@ def main() -> int:
         test_qemu_boots_the_assembled_image,
         test_browser_stages_into_the_assembled_rootfs,
         test_uboot_standalone_entry_writes_into_the_board_dir,
+        test_exactly_one_rejects_empty_and_multiple,
         test_contract_run_leaves_no_artifacts,
     ):
         test()

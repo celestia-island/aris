@@ -31,8 +31,11 @@ The resulting binary + its runtime libraries are placed in
 ``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` — the staging
 directory ``scripts/build.py`` assembles its rootfs in. ``scripts/build_image.py``
 reads the same directory (owned by ``scripts/utils/build_layout.py``) and writes
-``target/output/<board>/sdcard.img``, pads every partition to the fixed sizes
-below and drops whatever does not fit into the partition with a ``WARN``.
+``target/output/<board>/sdcard.img``. Its partitions are fixed sizes
+(``scripts/build_image.py``, ``BOOT_SIZE_SEC`` / ``ROOTFS_SIZE_SEC`` /
+``DATA_SIZE_SEC``): ``mkfs.ext4 -d`` silently skips files that do not fit, and
+``create_ext4_image`` keeps only the return code, so the tool's warning never
+reaches the log — an oversized rootfs loses files and the build still succeeds.
 
 Usage::
 
