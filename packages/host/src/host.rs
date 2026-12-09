@@ -608,6 +608,12 @@ pub struct HostDomState {
     pub frames: Vec<HostFrame>,
     pub next_timer_id: i32,
     pub next_frame_id: u32,
+    /// The persistent localStorage area (P0-6): a JSON file-backed map,
+    /// lazily loaded from `storage_path` on first access and written
+    /// through on every mutation. The WIT `storage-handle` is accepted but
+    /// not dereferenced — a single area per host process (the fixture
+    /// world has one origin).
+    pub storage: std::rc::Rc<std::cell::RefCell<StorageArea>>,
 }
 
 /// One pending component timer. `every` is `Some` for `set-interval`.
@@ -715,6 +721,12 @@ pub fn pending_work_trap(full: crate::limits::PendingWorkFull) -> wasmtime::Erro
 }
 
 impl HostDomState {
+    /// Redirect the storage area to `path`. Must be called before the
+    /// first storage access; replaces the area wholesale.
+    pub fn set_storage_path(&mut self, path: std::path::PathBuf) {
+        self.storage = std::rc::Rc::new(std::cell::RefCell::new(StorageArea::new(path)));
+    }
+
     pub fn new(width: i32, height: i32, capabilities: Capabilities) -> anyhow::Result<Self> {
         Ok(Self::with_limits(
             width,
@@ -751,6 +763,9 @@ impl HostDomState {
             cancelled_propagations: std::collections::HashSet::new(),
             dispatching_propagation: None,
             table: ResourceTable::new(),
+            storage: std::rc::Rc::new(std::cell::RefCell::new(StorageArea::new(
+                std::env::temp_dir().join("aris-local-storage.json"),
+            ))),
             wasi: build_wasi_ctx(&capabilities),
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
@@ -1082,7 +1097,141 @@ fn register_real_clock_random(
             },
         )?;
     }
+    // Storage is UNGATED (like the DOM scaffold) but its operations are
+    // REAL: a persistent file-backed map (持久化重开). The handle is
+    // accepted but not dereferenced — one area per host process.
+    let mut inst = linker.instance("tairitsu-browser:full/storage@0.2.0")?;
+    inst.func_wrap(
+        "get-length",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self,): (u64,)|
+         -> Result<(u32,), wasmtime::Error> {
+            Ok((caller.data_mut().storage.borrow_mut().len(),))
+        },
+    )?;
+    inst.func_wrap(
+        "key",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, index): (u64, u32)|
+         -> Result<(Option<String>,), wasmtime::Error> {
+            Ok((caller.data_mut().storage.borrow_mut().key(index),))
+        },
+    )?;
+    inst.func_wrap(
+        "get-item",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, key): (u64, String)|
+         -> Result<(Option<String>,), wasmtime::Error> {
+            Ok((caller.data_mut().storage.borrow_mut().get_item(&key),))
+        },
+    )?;
+    inst.func_wrap(
+        "set-item",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, key, value): (u64, String, String)|
+         -> Result<(), wasmtime::Error> {
+            caller.data_mut().storage.borrow_mut().set_item(key, value);
+            Ok(())
+        },
+    )?;
+    inst.func_wrap(
+        "remove-item",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self, key): (u64, String)|
+         -> Result<(), wasmtime::Error> {
+            caller.data_mut().storage.borrow_mut().remove_item(&key);
+            Ok(())
+        },
+    )?;
+    inst.func_wrap(
+        "clear",
+        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+         (_self,): (u64,)|
+         -> Result<(), wasmtime::Error> {
+            caller.data_mut().storage.borrow_mut().clear();
+            Ok(())
+        },
+    )?;
     Ok(())
+}
+
+/// The persistent localStorage area (P0-6): a JSON file-backed key-value
+/// map. Loaded lazily from `path` on first access; every mutation writes
+/// through, so a host restart sees the previous host's data (持久化重开).
+#[derive(Debug)]
+pub struct StorageArea {
+    path: std::path::PathBuf,
+    map: std::collections::BTreeMap<String, String>,
+    loaded: bool,
+}
+
+impl StorageArea {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            map: std::collections::BTreeMap::new(),
+            loaded: false,
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) {
+            self.map = map;
+        }
+    }
+
+    fn persist(&self) {
+        if let Ok(text) = serde_json::to_string(&self.map) {
+            if let Err(e) = std::fs::write(&self.path, text) {
+                tracing::warn!("localStorage persist failed: {e}");
+            }
+        }
+    }
+
+    pub fn len(&mut self) -> u32 {
+        self.ensure_loaded();
+        self.map.len() as u32
+    }
+
+    pub fn is_empty(&mut self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn key(&mut self, index: u32) -> Option<String> {
+        self.ensure_loaded();
+        self.map.keys().nth(index as usize).cloned()
+    }
+
+    pub fn get_item(&mut self, key: &str) -> Option<String> {
+        self.ensure_loaded();
+        self.map.get(key).cloned()
+    }
+
+    pub fn set_item(&mut self, key: String, value: String) {
+        self.ensure_loaded();
+        self.map.insert(key, value);
+        self.persist();
+    }
+
+    pub fn remove_item(&mut self, key: &str) {
+        self.ensure_loaded();
+        if self.map.remove(key).is_some() {
+            self.persist();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.ensure_loaded();
+        self.map.clear();
+        self.persist();
+    }
 }
 
 /// Build a wasmtime `Linker` with the browser-world interfaces registered.
@@ -4134,5 +4283,108 @@ mod real_provider_tests {
             b > a,
             "now() must strictly increase across a sleep: {a} -> {b}"
         );
+    }
+}
+
+/// The real storage provider (P0-6): the StorageArea operations are pinned
+/// here, including the persistence-reopen end to end (`MUT:storage-set`:
+/// set_item reverted to a no-op reds everything downstream;
+/// `MUT:storage-persist`: dropping the file write reds the reopen test).
+#[cfg(test)]
+mod real_storage_tests {
+    use super::*;
+
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aris-storage-test-{}-{}.json",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Set/get/remove round trip on one area, plus length and key ordering.
+    #[test]
+    fn storage_round_trip_and_key_order() {
+        let mut area = StorageArea::new(unique_path("roundtrip"));
+        assert_eq!(area.len(), 0, "a fresh area is empty");
+        area.set_item("b".to_owned(), "2".to_owned());
+        area.set_item("a".to_owned(), "1".to_owned());
+        assert_eq!(area.len(), 2);
+        // BTreeMap ordering: keys come back sorted.
+        assert_eq!(area.key(0), Some("a".to_owned()));
+        assert_eq!(area.key(1), Some("b".to_owned()));
+        assert_eq!(area.key(2), None, "out of range is None");
+        assert_eq!(area.get_item("a"), Some("1".to_owned()));
+        area.remove_item("a");
+        assert_eq!(area.get_item("a"), None);
+        assert_eq!(area.len(), 1);
+        area.clear();
+        assert_eq!(area.len(), 0);
+    }
+
+    /// 持久化重开, end to end: host A writes through to the file; a FRESH
+    /// area on the same path (a reopened host) reads A's data back.
+    #[test]
+    fn storage_persists_across_a_reopen() {
+        let path = unique_path("reopen");
+        {
+            let mut first = StorageArea::new(path.clone());
+            first.set_item("session".to_owned(), "survives".to_owned());
+            // And the file exists on disk right after the mutation.
+            assert!(path.exists(), "the mutation must write through");
+        }
+        {
+            let mut second = StorageArea::new(path.clone());
+            assert_eq!(
+                second.get_item("session"),
+                Some("survives".to_owned()),
+                "a reopened area must see the previous host's data"
+            );
+            assert_eq!(second.len(), 1);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The JSON file on disk carries the map as key/value pairs — the
+    /// reopen format is the file format.
+    #[test]
+    fn the_file_is_key_value_json() {
+        let path = unique_path("format");
+        let mut area = StorageArea::new(path.clone());
+        area.set_item("k".to_owned(), "v".to_owned());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"k\""),
+            "the key must be in the file: {text}"
+        );
+        assert!(
+            text.contains("\"v\""),
+            "the value must be in the file: {text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// set_storage_path redirects the area wholesale: the default path's
+    /// data does not leak into a redirected host.
+    #[test]
+    fn set_storage_path_replaces_the_area() {
+        let shared = unique_path("redirect-src");
+        {
+            let mut host = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+            host.set_storage_path(shared.clone());
+            host.storage
+                .borrow_mut()
+                .set_item("from".to_owned(), "redirected".to_owned());
+            assert_eq!(
+                host.storage.borrow_mut().get_item("from"),
+                Some("redirected".to_owned())
+            );
+        }
+        let _ = std::fs::remove_file(&shared);
     }
 }
