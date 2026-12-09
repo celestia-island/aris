@@ -18,10 +18,17 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 
-#: Build artifacts that must not survive a test run of this repository. A
-#: leftover `target/output/board/sdcard.img` is what the board-less
-#: `scripts/flash_sd.py` search would pick up as a real build.
-ARTIFACT_RESIDUE = ("target/output",)
+#: Paths that must not survive a test run of this repository.
+#:
+#: * `target/output` — a leftover `target/output/<board>/sdcard.img` is what
+#:   the board-less `scripts/flash_sd.py` search would pick up as a real build.
+#: * `uboot-src` — the mainline U-Boot checkout `scripts/build_uboot.py` clones
+#:   (~2 GB, and not ignored by `.gitignore`, so it also shows up as untracked).
+#:
+#: `output/` is deliberately **not** listed: it is the legitimate destination of
+#: `just build-installer-image` (`output/installer.img`), so listing it would
+#: report a false positive after any real build.
+ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
 
 def artifact_residue(root=None):

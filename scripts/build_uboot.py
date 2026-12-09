@@ -56,18 +56,23 @@ def find_prebuilt(board: str, configs_root: Path | None = None) -> dict[str, Pat
     return None
 
 
+#: Boards U-Boot can be built for from source. Kept at module level so a test
+#: can add a fixture board without patching a function.
+UBOOT_BOARD_CFG = {
+    "nanopi-r3s": {
+        "defconfig": "nanopi-r3s-rk3566_defconfig",
+        "arch": "arm64",
+    },
+}
+
+
 def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
     """Build U-Boot from mainline source inside a Docker container.
 
     Uses the official U-Boot defconfig for the board. Produces
     idbloader.img and u-boot.itb.
     """
-    board_cfg = {
-        "nanopi-r3s": {
-            "defconfig": "nanopi-r3s-rk3566_defconfig",
-            "arch": "arm64",
-        },
-    }
+    board_cfg = UBOOT_BOARD_CFG
 
     # `__main__` below is the only direct caller and it creates the directory;
     # build.py reaches this code through a subprocess and reads the artifacts
@@ -203,10 +208,24 @@ if __name__ == "__main__":
     # u-boot.itb in the directory it built, so a child that wrote anywhere else
     # would silently produce a loader-less image. Anything the child resolves
     # for itself is only the default for a standalone run.
-    out = Path(args.output_dir) if args.output_dir else build_layout.board_output_dir(PROJECT_ROOT, args.board)
+    #
+    # `None` means "not given, resolve it"; an empty string is a caller bug and
+    # exits rather than falling back — a fallback would put artifacts in the
+    # checkout's (gitignored) target/output, where `git status` still looks
+    # clean and nobody notices the build went somewhere else.
+    if args.output_dir is not None and not args.output_dir.strip():
+        print("build_uboot: --output-dir was given but is empty", file=sys.stderr)
+        sys.exit(2)
+    if args.configs_dir is not None and not args.configs_dir.strip():
+        print("build_uboot: --configs-dir was given but is empty", file=sys.stderr)
+        sys.exit(2)
+
+    out = Path(args.output_dir) if args.output_dir is not None else None
+    if out is None:
+        out = build_layout.board_output_dir(PROJECT_ROOT, args.board)
     out.mkdir(parents=True, exist_ok=True)
     result = obtain_uboot(args.board, out, force_build=args.build,
-                          configs_root=Path(args.configs_dir) if args.configs_dir else None)
+                          configs_root=Path(args.configs_dir) if args.configs_dir is not None else None)
     if result:
         print("\nU-Boot artifacts:")
         for name, path in result.items():

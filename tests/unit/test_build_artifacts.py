@@ -44,11 +44,17 @@ MUT:browser-dir-drift — point ``build_browser.py`` back at
 Hygiene (not a contract): see test_contract_run_leaves_no_artifacts;
     the verdict is enforced by tests/run_all.py's post-condition, self-tested
     by `python3 tests/run_all.py --selftest`.
-MUT:guard-trivialised — replace any ``len(...) == n`` guard ahead of an index
-    with ``assert True or …`` and the index behind it reads an empty list and
+MUT:guard-trivialised — replace a ``len(...) == n`` guard ahead of an index
+    with ``assert True or …`` and the access behind it reaches an empty list and
     raises; the test reddens instead of passing on the weakened guard. Every
-    such access goes through ``one()``, so a guard cannot be the only line of
-    defence (measured on the qemu, dd and card-image guards).
+    recorded-argv access goes through ``exactly_one``, and the two counting
+    guards (card truncate, ``-drive file=``) are their own assertions.
+MUT:empty-arg-fallback — treat an empty ``--output-dir`` as "not given" and
+    test_entry_rejects_an_empty_output_dir goes red: the entry exits 0 and
+    stages into the fallback directory.
+MUT:uboot-docker-mkdir — delete the ``output_dir.mkdir`` inside
+    build_uboot_docker and test_docker_branch_creates_its_own_destination goes
+    red (the directory is never created).
 MUT:uboot-standalone-dir — ignore ``--output-dir`` in build_uboot.py's
     ``__main__`` and test_uboot_standalone_entry_writes_into_the_board_dir goes
     red.
@@ -123,25 +129,17 @@ class FakeTools:
         return [cmd for cmd in self.calls if predicate([Path(part).name for part in cmd])]
 
 
-def one(collected, what):
-    """The single element of a recorded collection, or a loud failure.
-
-    ``exactly_one`` is used by every consumer of a recorded subprocess argv
-    instead of ``collected[0]``, and is itself tested by
-    test_exactly_one_rejects_empty_and_multiple: a guard that is weakened
-    upstream fails here with a message rather than reaching an index that
-    happens to be safe.
-
-    MUT:one-weakened — drop the count check here (``if not collected: raise``)
-    and test_exactly_one_rejects_empty_and_multiple goes red on the
-    two-element case; the call sites still pass, which is exactly why the
-    helper needs its own test.
-    """
-    return exactly_one(collected, what)
-
-
 def exactly_one(collected, what):
-    """``collected[0]`` after proving there is exactly one element."""
+    """``collected[0]`` after proving there is exactly one element.
+
+    Every recorded-argv access below goes through this; test_exactly_one_
+    rejects_empty_and_multiple pins the count check itself, because the call
+    sites only ever see one element when the code under test is right.
+
+    MUT:one-weakened — drop the count check (``if not collected: raise``) and
+    test_exactly_one_rejects_empty_and_multiple goes red on the two-element
+    case while every call site still passes.
+    """
     assert len(collected) == 1, f"expected exactly one {what}, got {len(collected)}: {collected}"
     return collected[0]
 
@@ -198,7 +196,7 @@ def test_builder_stages_where_the_assembler_reads() -> None:
         rc, tools = run_builder(project)
         assert rc == 0, f"build.py exited {rc} with its compile steps stubbed out"
         asm = [cmd for cmd in tools.calls if any(Path(part).name == "build_image.py" for part in cmd)]
-        call = one(asm, "assembler invocation by build.py")
+        call = exactly_one(asm, "assembler invocation by build.py")
         assert call[-1] == BOARD, f"the assembler was called as {call!r}, expected the board as its last argument"
         # The builder already made the board directory it reports.
         assert board_dir.is_dir(), \
@@ -212,10 +210,12 @@ def test_builder_stages_where_the_assembler_reads() -> None:
         assert image.is_file(), f"build_image.py wrote nothing at the contracted path {image}"
         staged = [cmd for cmd in tools.calls if Path(cmd[0]).name == "truncate"]
         # Partition files and the card image are all truncate'd; the card is
-        # the one at the contracted path.
+        # the one at the contracted path. Two truncates of the same path would
+        # mean the assembly ran twice into one file.
         assert len(staged) > 1, f"the assembler truncated {len(staged)} file(s): {staged}"
         card = [cmd for cmd in staged if cmd[-1] == str(image)]
-        assert len(card) == 1, f"the card image was truncated {len(card)} times at {image} of {len(staged)} truncates"
+        assert exactly_one(card, f"truncate of the card image at {image}")[-1] == str(image), \
+            f"the card image was truncated {len(card)} times at {image} of {len(staged)} truncates"
 
 
 def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]":
@@ -304,13 +304,13 @@ def test_flasher_resolves_the_assembled_image() -> None:
         # 2. The flasher's board-less search, through its own code path.
         rc, dd = run_flasher(project, [str(project)])
         assert dd, "the board-less flasher found no image although the assembled one exists"
-        assert f"if={fresh}" in one(dd, "dd call from the board-less search"), \
-            f"the board-less flasher picked {one(dd, 'dd call')}, expected the assembled {fresh}"
+        assert f"if={fresh}" in exactly_one(dd, "dd call from the board-less search"), \
+            f"the board-less flasher picked {exactly_one(dd, 'dd call')}, expected the assembled {fresh}"
 
         # 3. `-b BOARD`, which must not consult the search at all.
         rc, dd = run_flasher(project, ["-b", BOARD, str(project)])
-        assert f"if={fresh}" in one(dd, "dd call from -b BOARD"), \
-            f"-b BOARD flashed {one(dd, 'dd call')}, expected if={fresh}"
+        assert f"if={fresh}" in exactly_one(dd, "dd call from -b BOARD"), \
+            f"-b BOARD flashed {exactly_one(dd, 'dd call')}, expected if={fresh}"
 
 
 def run_qemu(project: Path) -> "tuple[int, list[list[str]]]":
@@ -352,10 +352,12 @@ def test_qemu_boots_the_assembled_image() -> None:
         project = Path(tmp)
         rc, calls = run_qemu(project)
         qemu = [cmd for cmd in calls if any(Path(part).name == "qemu-system-aarch64" for part in cmd)]
-        assert qemu, f"qemu_test.py never reached QEMU (rc={rc}); it resolved {layout.image_path(project, BOARD)}"
-        argv = one(qemu, f"QEMU invocation (rc={rc})")
+        argv = exactly_one(qemu, f"QEMU invocation (rc={rc})")
         drives = [part for part in argv if part.startswith("file=")]
-        booted = one(drives, f"-drive file= entry in {argv}").split(",")[0][len("file="):]
+        # Two -drive file= entries would mean QEMU was handed two disks with
+        # no indication which one the board boots from.
+        assert len(drives) == 1, f"the QEMU argv carries {len(drives)} -drive file= entries: {argv}"
+        booted = exactly_one(drives, f"-drive file= entry in {argv}").split(",")[0][len("file="):]
         assert booted == str(layout.image_path(project, BOARD)), \
             f"qemu_test.py boots {booted}, the assembler writes {layout.image_path(project, BOARD)}"
 
@@ -483,7 +485,7 @@ def test_build_forwards_the_uboot_dir_to_the_child() -> None:
 
         calls = [cmd for cmd in tools.calls
                  if any(Path(part).name == "build_uboot.py" for part in cmd)]
-        child = one(calls, "build_uboot.py invocation by build.py")
+        child = exactly_one(calls, "build_uboot.py invocation by build.py")
         assert "--output-dir" in child, f"build.py did not forward a directory: {child}"
         forwarded = child[child.index("--output-dir") + 1]
         assert forwarded == str(expected), \
@@ -509,6 +511,67 @@ def test_exactly_one_rejects_empty_and_multiple() -> None:
         else:
             raise AssertionError(f"exactly_one({empty!r}) returned {got!r} instead of failing")
     assert exactly_one(["only"], "single") == "only"
+
+
+def test_entry_rejects_an_empty_output_dir() -> None:
+    """``--output-dir ""`` exits instead of falling back to the checkout.
+
+    An explicit but empty value is a caller bug. Falling back would write into
+    the checkout's gitignored ``target/output`` where ``git status`` still looks
+    clean — the silent drift this PR exists to remove.
+
+    MUT:empty-arg-fallback — restore ``if args.output_dir:`` instead of
+    ``is not None`` and this goes red: the entry exits 0 and stages into the
+    fallback directory.
+    """
+    layout = load("aris_contract_layout_a", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        uboot_dir = configs / "board" / BOARD / "uboot"
+        uboot_dir.mkdir(parents=True)
+        for name in ("idbloader.img", "u-boot.itb"):
+            (uboot_dir / name).write_bytes(b"X")
+        fallback = ROOT / layout.OUTPUT_DIRNAME / BOARD
+        existed = fallback.exists()
+        done = run_entry(["build_uboot.py", "--output-dir", "", "--configs-dir", str(configs)], BOARD)
+        assert done.returncode != 0, (f"an empty --output-dir exited 0: stdout={done.stdout.strip()[-200:]!r}")
+        assert "--output-dir" in (done.stdout + done.stderr), \
+            f"the refusal does not name the argument: {done.stdout + done.stderr}"
+        assert fallback.exists() == existed, \
+            f"the entry wrote the fallback directory {fallback} although the argument was empty"
+        for name in ("idbloader.img", "u-boot.itb"):
+            assert not (fallback / name).exists(), f"the entry staged {name} into the fallback directory"
+
+
+def test_docker_branch_creates_its_own_destination() -> None:
+    """``build_uboot_docker`` makes the destination before it does anything else.
+
+    Called directly with a path that does not exist and the dry-run switch set:
+    the directory must be there afterwards, and nothing may reach git or docker.
+    The entry's own `mkdir` is not involved, so this is the only exercise of the
+    inner one.
+
+    MUT:uboot-docker-mkdir — delete the ``output_dir.mkdir`` inside
+    ``build_uboot_docker`` and this goes red.
+    """
+    module = load("aris_contract_build_uboot_docker", ROOT / "scripts" / "build_uboot.py")
+    tools = FakeTools()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        target = tmp_root / "artifacts" / BOARD
+        assert not target.exists()
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=True), \
+             mock.patch.dict(module.UBOOT_BOARD_CFG, {BOARD: {"defconfig": "fixture", "arch": "arm64"}}), \
+             mock.patch.object(module, "PROJECT_ROOT", tmp_root), \
+             mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]), \
+             mock.patch.object(module.subprocess, "run", tools):
+            result = module.build_uboot_docker(BOARD, target)
+        assert result is None, f"the dry run returned {result!r} instead of stopping"
+        assert target.is_dir(), f"build_uboot_docker did not create {target}"
+        network = [cmd for cmd in tools.calls
+                   if any(Path(part).name in ("git", "docker") for part in cmd)]
+        assert not network, f"the dry run touched the network or docker: {network}"
 
 
 def workflow_artifact_path() -> str:
@@ -547,6 +610,8 @@ def main() -> int:
         test_build_forwards_the_uboot_dir_to_the_child,
         test_exactly_one_rejects_empty_and_multiple,
         test_contract_run_leaves_no_artifacts,
+        test_entry_rejects_an_empty_output_dir,
+        test_docker_branch_creates_its_own_destination,
     ):
         test()
         print(f"ok  {test.__name__}")
