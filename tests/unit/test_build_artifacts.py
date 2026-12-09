@@ -41,6 +41,9 @@ MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
 MUT:browser-dir-drift — point ``build_browser.py`` back at
     ``PROJECT_ROOT / "output" / board`` and
     test_browser_stages_into_the_assembled_rootfs goes red.
+MUT:uboot-fixture-left-behind — delete the artifact-root clean-up at the end of
+    test_uboot_standalone_entry_writes_into_the_board_dir and
+    test_contract_run_leaves_no_artifacts goes red.
 MUT:guard-trivialised — replace any ``len(...) == n`` guard ahead of an index
     with ``assert True or …`` and the index behind it reads an empty list and
     raises; the test reddens instead of passing on the weakened guard. Every
@@ -221,6 +224,21 @@ def run_flasher(project: Path, args: list[str]) -> "tuple[int, list[list[str]]]"
             pass
     dd = [cmd for cmd in tools.calls if cmd and cmd[0] == "sudo" and cmd[1] == "dd"]
     return (0 if dd else 1), dd
+
+
+def test_contract_run_leaves_no_artifacts() -> None:
+    """Running the suite creates nothing under the artifact root.
+
+    Every test works on a throwaway root or on a fixture it deletes; a refused
+    artifact left behind would look like a build output on the next `df`/`git
+    status` and would be flashed by the board-less `flash_sd.py` search.
+
+    MUT:uboot-fixture-left-behind — drop the artifact-root clean-up at the end
+    of test_uboot_standalone_entry_writes_into_the_board_dir and this goes red.
+    """
+    layout = load("aris_contract_layout_b", LAYOUT)
+    stray = ROOT / layout.OUTPUT_DIRNAME
+    assert not stray.exists(), f"the contract suite left {stray} behind"
 
 
 def test_flasher_resolves_the_assembled_image() -> None:
@@ -468,6 +486,8 @@ def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
     finally:
         shutil.rmtree(fixture_board_dir, ignore_errors=True)
         shutil.rmtree(expected, ignore_errors=True)
+        # Leave no artifact root behind either: the fixture is not a build.
+        shutil.rmtree(project / layout.OUTPUT_DIRNAME, ignore_errors=True)
 
 
 def workflow_artifact_path() -> str:
@@ -503,6 +523,7 @@ def main() -> int:
         test_qemu_boots_the_assembled_image,
         test_browser_stages_into_the_assembled_rootfs,
         test_uboot_standalone_entry_writes_into_the_board_dir,
+        test_contract_run_leaves_no_artifacts,
     ):
         test()
         print(f"ok  {test.__name__}")
