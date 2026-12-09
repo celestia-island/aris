@@ -5169,6 +5169,7 @@ mod resource_store_tests {
             other => panic!("expected DigestMismatch, got {other:?}"),
         }
         assert!(store.is_empty(), "the good half must not stay resident");
+        assert_eq!(store.bytes_loaded(), 0, "no bytes from a failed load");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

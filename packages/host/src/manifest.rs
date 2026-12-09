@@ -125,6 +125,9 @@ impl AppManifest {
                         "resources[{i}] (`{name}`) sha256 must be 64 hex characters, got {sha256}"
                     ));
                 }
+                if resources.iter().any(|r: &ResourceDecl| r.name == name) {
+                    return Err(format!("duplicate resource name `{name}` (entry {i})"));
+                }
                 resources.push(ResourceDecl {
                     name,
                     source,
@@ -289,6 +292,21 @@ capabilities = ["fetch", "clock", "random"]
         assert!(
             err.contains("64 hex characters"),
             "must name the shape: {err}"
+        );
+    }
+
+    /// P0-7 negative control: a DUPLICATE resource name is refused naming
+    /// it (`MUT:duplicate-name`: the refusal dropped, so two entries
+    /// silently collapse into one).
+    #[test]
+    fn a_duplicate_resource_name_is_refused() {
+        let err = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n\n[[resources]]\nname = \"font\"\nsource = \"a.ttf\"\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\n[[resources]]\nname = \"font\"\nsource = \"b.ttf\"\nsha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("duplicate resource name `font`"),
+            "must name the duplicate: {err}"
         );
     }
 
