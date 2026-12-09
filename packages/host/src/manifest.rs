@@ -28,6 +28,19 @@ pub struct AppManifest {
     /// Execution bounds: the defaults, overridden key by key by an optional
     /// `[limits]` table.
     pub limits: crate::limits::Limits,
+    /// Declared resources (P0-7): name → (source, sha256). An empty list
+    /// means the app loads no resources.
+    pub resources: Vec<ResourceDecl>,
+}
+
+/// One declared resource (P0-7): a name, its source path (relative to the
+/// manifest), and its SHA-256 digest. The digest is REQUIRED — a resource
+/// without one cannot be verified after load, so the manifest refuses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceDecl {
+    pub name: String,
+    pub source: String,
+    pub sha256: String,
 }
 
 /// Capability names this host understands.
@@ -80,6 +93,45 @@ impl AppManifest {
         // leaves all of them. An unknown key is refused by name; a
         // non-table `limits` is refused with the shape it wanted.
         let limits = crate::limits::Limits::from_manifest(&value)?.unwrap_or_default();
+        // P0-7: the optional [[resources]] array. Each entry needs name,
+        // source and sha256 — a missing field is refused naming the entry,
+        // and the digest must be 64 hex characters (a SHA-256 hex encoding).
+        let mut resources = Vec::new();
+        if let Some(res_value) = value.get("resources") {
+            let entries = res_value
+                .as_array()
+                .ok_or_else(|| "`resources` must be an array of tables".to_string())?;
+            for (i, entry) in entries.iter().enumerate() {
+                let table = entry
+                    .as_table()
+                    .ok_or_else(|| format!("resources[{i}] must be a table"))?;
+                let name = table
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("resources[{i}] is missing `name`"))?
+                    .to_string();
+                let source = table
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("resources[{i}] is missing `source`"))?
+                    .to_string();
+                let sha256 = table
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("resources[{i}] is missing `sha256`"))?
+                    .to_string();
+                if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "resources[{i}] (`{name}`) sha256 must be 64 hex characters, got {sha256}"
+                    ));
+                }
+                resources.push(ResourceDecl {
+                    name,
+                    source,
+                    sha256,
+                });
+            }
+        }
         Ok(Self {
             name,
             version,
@@ -87,6 +139,7 @@ impl AppManifest {
             capabilities,
             icon,
             limits,
+            resources,
         })
     }
 
@@ -195,6 +248,55 @@ capabilities = ["fetch", "clock", "random"]
             named.contains("timeout_ms"),
             "must name the unknown key: {named}"
         );
+    }
+
+    /// P0-7: the resources table parses into declared entries with their
+    /// digests; every required field is checked by name.
+    #[test]
+    fn a_resources_table_parses_with_digests() {
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n\n[[resources]]\nname = \"font\"\nsource = \"fonts/main.ttf\"\nsha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\n[[resources]]\nname = \"cfg\"\nsource = \"cfg.json\"\nsha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.resources.len(), 2);
+        assert_eq!(m.resources[0].name, "font");
+        assert_eq!(m.resources[0].source, "fonts/main.ttf");
+        assert_eq!(m.resources[0].sha256, "a".repeat(64));
+        assert_eq!(m.resources[1].name, "cfg");
+    }
+
+    /// P0-7 negative control: a resource entry missing its digest is
+    /// refused naming the entry index.
+    #[test]
+    fn a_resource_without_a_digest_is_refused() {
+        let err = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n\n[[resources]]\nname = \"font\"\nsource = \"fonts/main.ttf\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("resources[0] is missing `sha256`"),
+            "must name the entry and field: {err}"
+        );
+    }
+
+    /// P0-7 negative control: a non-hex or wrong-length digest is refused.
+    #[test]
+    fn a_resource_with_a_bad_digest_is_refused() {
+        let err = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n\n[[resources]]\nname = \"font\"\nsource = \"f.ttf\"\nsha256 = \"not-a-digest\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("64 hex characters"),
+            "must name the shape: {err}"
+        );
+    }
+
+    /// P0-7: an absent resources table means no resources.
+    #[test]
+    fn an_absent_resources_table_means_none() {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n").unwrap();
+        assert!(m.resources.is_empty());
     }
 
     /// The `[limits]` table reaches `AppManifest::limits`; an absent table

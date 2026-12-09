@@ -238,6 +238,7 @@ dependencies = [
  "getrandom 0.4.3",
  "reqwest",
  "serde_json",
+ "sha2",
  "tairitsu-ssr",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
