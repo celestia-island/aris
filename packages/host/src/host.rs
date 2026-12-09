@@ -659,9 +659,10 @@ pub fn fetch_async_start_with_flag(
     let flag = cancelled.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // Check the flag before sending: a cancel that lands before the
-        // request starts means no result is ever produced (`MUT:async-cancel`:
-        // the pre-send check dropped, so a cancelled fetch still delivers).
+        // Both checks are load-bearing together: dropping either alone
+        // survives (a cancel landing before scheduling is caught pre-send;
+        // one landing mid-flight or after is caught post-completion) — only
+        // dropping BOTH lets a cancelled fetch deliver (`MUT:async-cancel`).
         if flag.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -4869,7 +4870,7 @@ mod fetch_provider_tests {
 
     /// Cancel before start: the worker's pre-send check sees the flag and
     /// produces nothing — against a REAL responding server, the channel
-    /// stays empty (`MUT:async-cancel`: the pre-send check dropped, so the
+    /// stays empty (`MUT:async-cancel`: BOTH checks dropped, so the
     /// cancelled fetch delivers and this test reds). The flag itself is
     /// pinned by `fetch_is_cancelled`.
     #[test]
