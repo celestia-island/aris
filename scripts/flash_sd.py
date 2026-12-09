@@ -34,14 +34,24 @@ def main() -> int:
     parser.add_argument("-b", "--board", default=None, help="Board name")
     args = parser.parse_args()
 
+    # Validate the board before touching the device: a bad name is a caller
+    # error and must be reported as such, not masked by "device not found".
+    board = None
+    if args.board is not None:
+        try:
+            board = build_layout.board_name(args.board)
+        except build_layout.InvalidBoardName as exc:
+            cf.fail(str(exc))
+            return 2
+
     device = args.device
     if not os.path.exists(device):
         cf.fail(f"Device not found: {device}")
         cf.info("  Check with: lsblk")
         return 1
 
-    if args.board:
-        image_path = build_layout.image_path(PROJECT_ROOT, args.board)
+    if board is not None:
+        image_path = build_layout.image_path(PROJECT_ROOT, board)
     else:
         image_path = find_latest_image()
 

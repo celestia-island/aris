@@ -222,7 +222,11 @@ def main() -> int:
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     args = parser.parse_args()
 
-    board = args.board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     # The artifact directory is owned by scripts/utils/build_layout.py:
     # build.py stages into it and flash_sd.py looks for the image in it.
     output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)

@@ -31,7 +31,11 @@ def main() -> int:
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     args = parser.parse_args()
 
-    board = args.board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
     image_path = build_layout.image_path(PROJECT_ROOT, board)
 

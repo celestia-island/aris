@@ -39,6 +39,7 @@ Why the image is not called ``image.img``.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 #: Board artifacts (rootfs staging tree, kernel, U-Boot blobs, image) live
@@ -48,10 +49,93 @@ OUTPUT_DIRNAME = "target/output"
 #: The one assembled, flashable image per board.
 IMAGE_NAME = "sdcard.img"
 
+#: The only board names the build chain accepts. Anything else would let a
+#: caller write outside the artifact root (``..``, an absolute path, a
+#: separator) or address a board nobody can build (empty, ``.``, leading ``-``
+#: which argparse would read as an option), so the pattern is both a safety
+#: rule and the naming convention: lowercase, digits, ``.`` ``_`` ``-``.
+BOARD_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+#: What a board name may not be, for the error message.
+_BOARD_NAME_RULES = (
+    "a board name must match ^[a-z0-9][a-z0-9._-]*$ "
+    "(lowercase letters, digits, '.', '_' and '-'; the first character is a "
+    "letter or digit)"
+)
+
+
+class InvalidBoardName(ValueError):
+    """A board name that would escape the artifact root or cannot be built."""
+
+
+class InvalidPathArgument(ValueError):
+    """A path argument that is present but empty (or blank)."""
+
+
+def board_name(board) -> str:
+    """Validate and return ``board``; the single entry point for board names.
+
+    Every script that maps a board to a directory calls this before building a
+    path, and so does the CI workflow, so the rule has one home.
+
+    MUT:board-name-escape — drop the checks here (``return board``) and
+    test_board_name_rejects_escapes goes red: ``../x`` and friends reach
+    ``board_output_dir``.
+    """
+    if board is None:
+        raise InvalidBoardName(f"a board name is required; {_BOARD_NAME_RULES}")
+    if not isinstance(board, str):
+        raise InvalidBoardName(f"board name must be a string, got {type(board).__name__}")
+    if "\0" in board:
+        raise InvalidBoardName(f"board name contains a NUL byte; {_BOARD_NAME_RULES}")
+    if board.strip() == "":
+        raise InvalidBoardName(f"board name is empty; {_BOARD_NAME_RULES}")
+    if "/" in board or "\\" in board:
+        raise InvalidBoardName(f"board name {board!r} contains a path separator; {_BOARD_NAME_RULES}")
+    if board in (".", ".."):
+        raise InvalidBoardName(f"board name {board!r} is a relative path element; {_BOARD_NAME_RULES}")
+    if board.startswith("-"):
+        raise InvalidBoardName(f"board name {board!r} starts with '-', which a CLI reads as an option; "
+                               f"{_BOARD_NAME_RULES}")
+    if not BOARD_NAME_RE.fullmatch(board):
+        raise InvalidBoardName(f"board name {board!r} is not accepted; {_BOARD_NAME_RULES}")
+    return board
+
+
+def require_path_argument(value: str | None, flag: str) -> str | None:
+    """A path argument: ``None`` when absent, otherwise non-blank.
+
+    "Present but empty" is a caller bug — falling back to a default would put
+    artifacts where nobody looks. Blank means blank for *every* Unicode
+    whitespace character, not just ASCII space.
+
+    MUT:empty-arg-fallback — treat ``""`` as absent and
+    test_entry_rejects_an_empty_output_dir goes red.
+    """
+    if value is None:
+        return None
+    if value.strip() == "":
+        raise InvalidPathArgument(f"{flag} was given but is empty")
+    return value
+
 
 def board_output_dir(project_root: Path, board: str) -> Path:
-    """Artifact directory of one board: ``<root>/target/output/<board>``."""
-    return project_root / OUTPUT_DIRNAME / board
+    """Artifact directory of one board: ``<root>/target/output/<board>``.
+
+    ``project_root`` is resolved first and the result is checked to be absolute
+    and below it: a relative root would otherwise hand a relative ``if=`` to
+    ``sudo dd``, whose working directory is ``/``.
+
+    MUT:board-output-root-relative — skip ``resolve()`` and
+    test_board_output_dir_is_absolute_below_its_root goes red for a relative
+    root.
+    """
+    name = board_name(board)
+    root = Path(project_root).resolve()
+    target = root / OUTPUT_DIRNAME / name
+    assert target.is_absolute(), f"{target} is not absolute"
+    assert root in target.parents, f"{target} is not below {root}"
+    return target
 
 
 def image_relpath(board: str) -> str:
@@ -59,7 +143,7 @@ def image_relpath(board: str) -> str:
 
     The literal the CI workflow hard-codes must equal this string.
     """
-    return f"{OUTPUT_DIRNAME}/{board}/{IMAGE_NAME}"
+    return f"{OUTPUT_DIRNAME}/{board_name(board)}/{IMAGE_NAME}"
 
 
 def image_path(project_root: Path, board: str) -> Path:
@@ -76,7 +160,7 @@ def find_latest_image(project_root: Path) -> Path | None:
     MUT:flasher-name-drift — globbing ``*/image.img`` here (or in flash_sd.py)
     turns test_flasher_resolves_the_assembled_image red.
     """
-    root = project_root / OUTPUT_DIRNAME
+    root = Path(project_root).resolve() / OUTPUT_DIRNAME
     if not root.is_dir():
         return None
     images = sorted(root.glob(f"*/{IMAGE_NAME}"), key=lambda p: p.stat().st_mtime)

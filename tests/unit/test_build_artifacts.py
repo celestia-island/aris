@@ -172,15 +172,15 @@ def run_assembler(project: Path, layout) -> "tuple[int, FakeTools]":
     return rc, tools
 
 
-def run_builder(project: Path) -> "tuple[int, FakeTools]":
+def run_builder(project: Path, fake=None, core_ok: bool = True) -> "tuple[int, FakeTools]":
     module = load("aris_contract_build", ROOT / "scripts" / "build.py")
-    tools = FakeTools()
+    tools = fake or FakeTools()
     with mock.patch.object(module, "PROJECT_ROOT", project), \
          mock.patch.object(module, "FIRMWARE_DIR", project / "firmware"), \
          mock.patch.object(module.build_env, "wsl_main_guard", lambda: False), \
          mock.patch.object(module.subprocess, "run", tools), \
          mock.patch.object(sys, "argv", ["build.py", BOARD]), \
-         mock.patch.object(module, "build_aris_core", lambda rust_target: True), \
+         mock.patch.object(module, "build_aris_core", lambda rust_target: core_ok), \
          mock.patch.object(module, "build_evernight", lambda rust_target, features: None), \
          mock.patch.object(module, "obtain_kernel", lambda board, source, arch: None):
         rc = module.main()
@@ -492,6 +492,175 @@ def test_build_forwards_the_uboot_dir_to_the_child() -> None:
             f"build.py forwarded {forwarded}, but it looks for the artifacts in {expected}"
 
 
+def test_board_name_rejects_escapes() -> None:
+    """``build_layout.board_name`` is the one gate for every board name.
+
+    Each rejected class is a way to leave the artifact root (``..``, a
+    separator, an absolute path), to address a board nobody can build (empty,
+    ``.``), or to confuse a CLI (leading ``-``).
+
+    MUT:board-name-escape — drop the checks (``return board``) and this goes
+    red on the first escape it tries.
+    """
+    layout = load("aris_contract_layout_b", LAYOUT)
+    accepted = ["nanopi-r3s", "qemu-hmi", "a", "board.v2", "b_1"]
+    rejected = {
+        None: "required",
+        "": "empty",
+        "   ": "empty",
+        ".": "relative path element",
+        "..": "relative path element",
+        "../x": "path separator",
+        "a/b": "path separator",
+        "a\\b": "path separator",
+        "/abs": "path separator",
+        "-x": "starts with",
+        "A": "not accepted",
+        "a b": "not accepted",
+        "a\0b": "NUL",
+    }
+    for board in accepted:
+        assert layout.board_name(board) == board, f"{board!r} should be accepted"
+    for board, reason in rejected.items():
+        try:
+            got = layout.board_name(board)
+        except layout.InvalidBoardName as exc:
+            assert reason in str(exc), f"{board!r} was rejected without saying {reason!r}: {exc}"
+        else:
+            raise AssertionError(f"board_name({board!r}) returned {got!r} instead of failing")
+
+
+def test_board_output_dir_is_absolute_below_its_root() -> None:
+    """A relative root is resolved, and the result never leaves it.
+
+    A relative root would reach ``sudo dd if=<relative>``, whose working
+    directory is ``/``.
+
+    MUT:board-output-root-relative — skip ``resolve()`` and this goes red for
+    a relative root.
+    """
+    layout = load("aris_contract_layout_c", LAYOUT)
+    out = layout.board_output_dir("scripts", "nanopi-r3s")
+    assert out.is_absolute(), f"{out} is not absolute"
+    assert str(out).startswith(str(Path("scripts").resolve()) + "/"), \
+        f"{out} is not below the resolved root {Path('scripts').resolve()}"
+    try:
+        layout.board_output_dir(Path("/tmp"), "../etc")
+    except layout.InvalidBoardName as exc:
+        assert "path separator" in str(exc) or "relative path element" in str(exc)
+    else:
+        raise AssertionError("board_output_dir accepted an escaping board name")
+
+
+def test_entry_points_reject_an_invalid_board() -> None:
+    """Every argparse entry exits non-zero on a board name that would escape.
+
+    Driven as subprocesses, one script at a time, so the gate is checked where
+    it is actually reached.
+
+    MUT:entry-board-gate-missing — delete the ``board_name`` call from an entry
+    and that entry's case here goes red.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        for script, extra in (
+            ("build_image.py", []),
+            ("qemu_test.py", []),
+            ("build_browser.py", []),
+            ("build.py", ["--kernel-source", "linux"]),
+            ("flash_sd.py", [str(Path(tmp) / "no-device")]),
+        ):
+            argv = [sys.executable, str(ROOT / "scripts" / script), "../escape", *extra]
+            if script == "flash_sd.py":
+                argv = [sys.executable, str(ROOT / "scripts" / script), "-b", "../escape",
+                        str(Path(tmp) / "no-device")]
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+            assert done.returncode != 0, f"{script} accepted a board name that escapes the root"
+            assert "board name" in (done.stdout + done.stderr), \
+                f"{script} did not explain the refusal: {done.stdout + done.stderr}"
+
+
+def test_build_fails_when_the_assembler_fails() -> None:
+    """``[7/7]`` propagates the assembler's exit status.
+
+    A build that cannot make the image must not report success; the whole point
+    of this PR is that a broken chain is visible.
+
+    MUT:assembler-failure-swallowed — drop the return-code check in build.py and
+    this goes red (rc becomes 0).
+    """
+    class _Failing(FakeTools):
+        def __call__(self, cmd, **kwargs):
+            result = super().__call__(cmd, **kwargs)
+            if any(Path(part).name == "build_image.py" for part in cmd):
+                return types.SimpleNamespace(returncode=3, stdout="", stderr="")
+            return result
+
+    layout = load("aris_contract_layout_d", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        rc, tools = run_builder(project, fake=_Failing())
+        assert rc != 0, "build.py returned success although the assembler exited 3"
+        assert any(Path(part).name == "build_image.py" for cmd in tools.calls for part in cmd), \
+            "the assembler was never called, so this test proves nothing"
+
+
+def test_build_fails_when_aris_core_fails() -> None:
+    """``[2/7]`` propagates aris-core's failure instead of building on nothing.
+
+    MUT:core-failure-swallowed — make ``build_aris_core`` return True
+    unconditionally and this goes red.
+    """
+    layout = load("aris_contract_layout_a", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        rc, _ = run_builder(Path(tmp), core_ok=False)
+        assert rc != 0, "build.py continued past a failed aris-core build"
+
+
+def test_prebuilt_needs_both_artifacts() -> None:
+    """A half-populated prebuilt directory is not "found".
+
+    Staging only idbloader.img produces an image with no U-Boot proper; the
+    entry must fall through (and, with no build recipe and no docker, fail).
+
+    MUT:prebuilt-partial-accepted — change the check to ``if artifacts:`` and
+    this goes red.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        uboot_dir = configs / "board" / BOARD / "uboot"
+        uboot_dir.mkdir(parents=True)
+        (uboot_dir / "idbloader.img").write_bytes(b"IDB")
+        out = layout_artifact_root(tmp_root) / BOARD
+        done = run_entry(["build_uboot.py", "--output-dir", str(out),
+                          "--configs-dir", str(configs)], BOARD)
+        assert done.returncode != 0, \
+            f"a half-populated prebuilt directory was accepted: stdout={done.stdout.strip()[-200:]!r}"
+        assert not (out / "idbloader.img").exists(), "idbloader.img was staged without u-boot.itb"
+
+
+def test_entry_exits_nonzero_without_artifacts() -> None:
+    """No artifacts to report means a non-zero exit from the entry.
+
+    MUT:entry-success-without-artifacts — replace the final ``sys.exit(1)``
+    with a pass and this goes red.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        (configs / "board" / BOARD).mkdir(parents=True)
+        out = layout_artifact_root(tmp_root) / BOARD
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
+            done = run_entry(["build_uboot.py", "--output-dir", str(out),
+                              "--configs-dir", str(configs)], BOARD)
+        assert done.returncode == 1, f"the entry exited {done.returncode} with nothing to report"
+
+
+def layout_artifact_root(root: Path) -> Path:
+    layout = load("aris_contract_layout_e", LAYOUT)
+    return root / Path(layout.OUTPUT_DIRNAME)
+
+
 def test_exactly_one_rejects_empty_and_multiple() -> None:
     """``exactly_one`` fails on an empty collection and on two elements.
 
@@ -574,6 +743,25 @@ def test_docker_branch_creates_its_own_destination() -> None:
         assert not network, f"the dry run touched the network or docker: {network}"
 
 
+def test_workflow_fails_when_the_artifact_is_missing() -> None:
+    """The upload step must fail the job when there is no image.
+
+    ``if-no-files-found: error`` is the difference between a red job and a
+    green job that shipped nothing; it sits in the same step as the ``path:``
+    the contract test already parses.
+
+    MUT:workflow-silent-missing — drop that line and this goes red.
+    """
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    uploads = [i for i, line in enumerate(lines) if "upload-artifact" in line]
+    assert uploads, f"{WORKFLOW.name} has no upload-artifact step"
+    step_end = min([i for i in range(uploads[0] + 1, len(lines))
+                    if lines[i].startswith("      - ") and i != uploads[0]] or [len(lines)])
+    step = [line.strip() for line in lines[uploads[0]:step_end]]
+    assert "if-no-files-found: error" in step, \
+        f"the artifact step does not fail on a missing file: {step}"
+
+
 def workflow_artifact_path() -> str:
     """The ``path:`` the upload step reads, exactly as written in the YAML."""
     literal = None
@@ -612,6 +800,14 @@ def main() -> int:
         test_contract_run_leaves_no_artifacts,
         test_entry_rejects_an_empty_output_dir,
         test_docker_branch_creates_its_own_destination,
+        test_workflow_fails_when_the_artifact_is_missing,
+        test_board_name_rejects_escapes,
+        test_board_output_dir_is_absolute_below_its_root,
+        test_entry_points_reject_an_invalid_board,
+        test_build_fails_when_the_assembler_fails,
+        test_build_fails_when_aris_core_fails,
+        test_prebuilt_needs_both_artifacts,
+        test_entry_exits_nonzero_without_artifacts,
     ):
         test()
         print(f"ok  {test.__name__}")

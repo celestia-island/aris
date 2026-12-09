@@ -37,8 +37,12 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).parent / "utils"))
+import build_layout  # noqa: E402  (path setup above)
+
 CONFIGS_DIR = PROJECT_ROOT / "configs"
-OUTPUT_DIR = PROJECT_ROOT / "output"
+# Board directories come from the layout module; this script only reads them.
+OUTPUT_ROOT = PROJECT_ROOT
 
 
 def find_qemu(arch: str) -> str:
@@ -147,7 +151,12 @@ def main():
         print(f"[desktop] Kiosk URL: {url}")
 
     # Find kernel
-    board_output = OUTPUT_DIR / args.board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
+    board_output = build_layout.board_output_dir(OUTPUT_ROOT, board)
     if args.kernel_source == "kei":
         # Look for kei kernel in sibling directory
         kei_root = PROJECT_ROOT.parent / "kei"

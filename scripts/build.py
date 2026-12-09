@@ -228,7 +228,11 @@ def main() -> int:
                         help="Skip evernight cross-compilation")
     args = parser.parse_args()
 
-    board = args.board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     config = load_board_config(board)
     arch = args.arch or config.get("arch", "aarch64")
     rust_target = f"{arch}-unknown-linux-musl"
@@ -301,10 +305,15 @@ def main() -> int:
     cf.blank()
     cf.step("[7/7] Assembling SD card image")
     image_script = PROJECT_ROOT / "scripts" / "build_image.py"
-    image_result = subprocess.run(  # noqa: F841  (subprocess side-effect: runs image build)
+    image_result = subprocess.run(
         [sys.executable, str(image_script), board],
         cwd=PROJECT_ROOT,
     )
+    if image_result.returncode != 0:
+        # The assembler is the step that makes the flashable file; a failure
+        # here means there is no image, so the build must not report success.
+        cf.fail(f"Image assembly failed (rc={image_result.returncode})")
+        return 1
 
     cf.blank()
     cf.ok(f"Build artifacts: {output_dir}")

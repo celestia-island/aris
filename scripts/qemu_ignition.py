@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -70,7 +71,7 @@ def get_linux_kernel() -> Path | None:
     # Check common locations for prebuilt arm64 kernel
     candidates = [
         Path("/usr/lib/qemu-system-aarch64/Image"),  # distro package
-        PROJECT_ROOT / "target" / "output" / "linux-arm64-Image",  # pre-downloaded
+        build_layout.image_path(PROJECT_ROOT, "linux-arm64").parent / "Image",  # staged by build.py
         Path("/boot/vmlinuz-arm64"),  # some systems
     ]
     for c in candidates:
@@ -90,7 +91,7 @@ def get_linux_kernel() -> Path | None:
 def get_kei_kernel() -> Path | None:
     """Get kei fork kernel binary."""
     cf.info("  Backend: kei (Asterinas ARM64 fork)")
-    kernel = KEI_ROOT / "target" / "output" / "nanopi-r3s" / "kei-kernel.bin"
+    kernel = build_layout.board_output_dir(KEI_ROOT, "nanopi-r3s") / "kei-kernel.bin"
     if not kernel.exists():
         # Check default output location
         kernel = KEI_ROOT / "target" / "aarch64-unknown-none" / "release" / "kei"

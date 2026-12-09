@@ -74,10 +74,10 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
     """
     board_cfg = UBOOT_BOARD_CFG
 
-    # `__main__` below is the only direct caller and it creates the directory;
-    # build.py reaches this code through a subprocess and reads the artifacts
-    # out of the directory it passed. This mkdir is therefore a second line of
-    # defence, not the only one that keeps the copy from failing.
+    # This function owns its destination: the entry above no longer creates one
+    # on its behalf, so a subprocess call that arrives with a path that does not
+    # exist yet still gets its artifacts. Callers: `build.py` through
+    # `__main__` (which reads the artifacts back out of this same directory).
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Dry run: stop here, before the defconfig lookup and before any network
@@ -178,6 +178,7 @@ def obtain_uboot(board: str, output_dir: Path, force_build: bool = False,
         if prebuilt:
             cf.ok(f"  Found prebuilt: {list(prebuilt.keys())}")
             result = {}
+            output_dir.mkdir(parents=True, exist_ok=True)
             for name, src in prebuilt.items():
                 dst = output_dir / name
                 shutil.copy2(src, dst)
@@ -213,19 +214,22 @@ if __name__ == "__main__":
     # exits rather than falling back — a fallback would put artifacts in the
     # checkout's (gitignored) target/output, where `git status` still looks
     # clean and nobody notices the build went somewhere else.
-    if args.output_dir is not None and not args.output_dir.strip():
-        print("build_uboot: --output-dir was given but is empty", file=sys.stderr)
-        sys.exit(2)
-    if args.configs_dir is not None and not args.configs_dir.strip():
-        print("build_uboot: --configs-dir was given but is empty", file=sys.stderr)
+    try:
+        output_arg = build_layout.require_path_argument(args.output_dir, "--output-dir")
+        configs_arg = build_layout.require_path_argument(args.configs_dir, "--configs-dir")
+    except build_layout.InvalidPathArgument as exc:
+        print(f"build_uboot: {exc}", file=sys.stderr)
         sys.exit(2)
 
-    out = Path(args.output_dir) if args.output_dir is not None else None
+    # The destination is created by whoever writes into it —
+    # build_uboot_docker creates its own before it does anything else, and the
+    # prebuilt branch gets it made in obtain_uboot. This entry keeps no copy of
+    # that step, so there is one place to keep right, not two.
+    out = Path(output_arg) if output_arg is not None else None
     if out is None:
         out = build_layout.board_output_dir(PROJECT_ROOT, args.board)
-    out.mkdir(parents=True, exist_ok=True)
     result = obtain_uboot(args.board, out, force_build=args.build,
-                          configs_root=Path(args.configs_dir) if args.configs_dir is not None else None)
+                          configs_root=Path(configs_arg) if configs_arg is not None else None)
     if result:
         print("\nU-Boot artifacts:")
         for name, path in result.items():

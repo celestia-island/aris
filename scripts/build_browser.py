@@ -306,6 +306,11 @@ def main() -> int:
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     args = parser.parse_args()
 
+    try:
+        args.board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     config = load_board_config(args.board)
     display_cfg = config.get("display", {})
     engine = display_cfg.get("engine", "none")

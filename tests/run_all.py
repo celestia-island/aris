@@ -30,23 +30,39 @@ ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 #: report a false positive after any real build.
 ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
+#: The residue set itself is pinned outside the tuple that the check reads, so
+#: dropping a member reddens the selftest instead of silently narrowing it.
+EXPECTED_ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
-def artifact_residue(root=None):
-    """Paths under ``root`` that a finished test run must not leave behind."""
+#: Number of assertions ``selftest()`` must run; a silently skipped check would
+#: otherwise print a smaller number and still exit 0 (same idea as
+#: ``EXPECTED_SELFTEST_ASSERTIONS`` in ``scripts/check_capabilities.py``).
+#: one set-equality check, two per planted path (reported, then clean),
+#: and one final clean re-check.
+#: one set-equality check, two per planted path (reported, then clean),
+#: plus the final clean-tree check.
+EXPECTED_RESIDUE_SELFTEST_ASSERTIONS = 1 + 2 * len(EXPECTED_ARTIFACT_RESIDUE) + 2
+
+#: Lanes a ``--quick`` run must execute. A lane that quietly joins the skip list
+#: would otherwise only show up as a smaller total.
+EXPECTED_QUICK_LANES = 15
+
+
+def find_residue(root=None):
+    """Paths under ``root`` present from any path in :data:`ARTIFACT_RESIDUE`."""
     root = root or ARIS_ROOT
     return [os.path.join(root, rel) for rel in ARTIFACT_RESIDUE
             if os.path.exists(os.path.join(root, rel))]
 
 
-def report_artifact_residue(root=None):
-    """Print and judge the residue; True when the tree is clean.
+def report_residue(root=None):
+    """Report the residue; True when the tree is clean.
 
-    This is a **post-condition of the runner**, deliberately outside the test
-    files: a check that proves itself from inside one body cannot be protected
-    from the same edit that weakens it, whereas a condition in the runner is
-    verified by ``--selftest`` below on a different code path.
+    This is a **post-condition of the runner**, outside the test files: a check
+    that proves itself from inside one body cannot be protected from the same
+    edit that weakens it.
     """
-    residue = artifact_residue(root)
+    residue = find_residue(root)
     for path in residue:
         print(f"  RESIDUE: {path}")
     if residue:
@@ -55,30 +71,52 @@ def report_artifact_residue(root=None):
     return True
 
 
-def selftest() -> int:
-    """Prove the residue post-condition can fail (its known-bad input)."""
+def residue_selftest() -> int:
+    """Prove :func:`report_residue` can fail — it is the inverse verdict.
+
+    It plants every path in :data:`EXPECTED_ARTIFACT_RESIDUE` (the pinned copy,
+    not the tuple the check reads, so removing a member from the check is caught
+    here) and requires each one to be reported. Clean-up then re-checks the
+    clean direction.
+    """
     import tempfile
 
     ran = 0
+    expected = EXPECTED_ARTIFACT_RESIDUE
+    if tuple(ARTIFACT_RESIDUE) != tuple(expected):
+        print(f"  [!!] residue set is {ARTIFACT_RESIDUE!r}, expected {expected!r}")
+        return 1
+    ran += 1
     with tempfile.TemporaryDirectory() as tmp:
-        planted = os.path.join(tmp, ARTIFACT_RESIDUE[0])
-        os.makedirs(planted)
-        ran += 1
-        if report_artifact_residue(tmp):
-            print("  [!!] a planted artifact root was not reported")
-            return 1
-        ran += 1
-        os.rmdir(planted)
-        if not report_artifact_residue(tmp):
-            print("  [!!] a clean tree was reported as dirty")
-            return 1
-        ran += 1
+        for rel in expected:
+            planted = os.path.join(tmp, rel)
+            os.makedirs(planted)
+            ran += 1
+            if report_residue(tmp):
+                print(f"  [!!] planted residue {rel!r} was not reported")
+                return 1
+            ran += 1
+            os.rmdir(planted)
+    ran += 1
+    if not report_residue(tmp):
+        print("  [!!] a clean tree was reported as dirty")
+        return 1
+    ran += 1
+    if ran != EXPECTED_RESIDUE_SELFTEST_ASSERTIONS:
+        print(f"SELFTEST FAIL: expected {EXPECTED_RESIDUE_SELFTEST_ASSERTIONS} "
+              f"assertions, ran {ran}")
+        return 1
     print(f"selftest ok ({ran} assertions)")
     return 0
 
 
 def run_test(name, cmd, timeout=120):
-    """Run a test and return (passed, output, duration)."""
+    """Run a test and return ``(status, duration)``.
+
+    ``status`` is ``"pass"``, ``"fail"`` or ``"skip"``. A missing command is a
+    **skip**, never a pass: python3 or cargo absent from PATH would otherwise
+    turn every lane green without anything running (#36).
+    """
     print(f"\n{'─' * 60}")
     print(f"  {name}")
     print(f"{'─' * 60}")
@@ -97,20 +135,20 @@ def run_test(name, cmd, timeout=120):
         for line in output.strip().split("\n"):
             print(f"  {line}")
 
-        return passed, duration
+        return ("pass" if passed else "fail"), duration
     except subprocess.TimeoutExpired:
         duration = time.time() - start
         print(f"  TIMEOUT after {timeout}s")
-        return False, duration
+        return "fail", duration
     except FileNotFoundError as e:
         duration = time.time() - start
         print(f"  SKIP: {e}")
-        return True, duration  # Skip = pass
+        return "skip", duration
 
 
 def main():
     if "--selftest" in sys.argv[1:]:
-        return selftest()
+        return residue_selftest()
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true", help="Skip slow tests (image build, QEMU)")
@@ -215,27 +253,39 @@ def main():
 
     # Post-condition: the run must not have left build artifacts in the tree.
     results.append(("No build artifacts left behind",
-        (report_artifact_residue(), 0.0)))
+        ("pass" if report_residue() else "fail", 0.0)))
+    if args.quick and len(results) != EXPECTED_QUICK_LANES:
+        print(f"  [!!] --quick ran {len(results)} lanes, expected {EXPECTED_QUICK_LANES}")
+        results.append(("--quick lane count",
+                        ("pass" if len(results) == EXPECTED_QUICK_LANES else "fail", 0.0)))
 
-    passed = 0
+    passed = skipped = 0
     failed = 0
-    for name, (result, duration) in results:
-        status = "PASS" if result else "FAIL"
-        if result:
+    for name, (status, duration) in results:
+        if status is True:
+            status = "pass"
+        elif status is False:
+            status = "fail"
+        label = {"pass": "PASS", "fail": "FAIL", "skip": "SKIP"}[status]
+        if status == "pass":
             passed += 1
+        elif status == "skip":
+            skipped += 1
         else:
             failed += 1
-        print(f"  [{status}] {name:<40} {duration:.1f}s")
+        print(f"  [{label}] {name:<40} {duration:.1f}s")
 
     print()
-    total = passed + failed
-    print(f"  {passed}/{total} tests passed")
+    total = passed + failed + skipped
+    print(f"  {passed}/{total} tests passed" + (f" ({skipped} skipped)" if skipped else ""))
     if failed:
         print(f"  {failed} FAILED")
         return 1
-    else:
-        print("  ALL PASSED")
+    if skipped:
+        print(f"  {skipped} SKIPPED — not counted as passes")
         return 0
+    print("  ALL PASSED")
+    return 0
 
 
 if __name__ == "__main__":
