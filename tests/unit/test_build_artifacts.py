@@ -930,13 +930,17 @@ def test_board_output_dir_rejects_an_unvalidated_board() -> None:
         for bad in ("../escape", "..", ".", "", "a/b", "/abs", "-x"):
             try:
                 got = layout.board_output_dir(tmp_root, bad)
-            except layout.InvalidBoardName:
+            except (layout.InvalidBoardName, layout.LayoutInvariantError):
                 continue
             raise AssertionError(f"board_output_dir({bad!r}) returned {got} instead of refusing")
         # A relative root is resolved, so the returned path is absolute and its
         # only parent outside the root is the filesystem itself.
         relative = os.path.relpath(tmp_root, Path.cwd())
-        out = layout.board_output_dir(relative, BOARD)
+        try:
+            out = layout.board_output_dir(relative, BOARD)
+        except layout.LayoutInvariantError as exc:
+            raise AssertionError(
+                f"a relative root {relative!r} was not resolved: {exc}") from None
         assert out.is_absolute(), f"a relative root produced the relative path {out}"
         assert out == (tmp_root / layout.OUTPUT_DIRNAME / BOARD).resolve(), \
             f"a relative root resolved to {out}, expected {(tmp_root / layout.OUTPUT_DIRNAME / BOARD)}"
