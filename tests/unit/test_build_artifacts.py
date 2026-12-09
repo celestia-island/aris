@@ -96,15 +96,13 @@ BOARD_TOKEN = "${{ inputs.board }}"
 def load(name: str, path: Path):
     """Execute one repository script from its source under a private name.
 
-    MUT:load-via-pyccache — the claim below is the one this identifier
-    restores; see the MUT block at the end of this docstring.
-    The source is read, ``compile``d and ``exec``ed — the import machinery is
-    never asked. That matters for the mutations: Python's bytecode cache is
-    keyed by ``(int(mtime), size)``, so a file edited and restored within one
-    second, or edited to the same byte length, keeps serving the **old**
-    bytecode. A private ``sys.modules`` name alone does not help — it only
-    sidesteps the module cache, not the ``__pycache__`` entry. Reading the
-    source costs nothing here and cannot be stale.
+    The source is read, ``compile``d and ``exec``ed, so the import machinery
+    stays out of it entirely. That matters for the mutations: Python's bytecode
+    cache is keyed by ``(int(mtime), size)``, so a file edited and restored
+    within one second, or edited to the same byte length, would otherwise keep
+    serving the **old** bytecode. A private ``sys.modules`` name alone is not
+    enough either — it sidesteps the module cache, not the ``__pycache__``
+    entry. Reading the source costs nothing here, and cannot be stale.
 
     The script's own directory goes on ``sys.path`` first, the way it is when
     the script runs as ``python3 <script>``: otherwise a flat ``import`` of a
@@ -678,8 +676,9 @@ def test_qemu_ignition_finds_the_staged_kernel() -> None:
     """``qemu_ignition.get_linux_kernel`` finds the file its hint line names.
 
     MUT:ignition-kernel-candidate — put the per-board spelling back and this
-    goes red (the planted file is not found); MUT:ignition-hint-text covers the
-    hint/ candidate binding below.
+    goes red (the planted file is not found).
+    MUT:ignition-hint-text — change only the hint string and the hint/candidate
+    binding at the end of this test goes red (blocked at that assertion).
 
     This is the script's first implementation test. Its former candidate was a
     per-board directory for a board called ``linux-arm64`` — a position no board
@@ -728,6 +727,12 @@ def test_qemu_ignition_finds_the_staged_kernel() -> None:
             f"get_kei_kernel returned {got!r}, expected {kei_dir / 'kei-kernel.bin'}"
 
         # ── The hint line and the candidate are one fact ──
+        # MUT:ignition-hint-text — change only the hint string in
+        # qemu_ignition.py (the candidate untouched) and the last assertion
+        # below goes red: "the hint tells the user to write
+        # output/linux-arm64-Image, but the candidate is
+        # <root>/target/output/linux-arm64-Image". Measured on bc06d9cb5 by
+        # editing the cf.info line alone.
         # This PR exists because a hint taught users to put a file where the
         # code did not look. The hint is printed when no kernel is found, so the
         # fixture leaves the staged file absent and captures the advice.
