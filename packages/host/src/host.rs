@@ -570,6 +570,155 @@ impl LifecycleState {
     }
 }
 
+// ===== Declared resources: load with digest verification, release (P0-7) ====
+// The manifest declares resources (name / source / sha256). This store loads
+// them from the app's directory, verifies each digest before handing bytes
+// out, and releases them on demand — `bytes_loaded` is the observable memory
+// figure that must fall back to zero after a release.
+
+/// A loaded resource: its name and verified bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedResource {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What went wrong loading one declared resource. Every variant names the
+/// resource — a missing or corrupt resource is never a silent skip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceError {
+    /// The source file is not there (or unreadable).
+    Missing {
+        name: String,
+        source: String,
+        reason: String,
+    },
+    /// The bytes loaded but their digest is not the declared one.
+    DigestMismatch {
+        name: String,
+        declared: String,
+        actual: String,
+    },
+}
+
+impl std::error::Error for ResourceError {}
+
+impl std::fmt::Display for ResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResourceError::Missing {
+                name,
+                source,
+                reason,
+            } => {
+                write!(f, "resource `{name}` is missing at `{source}`: {reason}")
+            }
+            ResourceError::DigestMismatch {
+                name,
+                declared,
+                actual,
+            } => write!(
+                f,
+                "resource `{name}` digest mismatch: declared {declared}, actual {actual}"
+            ),
+        }
+    }
+}
+
+/// The loaded set for one app. Loading is all-or-nothing per call: the first
+/// failure is returned and nothing stays resident.
+#[derive(Debug, Default)]
+pub struct ResourceStore {
+    loaded: std::collections::BTreeMap<String, LoadedResource>,
+}
+
+/// SHA-256 of a byte slice, lowercase hex (the manifest's digest encoding).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl ResourceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Load every declared resource from `base_dir`, verifying each digest.
+    /// The first failure (missing file, unreadable, digest mismatch) is
+    /// returned with the resource named, and the store is left EMPTY — a
+    /// half-loaded set is not handed out.
+    pub fn load_all(
+        &mut self,
+        decls: &[crate::manifest::ResourceDecl],
+        base_dir: &std::path::Path,
+    ) -> Result<(), ResourceError> {
+        self.clear();
+        let mut staged = std::collections::BTreeMap::new();
+        for decl in decls {
+            let path = base_dir.join(&decl.source);
+            let bytes = std::fs::read(&path).map_err(|e| ResourceError::Missing {
+                name: decl.name.clone(),
+                source: decl.source.clone(),
+                reason: e.to_string(),
+            })?;
+            let actual = sha256_hex(&bytes);
+            if actual != decl.sha256 {
+                return Err(ResourceError::DigestMismatch {
+                    name: decl.name.clone(),
+                    declared: decl.sha256.clone(),
+                    actual,
+                });
+            }
+            staged.insert(
+                decl.name.clone(),
+                LoadedResource {
+                    name: decl.name.clone(),
+                    bytes,
+                },
+            );
+        }
+        self.loaded = staged;
+        Ok(())
+    }
+
+    /// The loaded resource by name, if present.
+    pub fn get(&self, name: &str) -> Option<&LoadedResource> {
+        self.loaded.get(name)
+    }
+
+    /// How many resources are resident.
+    pub fn len(&self) -> usize {
+        self.loaded.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.loaded.is_empty()
+    }
+
+    /// Total resident bytes — the figure that must fall back after a release
+    /// (`MUT:release-drops-bytes`: the release dropping the map entry but not
+    /// its bytes, so the count stays high).
+    pub fn bytes_loaded(&self) -> usize {
+        self.loaded.values().map(|r| r.bytes.len()).sum()
+    }
+
+    /// Drop one resource's bytes. Returns whether it was resident.
+    pub fn release(&mut self, name: &str) -> bool {
+        self.loaded.remove(name).is_some()
+    }
+
+    /// Drop every resource (the unload path).
+    pub fn clear(&mut self) {
+        self.loaded.clear();
+    }
+}
+
 // ===== Real network provider (P0-6) =====
 // A minimal real HTTP client over reqwest: errors propagate as strings, a
 // per-request timeout bounds every call, and the async trio (start / poll /
@@ -4924,5 +5073,170 @@ mod fetch_provider_tests {
         let response = got.expect("the async fetch must deliver");
         assert_eq!(response.expect("must be ok").status, 200);
         server.join().unwrap();
+    }
+}
+
+/// The declared-resource lifecycle (P0-7): load with digest verification,
+/// a missing file and a corrupt file each named, and release / clear
+/// dropping the resident bytes (`MUT:release-drops-bytes`: the release
+/// leaving the bytes counted reds the fall-back assert).
+#[cfg(test)]
+mod resource_store_tests {
+    use super::*;
+    use crate::manifest::{AppManifest, ResourceDecl};
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aris-res-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn decl(name: &str, source: &str, bytes: &[u8]) -> ResourceDecl {
+        ResourceDecl {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            sha256: sha256_hex(bytes),
+        }
+    }
+
+    /// Load two resources: both resident, digests verified, bytes counted.
+    #[test]
+    fn loading_verifies_digests_and_counts_bytes() {
+        let dir = scratch_dir("load");
+        std::fs::write(dir.join("a.bin"), b"alpha").unwrap();
+        std::fs::write(dir.join("b.bin"), b"beta-payload").unwrap();
+        let decls = vec![
+            decl("a", "a.bin", b"alpha"),
+            decl("b", "b.bin", b"beta-payload"),
+        ];
+        let mut store = ResourceStore::new();
+        store.load_all(&decls, &dir).unwrap();
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes_loaded(), 5 + 12);
+        assert_eq!(store.get("a").unwrap().bytes, b"alpha");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing source is named, and nothing stays resident.
+    #[test]
+    fn a_missing_resource_is_named_and_loads_nothing() {
+        let dir = scratch_dir("missing");
+        let decls = vec![decl("absent", "nope.bin", b"whatever")];
+        let mut store = ResourceStore::new();
+        let err = store.load_all(&decls, &dir).unwrap_err();
+        match &err {
+            ResourceError::Missing { name, source, .. } => {
+                assert_eq!(name, "absent");
+                assert_eq!(source, "nope.bin");
+            }
+            other => panic!("expected Missing, got {other:?}"),
+        }
+        assert!(err.to_string().contains("nope.bin"), "{err}");
+        assert!(store.is_empty(), "a failed load leaves nothing resident");
+        assert_eq!(store.bytes_loaded(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A digest mismatch is named with both digests, and nothing stays
+    /// resident (the half-loaded set is not handed out).
+    #[test]
+    fn a_digest_mismatch_is_named_and_loads_nothing() {
+        let dir = scratch_dir("mismatch");
+        std::fs::write(dir.join("good.bin"), b"good").unwrap();
+        std::fs::write(dir.join("bad.bin"), b"tampered").unwrap();
+        let good = decl("good", "good.bin", b"good");
+        let mut bad = decl("bad", "bad.bin", b"tampered");
+        bad.sha256 = sha256_hex(b"the-declared-bytes"); // not what is on disk
+        let decls = vec![good, bad];
+        let mut store = ResourceStore::new();
+        let err = store.load_all(&decls, &dir).unwrap_err();
+        match &err {
+            ResourceError::DigestMismatch {
+                name,
+                declared,
+                actual,
+            } => {
+                assert_eq!(name, "bad");
+                assert_eq!(declared, &sha256_hex(b"the-declared-bytes"));
+                assert_eq!(actual, &sha256_hex(b"tampered"));
+            }
+            other => panic!("expected DigestMismatch, got {other:?}"),
+        }
+        assert!(store.is_empty(), "the good half must not stay resident");
+        assert_eq!(store.bytes_loaded(), 0, "no bytes from a failed load");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Release drops the bytes: `bytes_loaded` falls back, and the loaded
+    /// count follows (`MUT:release-drops-bytes`).
+    #[test]
+    fn release_drops_the_resident_bytes() {
+        let dir = scratch_dir("release");
+        std::fs::write(dir.join("a.bin"), b"0123456789").unwrap();
+        std::fs::write(dir.join("b.bin"), b"abcde").unwrap();
+        let decls = vec![
+            decl("a", "a.bin", b"0123456789"),
+            decl("b", "b.bin", b"abcde"),
+        ];
+        let mut store = ResourceStore::new();
+        store.load_all(&decls, &dir).unwrap();
+        assert_eq!(store.bytes_loaded(), 15);
+        assert!(store.release("a"), "a was resident");
+        assert_eq!(store.bytes_loaded(), 5, "a's ten bytes must be gone");
+        assert_eq!(store.len(), 1);
+        assert!(store.get("a").is_none());
+        assert!(!store.release("a"), "releasing twice reports false");
+        assert!(store.release("b"));
+        assert_eq!(store.bytes_loaded(), 0, "all bytes released");
+        assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clear (the unload path) drops everything at once.
+    #[test]
+    fn clear_unloads_everything() {
+        let dir = scratch_dir("clear");
+        std::fs::write(dir.join("a.bin"), b"xyz").unwrap();
+        let decls = vec![decl("a", "a.bin", b"xyz")];
+        let mut store = ResourceStore::new();
+        store.load_all(&decls, &dir).unwrap();
+        assert_eq!(store.bytes_loaded(), 3);
+        store.clear();
+        assert_eq!(store.bytes_loaded(), 0);
+        assert!(store.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest → store seam end to end: a manifest declaring a resource
+    /// parses, the store loads from the manifest's directory with the
+    /// manifest's digest, and a manifest whose digest is wrong refuses at
+    /// load time — not at use time.
+    #[test]
+    fn the_manifest_declaration_drives_the_store() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = scratch_dir("seam");
+        std::fs::write(dir.join("main.ttf"), b"font-bytes").unwrap();
+        let digest = sha256_hex(b"font-bytes");
+        let toml = format!(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n\n[[resources]]\nname = \"font\"\nsource = \"main.ttf\"\nsha256 = \"{digest}\"\n"
+        );
+        let m = AppManifest::parse(&toml)?;
+        let mut store = ResourceStore::new();
+        store.load_all(&m.resources, &dir)?;
+        assert_eq!(store.get("font").unwrap().bytes, b"font-bytes");
+
+        // The same manifest with a wrong digest refuses at load.
+        let bad_toml = toml.replace(&digest, &"0".repeat(64));
+        let bad = AppManifest::parse(&bad_toml)?;
+        let mut bad_store = ResourceStore::new();
+        assert!(bad_store.load_all(&bad.resources, &dir).is_err());
+        assert_eq!(bad_store.bytes_loaded(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
