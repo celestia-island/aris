@@ -68,10 +68,16 @@ def get_linux_kernel() -> Path | None:
     """
     cf.info("  Backend: Linux arm64 kernel")
 
-    # Check common locations for prebuilt arm64 kernel
+    # Check common locations for prebuilt arm64 kernel.
+    #
+    # The staged one keeps the file name `linux-arm64-Image` that the hint line
+    # below (and master) teaches the user to download: no board in this
+    # repository is called `linux-arm64`, so a per-board directory for it is a
+    # position the build chain never writes and the candidate could never match.
+    # Only the directory part follows the layout module.
     candidates = [
         Path("/usr/lib/qemu-system-aarch64/Image"),  # distro package
-        build_layout.image_path(PROJECT_ROOT, "linux-arm64").parent / "Image",  # staged by build.py
+        PROJECT_ROOT / build_layout.OUTPUT_DIRNAME / "linux-arm64-Image",  # downloaded
         Path("/boot/vmlinuz-arm64"),  # some systems
     ]
     for c in candidates:
@@ -83,7 +89,7 @@ def get_linux_kernel() -> Path | None:
     cf.info("  To get one:")
     cf.info("    sudo apt install linux-image-arm64")
     cf.info("  Or:")
-    cf.info("    wget -O output/linux-arm64-Image \\")
+    cf.info(f"    wget -O {PROJECT_ROOT / build_layout.OUTPUT_DIRNAME / 'linux-arm64-Image'} \\")
     cf.info("      https://deb.debian.org/debian/pool/main/l/linux/...")
     return None
 

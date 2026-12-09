@@ -35,9 +35,16 @@ jobs:
         # Same rule the Python entry points use; owned by
         # scripts/utils/build_layout.py (board_name). Fails here, with the
         # reason, instead of leaving a dangling artifact path behind.
+        #
+        # The input reaches the shell through `env:`, never as a `${{ … }}`
+        # expression inside `run:`: the shell parses the command line before
+        # the validator runs, so an interpolated value could execute whatever
+        # it contains — the check would be the injection point.
+        env:
+          BOARD: ${{ inputs.board }}
         run: |
           python3 -c "import sys; sys.path.insert(0, 'scripts/utils'); import build_layout; \
-          build_layout.board_name(sys.argv[1])" "${{ inputs.board }}"
+          build_layout.board_name(sys.argv[1])" "$BOARD"
 
       - name: Build firmware
         # Entry points are the Python scripts; the setup-cross.sh / build.sh
@@ -51,9 +58,13 @@ jobs:
         # the new path into the upload step below: the contract test
         # tests/unit/test_build_artifacts.py fails while the literal here and
         # the module disagree.
+        # Inputs arrive through `env:` for the same reason as above.
+        env:
+          BOARD: ${{ inputs.board }}
+          ARCH: ${{ inputs.arch }}
         run: |
           python3 scripts/setup_cross.py
-          python3 scripts/build.py ${{ inputs.board }} --arch ${{ inputs.arch }}
+          python3 scripts/build.py "$BOARD" --arch "$ARCH"
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v4

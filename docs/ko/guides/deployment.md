@@ -45,12 +45,18 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["펌웨어 플래시\n(just flash-board)"] --> FIRST["최초 부팅\n시리얼 콘솔"]
+    FLASH["펌웨어 플래시\n(just flash-board <board> <device>)"] --> FIRST["최초 부팅\n시리얼 콘솔"]
     FIRST --> ID["장치 ID 생성\n(/data/device.toml)"]
     ID --> NET["네트워크 구성\n(WAN DHCP + LAN 고정)"]
     NET --> REG["entelecheia에 등록\n(WebSocket 핸드셰이크)"]
     REG --> CFG["장치별\n구성 템플릿 적용"]
     CFG --> DONE["장치 준비 완료\n현장 배포 가능"]
+```
+
+플래시할 때는 보드 이름과 디바이스를 레시피 인수로 넘깁니다——`BOARD`에는 `just` 기본값이 없으므로 레시피 이름만 쓰면 인수 누락으로 실패합니다:
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### 장치 ID

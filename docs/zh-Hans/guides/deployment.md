@@ -45,12 +45,18 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["烧录固件\n(just flash-board)"] --> FIRST["首次启动\n串口控制台"]
+    FLASH["烧录固件\n(just flash-board <board> <device>)"] --> FIRST["首次启动\n串口控制台"]
     FIRST --> ID["生成设备身份\n(/data/device.toml)"]
     ID --> NET["配置网络\n(WAN DHCP + LAN 静态)"]
     NET --> REG["注册到 entelecheia\n(WebSocket 握手)"]
     REG --> CFG["应用设备特定\n配置模板"]
     CFG --> DONE["设备就绪\n可进行现场部署"]
+```
+
+烧录时把板名与设备作为配方的参数传入——`BOARD` 在 `just` 里没有默认值，只写配方名会因缺参报错：
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### 设备身份

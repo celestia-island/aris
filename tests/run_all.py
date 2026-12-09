@@ -27,7 +27,9 @@ ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 #:
 #: `output/` is deliberately **not** listed: it is the legitimate destination of
 #: `just build-installer-image` (`output/installer.img`), so listing it would
-#: report a false positive after any real build.
+#: report a false positive after any real build. That also means this check
+#: says nothing about `output/`: its verdict is about board images, which is
+#: what the lane is named after.
 ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
 #: The residue set, pinned **outside** the tuple the post-condition reads, so a
@@ -297,8 +299,13 @@ def main():
     print("  Summary")
     print("=" * 60)
 
-    # Post-condition: the run must not have left build artifacts in the tree.
-    results.append(("No build artifacts left behind",
+    # Post-condition: the run must not have left a **board-level** artifact
+    # behind. Named for what it measures: the set is `target/output` and
+    # `uboot-src` only. `output/installer.img` is deliberately outside it — it
+    # is the legitimate destination of `just build-installer-image` and is
+    # gitignored, so a check that flagged it would redden every real build and
+    # teach people to ignore this lane.
+    results.append(("No board-image artifacts left behind",
         ("pass" if report_residue() else "fail", 0.0)))
     if args.quick:
         # ``lanes`` is the number of lanes this run executed, counted on the

@@ -45,12 +45,18 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["燒錄韌體\n(just flash-board)"] --> FIRST["首次啟動\n序列埠控制台"]
+    FLASH["燒錄韌體\n(just flash-board <board> <device>)"] --> FIRST["首次啟動\n序列埠控制台"]
     FIRST --> ID["生成裝置身分\n(/data/device.toml)"]
     ID --> NET["設定網路\n(WAN DHCP + LAN 靜態)"]
     NET --> REG["註冊到 entelecheia\n(WebSocket 交握)"]
     REG --> CFG["套用裝置特定\n設定範本"]
     CFG --> DONE["裝置就緒\n可進行現場部署"]
+```
+
+燒錄時把板名與裝置作為配方的引數傳入——`BOARD` 在 `just` 裡沒有預設值，只寫配方名會因缺引數報錯：
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### 裝置身分

@@ -66,11 +66,22 @@ UBOOT_BOARD_CFG = {
 }
 
 
-def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
+def build_uboot_docker(board: str, output_dir: Path, *,
+                       dry_run: bool = False) -> dict[str, Path] | None:
     """Build U-Boot from mainline source inside a Docker container.
 
     Uses the official U-Boot defconfig for the board. Produces
     idbloader.img and u-boot.itb.
+
+    ``dry_run`` is passed explicitly by the caller (the entry's ``--dry-run``);
+    it is deliberately **not** read from the environment. An environment
+    variable is invisible to anyone reading the command line, so whoever sets
+    it silently gets a loader-less image while every message says the build
+    succeeded.
+
+    MUT:dry-run-env-channel — read ``UBOOT_DOCKER_DRY_RUN`` again instead of
+    the parameter and test_docker_branch_creates_its_own_destination goes red
+    (the destination is created but the "Dry run" line never appears).
     """
     board_cfg = UBOOT_BOARD_CFG
 
@@ -84,7 +95,7 @@ def build_uboot_docker(board: str, output_dir: Path) -> dict[str, Path] | None:
     # or docker activity. What it proves is the destination, nothing else —
     # idbloader.img / u-boot.itb are real U-Boot build outputs, so a dry run
     # can never stage anything.
-    if os.environ.get("UBOOT_DOCKER_DRY_RUN"):
+    if dry_run:
         cf.info("  Dry run: destination resolved, no clone, no container")
         return None
 
@@ -168,14 +179,22 @@ echo "BUILD_OK"
 
 
 def obtain_uboot(board: str, output_dir: Path, force_build: bool = False,
-                 configs_root: Path | None = None) -> dict[str, Path] | None:
-    """Main entry: obtain U-Boot artifacts for a board."""
+                 configs_root: Path | None = None, *,
+                 dry_run: bool = False) -> dict[str, Path] | None:
+    """Main entry: obtain U-Boot artifacts for a board.
+
+    ``dry_run`` reports what would happen and stages nothing: no copy, no
+    clone, no container.
+    """
     cf.step(f"Obtaining U-Boot for {board}")
 
     # Strategy 1: prebuilt in board directory
     if not force_build:
         prebuilt = find_prebuilt(board, configs_root)
         if prebuilt:
+            if dry_run:
+                cf.info(f"  Dry run: would stage {list(prebuilt.keys())}, nothing written")
+                return None
             cf.ok(f"  Found prebuilt: {list(prebuilt.keys())}")
             result = {}
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -186,7 +205,7 @@ def obtain_uboot(board: str, output_dir: Path, force_build: bool = False,
             return result
 
     # Strategy 2: build from source in Docker
-    return build_uboot_docker(board, output_dir)
+    return build_uboot_docker(board, output_dir, dry_run=dry_run)
 
 
 if __name__ == "__main__":
@@ -196,6 +215,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Obtain U-Boot for a board")
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     parser.add_argument("--build", action="store_true", help="Build from source (Docker)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Resolve the destination and stop before any clone or "
+                             "container; reports nothing to stage")
     parser.add_argument("--output-dir", default=None,
                         help="Artifact directory to write into. build.py passes its own, "
                              "because it is the side that reads the artifacts back; "
@@ -239,7 +261,8 @@ if __name__ == "__main__":
     if out is None:
         out = build_layout.board_output_dir(PROJECT_ROOT, board)
     result = obtain_uboot(board, out, force_build=args.build,
-                          configs_root=Path(configs_arg) if configs_arg is not None else None)
+                          configs_root=Path(configs_arg) if configs_arg is not None else None,
+                          dry_run=args.dry_run)
     if result:
         print("\nU-Boot artifacts:")
         for name, path in result.items():

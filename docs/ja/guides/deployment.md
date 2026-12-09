@@ -46,12 +46,18 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["ファームウェア書き込み\n(just flash-board)"] --> FIRST["初回起動\nシリアルコンソール"]
+    FLASH["ファームウェア書き込み\n(just flash-board <board> <device>)"] --> FIRST["初回起動\nシリアルコンソール"]
     FIRST --> ID["デバイスID生成\n(/data/device.toml)"]
     ID --> NET["ネットワーク設定\n(WAN DHCP + LAN 固定)"]
     NET --> REG["entelecheia に登録\n(WebSocket ハンドシェイク)"]
     REG --> CFG["デバイス固有\n設定テンプレート適用"]
     CFG --> DONE["デバイス準備完了\n現場展開可能"]
+```
+
+書き込みではボード名とデバイスをレシピの引数として渡します——`BOARD` には `just` の既定値がないため、レシピ名だけでは引数不足で失敗します：
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### デバイス ID

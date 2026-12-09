@@ -73,10 +73,12 @@ import importlib.util
 import io
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import types
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -89,17 +91,26 @@ BOARD_TOKEN = "${{ inputs.board }}"
 
 
 def load(name: str, path: Path):
-    """Load one repository script under a private name.
+    """Execute one repository script from its source under a private name.
 
-    Private names on purpose: a module imported under its plain name stays in
-    ``sys.modules``, and Python's bytecode cache is keyed by (mtime in seconds,
-    size), so an edit and a restore inside the same second keep serving the old
-    module. Distinct names per call make every load a fresh execution.
+    The source is read, ``compile``d and ``exec``ed — the import machinery is
+    never asked. That matters for the mutations: Python's bytecode cache is
+    keyed by ``(int(mtime), size)``, so a file edited and restored within one
+    second, or edited to the same byte length, keeps serving the **old**
+    bytecode. A private ``sys.modules`` name alone does not help — it only
+    sidesteps the module cache, not the ``__pycache__`` entry. Reading the
+    source costs nothing here and cannot be stale.
+
+    MUT:load-via-pyccache — go back to ``spec_from_file_location`` +
+    ``exec_module`` and a same-second, same-length edit keeps returning the old
+    module, which test_load_reads_the_source_on_disk pins.
     """
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
+    source = path.read_text(encoding="utf-8")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__name__ = name
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    exec(compile(source, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -448,10 +459,9 @@ def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
             (uboot_dir / name).write_bytes(blob)
         expected = layout.board_output_dir(tmp_root / "artifact-root", BOARD)
 
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
-            done = run_entry(["build_uboot.py",
-                              "--output-dir", str(expected),
-                              "--configs-dir", str(configs)], BOARD)
+        done = run_entry(["build_uboot.py",
+                          "--output-dir", str(expected),
+                          "--configs-dir", str(configs)], BOARD)
         assert done.returncode == 0, (f"the entry exited {done.returncode} with a prebuilt tree "
                                       f"available: stdout={done.stdout.strip()[-300:]!r} "
                                       f"stderr={done.stderr.strip()[-300:]!r}")
@@ -467,10 +477,9 @@ def test_uboot_standalone_entry_writes_into_the_board_dir() -> None:
         empty_configs = tmp_root / "no-prebuilt"
         (empty_configs / "board" / BOARD).mkdir(parents=True)
         dry_out = layout.board_output_dir(tmp_root / "artifact-root-2", BOARD)
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
-            dry = run_entry(["build_uboot.py",
-                             "--output-dir", str(dry_out),
-                             "--configs-dir", str(empty_configs)], BOARD)
+        dry = run_entry(["build_uboot.py", "--dry-run",
+                         "--output-dir", str(dry_out),
+                         "--configs-dir", str(empty_configs)], BOARD)
         assert dry_out.is_dir(), (f"the docker branch did not create {dry_out}; "
                                   f"stdout={dry.stdout.strip()[-300:]!r}")
         assert "Dry run" in dry.stdout, \
@@ -581,7 +590,8 @@ def test_entry_points_reject_an_invalid_board() -> None:
             ("qemu_desktop.py", []),
             ("build_browser.py", []),
             ("build.py", ["--kernel-source", "linux"]),
-            ("build_uboot.py", ["--output-dir", str(Path(tmp) / "out")]),
+            ("build_uboot.py", ["--output-dir", str(Path(tmp) / "out"),
+                                "--configs-dir", str(Path(tmp) / "configs")]),
             ("flash_sd.py", [str(Path(tmp) / "no-device")]),
         ):
             argv = [sys.executable, str(ROOT / "scripts" / script), "../escape", *extra]
@@ -604,6 +614,15 @@ def test_entry_points_reject_an_invalid_board() -> None:
             assert "Traceback" not in out, f"{script} crashed instead of refusing: {out}"
             assert "escape" in out and "path separator" in out, \
                 f"{script} refused without naming the violated rule: {out}"
+            if script == "flash_sd.py":
+                # The gate runs before the device check: the refusal must name
+                # the board name, and must not be the "device not found" of the
+                # path it was given (which does not exist in this fixture).
+                assert "board name" in out, \
+                    f"flash_sd.py refused without naming the board name: {out}"
+                assert "Device not found" not in out, \
+                    (f"flash_sd.py reached the device check before the board gate, "
+                     f"so a bad name only surfaces as a missing device: {out}")
 
 
 def _run_qemu_desktop(project: Path, *argv: str) -> str:
@@ -622,6 +641,57 @@ def _run_qemu_desktop(project: Path, *argv: str) -> str:
     done = subprocess.run([sys.executable, str(script), *argv],
                           capture_output=True, text=True, timeout=120)
     return done.returncode, done.stdout + done.stderr
+
+
+def test_qemu_ignition_finds_the_staged_kernel() -> None:
+    """``qemu_ignition.get_linux_kernel`` finds the file its hint line names.
+
+    This is the script's first implementation test. Its former candidate was a
+    per-board directory for a board called ``linux-arm64`` — a position no board
+    in this repository has and the build chain never writes, so the candidate
+    could never match and the hint that teaches the user to place
+    ``linux-arm64-Image`` under the artifact root led nowhere.
+
+    MUT:ignition-kernel-candidate — put the per-board spelling back and this
+    goes red (the planted file is not found).
+
+    Also covers ``get_kei_kernel``, which had no implementation test at all.
+    """
+    module = load("aris_contract_qemu_ignition", ROOT / "scripts" / "qemu_ignition.py")
+    layout = load("aris_contract_layout_i", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        # A private root: the system candidates (/usr/lib/..., /boot/...) are
+        # what they are on the host, and none of them is under this directory.
+        artifact_root = project / layout.OUTPUT_DIRNAME
+        artifact_root.mkdir(parents=True)
+        staged = artifact_root / "linux-arm64-Image"
+        # Real bytes, above the size threshold: a placeholder must not count.
+        staged.write_bytes(b"K" * (1_000_001))
+
+        module.PROJECT_ROOT = project
+        got = module.get_linux_kernel()
+        assert got == staged, f"get_linux_kernel returned {got!r}, expected the staged {staged}"
+
+        # A per-board directory for a board that does not exist is not the
+        # candidate: the name must stay the flat ``linux-arm64-Image``.
+        elsewhere = layout.board_output_dir(project, "linux-arm64")
+        elsewhere.mkdir(parents=True)
+        staged.unlink()
+        (elsewhere / "Image").write_bytes(b"K" * (1_000_001))
+        got = module.get_linux_kernel()
+        assert got != elsewhere / "Image", \
+            "a per-board linux-arm64/Image was accepted; the candidate regressed"
+
+        # kei: found where the layout module says the board output is.
+        kei_root = project / "kei"
+        kei_dir = layout.board_output_dir(kei_root, "nanopi-r3s")
+        kei_dir.mkdir(parents=True)
+        (kei_dir / "kei-kernel.bin").write_bytes(b"K" * 16)
+        module.KEI_ROOT = kei_root
+        got = module.get_kei_kernel()
+        assert got == kei_dir / "kei-kernel.bin", \
+            f"get_kei_kernel returned {got!r}, expected {kei_dir / 'kei-kernel.bin'}"
 
 
 def test_qemu_desktop_reads_the_assembled_directory() -> None:
@@ -742,9 +812,8 @@ def test_entry_exits_nonzero_without_artifacts() -> None:
         configs = tmp_root / "configs"
         (configs / "board" / BOARD).mkdir(parents=True)
         out = layout_artifact_root(tmp_root) / BOARD
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
-            done = run_entry(["build_uboot.py", "--output-dir", str(out),
-                              "--configs-dir", str(configs)], BOARD)
+        done = run_entry(["build_uboot.py", "--dry-run", "--output-dir", str(out),
+                          "--configs-dir", str(configs)], BOARD)
         assert done.returncode == 1, f"the entry exited {done.returncode} with nothing to report"
 
 
@@ -829,9 +898,8 @@ def test_entry_rejects_a_blank_configs_dir() -> None:
         (configs / "board" / BOARD / "uboot").mkdir(parents=True)
         out = tmp_root / "artifacts" / BOARD
         for blank in ("", " ", "   ", "\t", "\u00a0", "\u3000", " \u00a0 "):
-            with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
-                done = run_entry(["build_uboot.py", "--output-dir", str(out),
-                                  "--configs-dir", blank], BOARD)
+            done = run_entry(["build_uboot.py", "--dry-run", "--output-dir", str(out),
+                              "--configs-dir", blank], BOARD)
             text = done.stdout + done.stderr
             assert done.returncode == 2, (
                 f"--configs-dir {blank!r} exited {done.returncode} instead of refusing at the "
@@ -879,13 +947,20 @@ def test_board_output_dir_rejects_an_unvalidated_board() -> None:
 def test_docker_branch_creates_its_own_destination() -> None:
     """``build_uboot_docker`` makes the destination before it does anything else.
 
-    Called directly with a path that does not exist and the dry-run switch set:
-    the directory must be there afterwards, and nothing may reach git or docker.
+    Called directly with a path that does not exist and ``dry_run=True``: the
+    directory must be there afterwards, and nothing may reach git or docker.
     The entry's own `mkdir` is not involved, so this is the only exercise of the
     inner one.
 
+    The environment is cleared for the call, so a ``UBOOT_DOCKER_DRY_RUN``
+    channel — or anything else read from the environment — cannot be what
+    produced the dry run: only the parameter can.
+
     MUT:uboot-docker-mkdir — delete the ``output_dir.mkdir`` inside
     ``build_uboot_docker`` and this goes red.
+    MUT:dry-run-env-channel — read ``UBOOT_DOCKER_DRY_RUN`` again instead of the
+    parameter and this goes red (the run reaches git/docker, or the dry-run line
+    never appears).
     """
     module = load("aris_contract_build_uboot_docker", ROOT / "scripts" / "build_uboot.py")
     tools = FakeTools()
@@ -893,17 +968,122 @@ def test_docker_branch_creates_its_own_destination() -> None:
         tmp_root = Path(tmp)
         target = tmp_root / "artifacts" / BOARD
         assert not target.exists()
-        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=True), \
+        with mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.dict(module.UBOOT_BOARD_CFG, {BOARD: {"defconfig": "fixture", "arch": "arm64"}}), \
              mock.patch.object(module, "PROJECT_ROOT", tmp_root), \
              mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]), \
              mock.patch.object(module.subprocess, "run", tools):
-            result = module.build_uboot_docker(BOARD, target)
+            result = module.build_uboot_docker(BOARD, target, dry_run=True)
         assert result is None, f"the dry run returned {result!r} instead of stopping"
         assert target.is_dir(), f"build_uboot_docker did not create {target}"
         network = [cmd for cmd in tools.calls
                    if any(Path(part).name in ("git", "docker") for part in cmd)]
         assert not network, f"the dry run touched the network or docker: {network}"
+
+
+def test_dry_run_has_no_environment_channel() -> None:
+    """A dry run is requested by argument; no environment variable can fake one.
+
+    The old code short-circuited the production Docker branch when
+    ``UBOOT_DOCKER_DRY_RUN`` was set. Whoever exported it got no U-Boot, a
+    loader-less image, and a build that still reported success — the same shape
+    as the ``ARIS_*`` channel this PR removed elsewhere. ``build_uboot_docker``
+    must not consult the environment at all.
+
+    MUT:dry-run-env-channel / MUT:dry-run-env-read — reintroduce an
+    ``os.environ`` read in the function and this goes red.
+    """
+    source = (ROOT / "scripts" / "build_uboot.py").read_text(encoding="utf-8")
+    code_lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
+    # Docstrings explain the removed channel on purpose; what must be gone is
+    # any *read* of it.
+    reads = [line for line in code_lines
+             if "UBOOT_DOCKER_DRY_RUN" in line and "MUT:" not in line
+             and not line.lstrip().startswith(('"', "'"))]
+    assert not reads, f"build_uboot.py still reads the environment channel: {reads}"
+    # Behavioural half: with the variable set in the environment, a call that
+    # does *not* ask for a dry run must still take the real branch.
+    module = load("aris_contract_build_uboot_env", ROOT / "scripts" / "build_uboot.py")
+    tools = FakeTools()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        target = tmp_root / "artifacts" / BOARD
+        with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False), \
+             mock.patch.dict(module.UBOOT_BOARD_CFG, {BOARD: {"defconfig": "fixture", "arch": "arm64"}}), \
+             mock.patch.object(module, "PROJECT_ROOT", tmp_root), \
+             mock.patch.object(module.build_env, "docker_cmd", lambda: ["docker"]), \
+             mock.patch.object(module.subprocess, "run", tools):
+            result = module.build_uboot_docker(BOARD, target)
+        # The real branch starts by looking for the U-Boot source tree and runs
+        # git/docker; the dry-run branch returns None without touching either.
+        touches = [cmd for cmd in tools.calls
+                   if any(Path(p).name in ("git", "docker") for p in cmd)]
+        assert touches, \
+            (f"the env variable short-circuited the real branch: result={result!r}, "
+             f"calls={tools.calls!r}")
+
+
+def test_dry_run_stages_nothing_from_prebuilt() -> None:
+    """``--dry-run`` reports what it would stage and writes nothing.
+
+    The prebuilt branch is the one path that can succeed without Docker, so a
+    dry run that still copied files would make ``--dry-run`` secretly build.
+
+    MUT:dry-run-copies-prebuilt — drop the ``dry_run`` return in the prebuilt
+    branch and the staged-file assertion goes red.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        uboot_dir = configs / "board" / BOARD / "uboot"
+        uboot_dir.mkdir(parents=True)
+        for name in ("idbloader.img", "u-boot.itb"):
+            (uboot_dir / name).write_bytes(b"X")
+        out = tmp_root / "artifacts" / BOARD
+        done = run_entry(["build_uboot.py", "--dry-run",
+                          "--output-dir", str(out),
+                          "--configs-dir", str(configs)], BOARD)
+        staged = sorted(p.name for p in out.iterdir()) if out.is_dir() else []
+        assert not staged, f"--dry-run staged {staged} into {out}"
+        text = done.stdout + done.stderr
+        assert "would stage" in text, f"--dry-run did not report what it would do: {text[-300:]!r}"
+
+
+def workflow_run_blocks() -> list[str]:
+    """Every ``run:`` block body in the workflow, as written."""
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    blocks: list[str] = []
+    for index, line in enumerate(lines):
+        if line.strip() != "run: |" and line.strip() != "run: >":
+            continue
+        indent = len(line) - len(line.lstrip())
+        body: list[str] = []
+        for follow in lines[index + 1:]:
+            if follow.strip() and (len(follow) - len(follow.lstrip())) <= indent:
+                break
+            body.append(follow)
+        blocks.append("\n".join(body))
+    return blocks
+
+
+def test_workflow_never_interpolates_into_a_shell() -> None:
+    """A workflow input reaches a ``run:`` block only through ``env:``.
+
+    The shell parses the command line before any validator runs, so a
+    ``${{ … }}`` expression inside ``run:`` puts the value in command position:
+    an input shaped like ``"; <command>; #`` executes before the check that is
+    meant to reject it, and the check itself becomes the injection point. The
+    inputs must arrive as ``$BOARD`` / ``$ARCH`` from ``env:`` instead.
+
+    MUT:workflow-shell-interpolation — put ``${{ inputs.board }}`` back inside
+    a ``run:`` block and this goes red, naming the block.
+    """
+    blocks = workflow_run_blocks()
+    assert blocks, f"{WORKFLOW.name} has no run: block; this check would be vacuous"
+    offenders = [block for block in blocks if "inputs." in block]
+    assert not offenders, \
+        (f"{WORKFLOW.name} interpolates an input directly into a shell block; "
+         f"pass it through env: instead: {offenders!r}")
 
 
 def test_workflow_fails_when_the_artifact_is_missing() -> None:
@@ -947,32 +1127,180 @@ def test_workflow_artifact_path_matches_the_module() -> None:
         f"{WORKFLOW.name} uploads {expected!r}, {LAYOUT.name} says {fresh.image_relpath(BOARD)!r}"
 
 
+def test_uuid_str_to_bytes_matches_bytes_le() -> None:
+    """A UUID becomes the 16 bytes GPT stores, for every valid input.
+
+    The hand-written parser this replaced sliced the fourth group as
+    ``[4:6]``; that group has four hex digits, so the slice was always empty and
+    ``int("", 16)`` raised for **every** valid UUID — ``write_gpt`` never ran.
+
+    MUT:uuid-group-pair — slice the fourth group as ``[4:6]`` again and this
+    goes red with a ``ValueError`` on the first id it is given.
+    """
+    module = load("aris_contract_build_image_uuid", ROOT / "scripts" / "build_image.py")
+    for text in (module.GPT_TYPE_LINUX,
+                 "00000000-0000-0000-0000-000000000000",
+                 "123e4567-e89b-12d3-a456-426614174000",
+                 "ffffffff-ffff-ffff-ffff-ffffffffffff"):
+        got = module.uuid_str_to_bytes(text)
+        assert isinstance(got, bytes) and len(got) == 16, f"{text} produced {got!r}, not 16 bytes"
+        assert got == uuid.UUID(text).bytes_le, \
+            f"{text} produced {got.hex()}, expected {uuid.UUID(text).bytes_le.hex()}"
+    # A malformed value is reported, not turned into an all-zero GUID: a zero
+    # type GUID is a valid-looking entry no OS acts on.
+    for bad in ("not-a-uuid", "0fc63daf-8483-4772-8e79", ""):
+        try:
+            got = module.uuid_str_to_bytes(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"uuid_str_to_bytes({bad!r}) returned {got.hex()} instead of raising")
+
+
+def test_real_entry_writes_the_gpt_table() -> None:
+    """The real ``build_image.py`` writes a GPT header and typed partitions.
+
+    ``write_gpt`` was mocked away in every other case, which is how its
+    deterministic crash stayed green: the parser raised for every valid UUID.
+    This drives the entry as a subprocess in a throwaway checkout, with stand-in
+    ``truncate`` / ``mkfs.ext4`` on ``PATH`` ahead of the real ones, and then
+    reads the produced image back. No real ``mkfs``, no ``sudo``, no block
+    device is touched: the stand-ins only create the named file with the
+    requested size.
+
+    MUT:uuid-group-pair — restore the ``[4:6]`` slice and the entry exits 1
+    (``ValueError``) before the header is written.
+    MUT:gpt-header-signature — stop writing ``EFI PART`` and the signature
+    assertion below reddens.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        project = tmp_root / "checkout"
+        project.mkdir()
+        board_dir = project / "target" / "output" / BOARD
+        (board_dir / "rootfs" / "etc").mkdir(parents=True)
+        (board_dir / "rootfs" / "etc" / "hostname").write_text("fixture\n")
+        # No configs/board/<board>/boot.cmd: the boot.scr step needs Docker and
+        # is skipped when the file is absent.
+        utils = project / "scripts" / "utils"
+        utils.parent.mkdir()
+        utils.symlink_to(ROOT / "scripts" / "utils")
+        script = project / "scripts" / "build_image.py"
+        script.write_text(
+            (ROOT / "scripts" / "build_image.py").read_text()
+            .replace('PROJECT_ROOT = Path(__file__).resolve().parent.parent',
+                     f'PROJECT_ROOT = Path({str(project)!r})'))
+
+        # Stand-in tools, ahead of everything else on PATH.
+        bindir = tmp_root / "bin"
+        bindir.mkdir()
+        for name in ("truncate", "mkfs.ext4"):
+            tool = bindir / name
+            tool.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"# stand-in for {name}; only creates the target with the asked size\n"
+                "args = sys.argv[1:]\n"
+                "path = Path(args[-1])\n"
+                "size = 0\n"
+                "for i, a in enumerate(args):\n"
+                "    if a == '-s' and i + 1 < len(args):\n"
+                "        v = args[i + 1]\n"
+                "        if v[-1] in 'Mm':\n"
+                "            size = int(v[:-1]) * 1024 * 1024\n"
+                "        elif v[-1] in 'Kk':\n"
+                "            size = int(v[:-1]) * 1024\n"
+                "        else:\n"
+                "            size = int(v)\n"
+                "path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "with open(path, 'wb') as fh:\n"
+                "    if size:\n"
+                "        fh.truncate(size)\n"
+                "sys.exit(0)\n")
+            tool.chmod(0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+        done = subprocess.run([sys.executable, str(script), BOARD],
+                              capture_output=True, text=True, timeout=180, env=env)
+        assert done.returncode == 0, \
+            (f"the assembler failed (rc={done.returncode}); stdout={done.stdout[-600:]!r} "
+             f"stderr={done.stderr[-600:]!r}")
+
+        image = board_dir / "sdcard.img"
+        assert image.is_file(), f"no image at {image}"
+        raw = image.read_bytes()
+
+        # ── Protective MBR (sector 0) ──
+        assert raw[510:512] == b"\x55\xaa", f"no MBR boot signature: {raw[510:512]!r}"
+        assert raw[446 + 4] == 0xEE, f"protective MBR type is {raw[446 + 4]:#04x}, expected 0xEE"
+
+        # ── Primary GPT header (sector 1) ──
+        header = raw[512:1024]
+        assert header[0:8] == b"EFI PART", f"no GPT header signature: {header[0:8]!r}"
+        assert struct.unpack_from("<I", header, 80)[0] == 3, "expected three partition entries"
+
+        # ── Partition entries (sector 2+) ──
+        expected_type = uuid.UUID(module_GPT_TYPE_LINUX()).bytes_le
+        entries = raw[1024:1024 + 128 * 3]
+        for index in range(3):
+            entry = entries[index * 128:(index + 1) * 128]
+            assert entry[0:16] == expected_type, \
+                (f"entry {index} type GUID is {entry[0:16].hex()}, "
+                 f"expected {expected_type.hex()}")
+
+        # The backup header mirrors the primary at the last sector.
+        tail = raw[-512:]
+        assert tail[0:8] == b"EFI PART", f"no backup GPT header: {tail[0:8]!r}"
+
+
+def module_GPT_TYPE_LINUX() -> str:
+    """``GPT_TYPE_LINUX`` as the shipped module defines it right now."""
+    return load("aris_contract_build_image_type", ROOT / "scripts" / "build_image.py").GPT_TYPE_LINUX
+
+
 def test_runner_skips_a_missing_command() -> None:
-    """A lane whose command is absent is a SKIP, never a pass.
+    """A lane whose command is absent is a SKIP in the summary, never a pass.
 
     ``python3`` / ``cargo`` missing from PATH used to make ``run_test`` return
-    "passed" (the ``FileNotFoundError`` branch returned ``True``), so every
-    lane went green without anything running. Driven through the runner's own
-    function rather than replicated here: the verdict under test is the one the
-    summary counts.
+    "passed" (the ``FileNotFoundError`` branch returned ``True``), so every lane
+    went green without anything running. This drives the runner's real
+    ``main``: every lane is stubbed except one, whose command does not exist, so
+    the numbers asserted below are the ones the summary actually prints.
 
     MUT:missing-command-passes — restore ``return True, duration`` in the
-    ``FileNotFoundError`` branch and this goes red: the status is ``"pass"``.
+    ``FileNotFoundError`` branch and this goes red: the summary says
+    ``1/2 tests passed`` with no SKIPPED line.
     """
     runner = load("aris_contract_run_all", ROOT / "tests" / "run_all.py")
     missing = "aris-no-such-command-2f9c1"
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        status, _duration = runner.run_test("missing command", [missing])
-    assert status == "skip", f"a missing command was recorded as {status!r}, not 'skip'"
-    assert f"SKIP" in out.getvalue(), f"the missing command was not reported as SKIP: {out.getvalue()!r}"
+    real_run_test = runner.run_test
 
-    # The summary must count it as skipped and not as passed. The counters live
-    # in ``main``; the contract they implement is that only ``"pass"`` counts.
-    recorded = {"pass": 0, "skip": 0, "fail": 0}
-    recorded[status] += 1
-    assert recorded["pass"] == 0 and recorded["skip"] == 1, \
-        f"a SKIP was counted as a pass: {recorded}"
+    def one_missing_lane(name, cmd, timeout=120):
+        if name == "Capability gate":
+            return real_run_test(name, [missing], timeout)
+        return "pass", 0.0
+
+    argv = sys.argv
+    out = io.StringIO()
+    try:
+        sys.argv = ["run_all.py", "--quick"]
+        with mock.patch.object(runner, "run_test", one_missing_lane), \
+             contextlib.redirect_stdout(out):
+            rc = runner.main()
+    finally:
+        sys.argv = argv
+    text = out.getvalue()
+
+    assert "[SKIP] Capability gate" in text, f"the missing lane was not listed as SKIP: {text[-600:]!r}"
+    assert rc == 0, f"a run with a skipped lane exited {rc}: {text[-600:]!r}"
+    # counts: lanes - 1 pass, 1 skip, 0 fail. The summary line says so.
+    lanes = runner.EXPECTED_QUICK_LANES + 1  # + the --quick lane-count entry
+    expected_line = f"  {lanes - 1}/{lanes} tests passed (1 skipped)"
+    assert expected_line in text, f"the summary does not count the skip: {text[-600:]!r}"
+    assert "SKIPPED — not counted as passes" in text, \
+        f"the summary does not state that a skip is not a pass: {text[-600:]!r}"
+    assert "FAILED" not in text, f"a skipped lane was counted as a failure: {text[-600:]!r}"
 
 
 def test_runner_selftest_pins_its_assertion_count() -> None:
@@ -1048,6 +1376,39 @@ def test_quick_lane_count_is_pinned() -> None:
     assert "[FAIL]" not in text, f"a stubbed --quick run reported a failure: {text[-400:]!r}"
 
 
+def test_load_reads_the_source_on_disk() -> None:
+    """``load`` sees an edit made within the same second at the same length.
+
+    This is the property every mutation in this file depends on: the bytecode
+    cache is keyed by ``(int(mtime), size)``, so an edit and its restore inside
+    one second — or an edit that keeps the byte length — would otherwise keep
+    running the *previous* module and the mutation would report a false green.
+    The fixture is built for exactly that shape: same size, same second.
+
+    MUT:load-via-pyccache — go back to the import machinery and this goes red:
+    the second load returns the first text.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        fixture = Path(tmp) / "fixture_module.py"
+        first = 'MARKER = "aaaa"\n'
+        second = 'MARKER = "bbbb"\n'
+        assert len(first) == len(second) and first != second, "the fixture must be equal-length"
+
+        fixture.write_text(first, encoding="utf-8")
+        before = os.stat(fixture)
+        assert load("aris_contract_fixture_a", fixture).MARKER == "aaaa"
+
+        # Same size, same mtime second: exactly the cache-key collision.
+        fixture.write_text(second, encoding="utf-8")
+        os.utime(fixture, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = os.stat(fixture)
+        assert after.st_size == before.st_size and int(after.st_mtime) == int(before.st_mtime), \
+            "the fixture no longer collides on the cache key; this test would be vacuous"
+
+        got = load("aris_contract_fixture_b", fixture).MARKER
+        assert got == "bbbb", f"load() returned the pre-edit {got!r} from a same-size, same-second edit"
+
+
 def main() -> int:
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         test_workflow_artifact_path_matches_the_module()
@@ -1061,12 +1422,16 @@ def main() -> int:
         test_uboot_standalone_entry_writes_into_the_board_dir,
         test_build_forwards_the_uboot_dir_to_the_child,
         test_exactly_one_rejects_empty_and_multiple,
+        test_load_reads_the_source_on_disk,
         test_contract_run_leaves_no_artifacts,
         test_entry_rejects_an_empty_output_dir,
         test_entry_rejects_a_blank_configs_dir,
         test_board_output_dir_rejects_an_unvalidated_board,
         test_docker_branch_creates_its_own_destination,
+        test_dry_run_has_no_environment_channel,
+        test_dry_run_stages_nothing_from_prebuilt,
         test_workflow_fails_when_the_artifact_is_missing,
+        test_workflow_never_interpolates_into_a_shell,
         test_board_name_rejects_escapes,
         test_board_output_dir_is_absolute_below_its_root,
         test_entry_points_reject_an_invalid_board,
@@ -1074,7 +1439,10 @@ def main() -> int:
         test_build_fails_when_aris_core_fails,
         test_prebuilt_needs_both_artifacts,
         test_qemu_desktop_reads_the_assembled_directory,
+        test_qemu_ignition_finds_the_staged_kernel,
         test_entry_exits_nonzero_without_artifacts,
+        test_uuid_str_to_bytes_matches_bytes_le,
+        test_real_entry_writes_the_gpt_table,
         test_runner_skips_a_missing_command,
         test_runner_selftest_pins_its_assertion_count,
         test_quick_lane_count_is_pinned,

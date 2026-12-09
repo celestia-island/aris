@@ -28,6 +28,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
@@ -195,17 +196,24 @@ def write_gpt(image_path: Path, partitions: list[dict]) -> None:
 
 
 def uuid_str_to_bytes(s: str) -> bytes:
-    """Convert a UUID string to little-endian bytes (GPT format)."""
-    parts = s.split("-")
-    if len(parts) != 5:
-        return b"\x00" * 16
-    data = b""
-    data += struct.pack("<I", int(parts[0], 16))  # time_low (LE)
-    data += struct.pack("<H", int(parts[1], 16))  # time_mid (LE)
-    data += struct.pack("<H", int(parts[2], 16))  # time_hi (LE)
-    data += bytes([int(parts[3][2:4], 16), int(parts[3][4:6], 16)])  # clock seq + node
-    data += bytes(int(parts[4][i:i+2], 16) for i in range(0, 12, 2))
-    return data
+    """Convert a canonical UUID string to the 16 bytes GPT stores on disk.
+
+    GPT stores the first three groups little-endian and the last two in order,
+    which is exactly ``uuid.UUID(s).bytes_le``. Parsing by hand group by group
+    is what used to be here: the fourth group has only four hex digits, so
+    ``parts[3][4:6]`` was always empty and ``int("", 16)`` raised for **every**
+    valid UUID — the partition table was never written.
+
+    A string that is not a UUID raises ``ValueError`` instead of returning an
+    all-zero GUID: a zero type GUID is a structurally valid-looking entry that
+    no OS will act on, so silently writing one hides the bug at the point where
+    it can still be reported.
+
+    MUT:uuid-group-pair — slice the fourth group as ``[4:6]`` again and
+    test_uuid_str_to_bytes_matches_bytes_le goes red with ``ValueError`` (and
+    test_real_entry_writes_the_gpt_table exits 1 before the header is written).
+    """
+    return uuid.UUID(s).bytes_le
 
 
 def write_at_offset(image: Path, data: Path, offset_bytes: int) -> None:

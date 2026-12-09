@@ -72,6 +72,15 @@ class InvalidPathArgument(ValueError):
     """A path argument that is present but empty (or blank)."""
 
 
+class LayoutInvariantError(RuntimeError):
+    """A path the layout computed is not shaped the way the chain requires.
+
+    Raised instead of ``assert`` so it survives ``python -O``: this is the
+    second line of defence behind :func:`board_name`, and a check that a flag
+    can delete is not a check.
+    """
+
+
 def board_name(board) -> str:
     """Validate and return ``board``; the single entry point for board names.
 
@@ -79,8 +88,11 @@ def board_name(board) -> str:
     path, and so does the CI workflow, so the rule has one home.
 
     MUT:board-name-escape — drop the checks here (``return board``) and
-    test_board_name_rejects_escapes goes red: ``../x`` and friends reach
-    ``board_output_dir``.
+    test_board_name_rejects_escapes goes red on its **first** rejected case,
+    ``board_name(None) returned None instead of failing`` — ``None`` is tried
+    before ``../x``. Every later case (separator, ``.``/``..``, NUL, leading
+    ``-``, the character class) is a separate assertion in the same loop and
+    reddens on the same edit.
     """
     if board is None:
         raise InvalidBoardName(f"a board name is required; {_BOARD_NAME_RULES}")
@@ -109,8 +121,13 @@ def require_path_argument(value: str | None, flag: str) -> str | None:
     artifacts where nobody looks. Blank means blank for *every* Unicode
     whitespace character, not just ASCII space.
 
-    MUT:empty-arg-fallback — treat ``""`` as absent and
-    test_entry_rejects_an_empty_output_dir goes red.
+    MUT:empty-arg-fallback — treat ``""`` as absent (``if False:`` on this
+    branch) and test_entry_rejects_an_empty_output_dir goes red:
+    ``an empty --output-dir exited 0: stdout="… Found prebuilt: …"`` — the
+    entry falls back to the checkout's board directory and stages there.
+    MUT:nbsp-not-blank — narrow the guard to ``value.strip(" \t\n\r")`` and
+    test_entry_rejects_a_blank_configs_dir goes red on the NBSP case:
+    ``--configs-dir '\xa0' exited 1 instead of refusing at the guard``.
     """
     if value is None:
         return None
@@ -126,6 +143,11 @@ def board_output_dir(project_root: Path, board: str) -> Path:
     and below it: a relative root would otherwise hand a relative ``if=`` to
     ``sudo dd``, whose working directory is ``/``.
 
+    Both self-checks ``raise`` a :class:`LayoutInvariantError` instead of using
+    ``assert``: an assertion disappears under ``python -O``, which would leave
+    the second line of defence silently gone. The first line (``board_name``)
+    is unaffected, so this is a belt, not the gate.
+
     MUT:board-output-root-relative — skip ``resolve()`` and
     test_board_output_dir_is_absolute_below_its_root goes red for a relative
     root.
@@ -133,8 +155,10 @@ def board_output_dir(project_root: Path, board: str) -> Path:
     name = board_name(board)
     root = Path(project_root).resolve()
     target = root / OUTPUT_DIRNAME / name
-    assert target.is_absolute(), f"{target} is not absolute"
-    assert root in target.parents, f"{target} is not below {root}"
+    if not target.is_absolute():
+        raise LayoutInvariantError(f"{target} is not absolute")
+    if root not in target.parents:
+        raise LayoutInvariantError(f"{target} is not below {root}")
     return target
 
 
