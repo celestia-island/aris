@@ -115,14 +115,13 @@ fn main() {
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
     // vendored WIT file.
-    let capability_of: std::collections::HashMap<&'static str, &'static str> = [
-        ("fetch-later-result", "fetch"),
-        ("fetch-event", "fetch"),
-        ("performance", "clock"),
-        ("crypto", "random"),
-    ]
-    .into_iter()
-    .collect();
+    // P0-6: performance/crypto moved to manual_interfaces (they are REAL
+    // providers now, hand-registered in register_real_clock_random), so
+    // only the fetch pair remains gated here.
+    let capability_of: std::collections::HashMap<&'static str, &'static str> =
+        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
+            .into_iter()
+            .collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
@@ -286,7 +285,7 @@ fn generate_stubs(
         ));
     }
 
-    // Generate the top-level registration function. The 4 interfaces in
+    // Generate the top-level registration function. The 2 fetch-pair interfaces in
     // `capability_of` are gated (their registration takes the capability
     // set and returns early when undeclared); the other 557 are registered
     // unconditionally. This is NOT a general deny-by-default: storage,
