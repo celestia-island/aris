@@ -4037,8 +4037,8 @@ mod real_provider_tests {
     /// The bound is 6σ per bin, Bonferroni-corrected for 256 comparisons
     /// (uncorrected 4σ flags ~2.4% of genuinely uniform draws — measured
     /// — so it would flake the suite); 6σ keeps the false-alarm rate near
-    /// 1e-4 while still catching gross failures (a stuck value deviates
-    /// by 16σ).
+    /// 1e-4 while still catching gross failures (a fully stuck source
+    /// deviates by thousands of σ).
     #[test]
     fn fill_random_audit_uses_the_whole_byte_space() {
         let n = 64 * 1024;
