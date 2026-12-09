@@ -652,11 +652,19 @@ pub fn fetch_async_start(req: &FetchRequest, timeout: std::time::Duration) -> Pe
     let flag = cancelled.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // Check the flag before sending: a cancel that lands before the
+        // request starts means no result is ever produced (`MUT:async-cancel`:
+        // the pre-send check dropped, so a cancelled fetch still delivers).
+        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let result = fetch_sync(&owned, timeout);
-        // A cancelled fetch's result is dropped unread by convention; the
-        // send only succeeds while the receiver lives.
+        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+            // Cancelled mid-flight: the result is dropped (the in-flight
+            // HTTP call itself is bounded by the timeout, not interruptible).
+            return;
+        }
         let _ = tx.send(result);
-        let _ = flag;
     });
     PendingFetch {
         receiver: rx,
