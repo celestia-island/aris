@@ -29,9 +29,13 @@ Acquisition strategy per engine:
 
 The resulting binary + its runtime libraries are placed in
 ``target/output/<board>/rootfs/usr/bin/`` and ``rootfs/usr/lib/`` — the staging
-directory ``scripts/build.py`` assembles its rootfs in. (``scripts/build_image.py``
-reads a rootfs from ``output/<board>/rootfs`` instead, so nothing in this
-repository moves the staged tree into an image.)
+directory ``scripts/build.py`` assembles its rootfs in. ``scripts/build_image.py``
+reads the same directory (owned by ``scripts/utils/build_layout.py``) and writes
+``target/output/<board>/sdcard.img``. Its partitions are fixed sizes
+(``scripts/build_image.py``, ``BOOT_SIZE_SEC`` / ``ROOTFS_SIZE_SEC`` /
+``DATA_SIZE_SEC``): ``mkfs.ext4 -d`` silently skips files that do not fit, and
+``create_ext4_image`` keeps only the return code, so the tool's warning never
+reaches the log — an oversized rootfs loses files and the build still succeeds.
 
 Usage::
 
@@ -53,6 +57,7 @@ except ModuleNotFoundError:
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -301,6 +306,11 @@ def main() -> int:
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     args = parser.parse_args()
 
+    try:
+        args.board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     config = load_board_config(args.board)
     display_cfg = config.get("display", {})
     engine = display_cfg.get("engine", "none")
@@ -312,7 +322,7 @@ def main() -> int:
         cf.ok("  headless 模式（engine=none），跳过浏览器构建")
         return 0
 
-    output_dir = PROJECT_ROOT / "target" / "output" / args.board
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, args.board)
     rootfs = output_dir / "rootfs"
     (rootfs / "usr" / "bin").mkdir(parents=True, exist_ok=True)
 

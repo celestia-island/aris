@@ -45,12 +45,19 @@ Provisioning a new device follows these steps:
 
 ```mermaid
 flowchart TB
-    FLASH["Flash firmware\n(just flash-sd)"] --> FIRST["First boot\nserial console"]
+    FLASH["Flash firmware\n(just flash-board <board> <device>)"] --> FIRST["First boot\nserial console"]
     FIRST --> ID["Generate device identity\n(/data/device.toml)"]
     ID --> NET["Configure networking\n(WAN DHCP + LAN static)"]
     NET --> REG["Register with entelecheia\n(WebSocket handshake)"]
     REG --> CFG["Apply device-specific\nconfig template"]
     CFG --> DONE["Device ready\nfor field deployment"]
+```
+
+Flashing takes the board and the device as the recipe's arguments — `BOARD` has no
+`just` default, so the bare recipe name fails with a missing argument:
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### Device Identity

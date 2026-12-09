@@ -28,6 +28,7 @@ except ModuleNotFoundError:
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -227,7 +228,11 @@ def main() -> int:
                         help="Skip evernight cross-compilation")
     args = parser.parse_args()
 
-    board = args.board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
     config = load_board_config(board)
     arch = args.arch or config.get("arch", "aarch64")
     rust_target = f"{arch}-unknown-linux-musl"
@@ -235,7 +240,9 @@ def main() -> int:
                                                    "serial", "sensor", "bin",
                                                    "api", "manifest"])
 
-    output_dir = PROJECT_ROOT / "target" / "output" / board
+    # Artifact directory: owned by scripts/utils/build_layout.py so that the
+    # image assembler, the flasher and CI resolve the same place.
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     cf.section(f"aris build: {board}")
@@ -276,8 +283,10 @@ def main() -> int:
     cf.step("[6/7] Obtaining U-Boot")
     uboot_script = PROJECT_ROOT / "scripts" / "build_uboot.py"
     uboot_artifacts = None
+    # The child writes where *this* process will look for the artifacts: the
+    # directory is passed explicitly instead of being resolved twice.
     uboot_result = subprocess.run(
-        [sys.executable, str(uboot_script), board],
+        [sys.executable, str(uboot_script), board, "--output-dir", str(output_dir)],
         cwd=PROJECT_ROOT, capture_output=True, text=True,
     )
     if uboot_result.returncode == 0:
@@ -290,21 +299,28 @@ def main() -> int:
     if not uboot_artifacts:
         cf.warn("  U-Boot not available (image will boot only if U-Boot is pre-installed)")
 
-    # [7/7] Image assembly
+    # [7/7] Image assembly. The assembler resolves the same artifact
+    # directory through scripts/utils/build_layout.py, so no directory is
+    # passed on the command line; it takes only the board.
     cf.blank()
     cf.step("[7/7] Assembling SD card image")
     image_script = PROJECT_ROOT / "scripts" / "build_image.py"
-    image_result = subprocess.run(  # noqa: F841  (subprocess side-effect: runs image build)
+    image_result = subprocess.run(
         [sys.executable, str(image_script), board],
         cwd=PROJECT_ROOT,
     )
+    if image_result.returncode != 0:
+        # The assembler is the step that makes the flashable file; a failure
+        # here means there is no image, so the build must not report success.
+        cf.fail(f"Image assembly failed (rc={image_result.returncode})")
+        return 1
 
     cf.blank()
     cf.ok(f"Build artifacts: {output_dir}")
     cf.info(f"  rootfs:  {rootfs}")
     if kernel:
         cf.info(f"  kernel:  {output_dir / 'Image'}")
-    sdcard = output_dir / "sdcard.img"
+    sdcard = build_layout.image_path(PROJECT_ROOT, board)
     if sdcard.exists():
         cf.info(f"  image:   {sdcard}")
     else:

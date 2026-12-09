@@ -4,13 +4,20 @@
 Pure-Python assembly (no Docker needed). All partitions use ext4 because
 U-Boot supports ext4 and it eliminates the FAT/mtools dependency.
 
-Produces sdcard.img flashable with:
-    dd if=sdcard.img of=/dev/sdX bs=4M conv=fsync
-    bmaptool copy sdcard.img /dev/sdX
+Reads the staging tree ``scripts/build.py`` leaves behind and writes both it
+and the image into ``target/output/<board>/`` (the one owner of that path is
+``scripts/utils/build_layout.py``). Every command below is therefore run from
+the repository root with ``<board>/sdcard.img``:
+
+    dd if=target/output/<board>/sdcard.img of=/dev/sdX bs=4M conv=fsync
+    bmaptool copy target/output/<board>/sdcard.img /dev/sdX
 
 For Rockchip eMMC flashing via USB (maskrom mode):
     rkdeveloptool db MiniLoaderAll.bin
-    rkdeveloptool wl 0 sdcard.img
+    rkdeveloptool wl 0 target/output/<board>/sdcard.img
+
+Linux or WSL only: the assembly shells out to ``truncate`` and
+``/usr/sbin/mkfs.ext4``, neither of which exists on a native Windows host.
 
 Usage:
     python3 scripts/build_image.py nanopi-r3s
@@ -21,10 +28,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -55,11 +64,24 @@ def create_ext4_image(
     image_path: Path, source_dir: Path | None = None,
     size_mb: int = 64, label: str = "ARIS",
 ) -> bool:
-    """Create an ext4 filesystem image, optionally populated from source_dir."""
+    """Create an ext4 filesystem image, optionally populated from source_dir.
+
+    ``mkfs.ext4`` is looked up on ``PATH`` first and only falls back to the
+    absolute ``/usr/sbin`` path when it is not there. Hard-coding the absolute
+    path meant the call could never be intercepted: a test that puts a stand-in
+    first on ``PATH`` was silently running the host's real ``mkfs``, so the tool
+    invocation and its ``-d`` argument were unobservable — and the "no real
+    mkfs" claim in that test was false.
+
+    MUT:mkfs-absolute-path — call ``/usr/sbin/mkfs.ext4`` unconditionally again
+    and test_real_entry_writes_the_gpt_table goes red (the stand-in records
+    zero calls).
+    """
     truncate_cmd = ["truncate", "-s", f"{size_mb}M", str(image_path)]
     subprocess.run(truncate_cmd, check=True)
 
-    mkfs = ["/usr/sbin/mkfs.ext4", "-q", "-F", "-L", label]
+    mkfs_bin = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
+    mkfs = [mkfs_bin, "-q", "-F", "-L", label]
     if source_dir and source_dir.is_dir():
         mkfs.extend(["-d", str(source_dir)])
     mkfs.append(str(image_path))
@@ -187,17 +209,33 @@ def write_gpt(image_path: Path, partitions: list[dict]) -> None:
 
 
 def uuid_str_to_bytes(s: str) -> bytes:
-    """Convert a UUID string to little-endian bytes (GPT format)."""
-    parts = s.split("-")
-    if len(parts) != 5:
-        return b"\x00" * 16
-    data = b""
-    data += struct.pack("<I", int(parts[0], 16))  # time_low (LE)
-    data += struct.pack("<H", int(parts[1], 16))  # time_mid (LE)
-    data += struct.pack("<H", int(parts[2], 16))  # time_hi (LE)
-    data += bytes([int(parts[3][2:4], 16), int(parts[3][4:6], 16)])  # clock seq + node
-    data += bytes(int(parts[4][i:i+2], 16) for i in range(0, 12, 2))
-    return data
+    """Convert a UUID string to the 16 bytes GPT stores on disk.
+
+    GPT stores the first three groups little-endian and the last two in order,
+    which is exactly ``uuid.UUID(s).bytes_le``. Parsing by hand group by group
+    is what used to be here: the fourth group has only four hex digits, so
+    ``parts[3][4:6]`` was always empty and ``int("", 16)`` raised for **every**
+    valid UUID — the partition table was never written.
+
+    A string that is not a UUID raises ``ValueError`` instead of returning an
+    all-zero GUID: a zero type GUID is a structurally valid-looking entry that
+    no OS will act on, so silently writing one hides the bug at the point where
+    it can still be reported.
+
+    Because it delegates to ``uuid.UUID``, it accepts everything that parser
+    does: upper case, ``urn:uuid:`` prefixes, braces, and a bare 32-hex-digit
+    string without separators. Every one of those parses to the same 16 bytes,
+    so the laxity costs nothing; the only caller passes module constants anyway.
+
+    MUT:uuid-group-pair — restore the **original** hand-written parser (the one
+    that calls ``int(...)`` on ``parts[3][4:6]``) and
+    test_uuid_str_to_bytes_matches_bytes_le goes red with ``ValueError``, and
+    test_real_entry_writes_the_gpt_table exits 1 before the header is written.
+    Restoring a *correct* fixed-width splice instead (``[0:2]`` + ``[2:4]``) is
+    an equivalent mutation — it produces the same 16 bytes — and is not claimed
+    here.
+    """
+    return uuid.UUID(s).bytes_le
 
 
 def write_at_offset(image: Path, data: Path, offset_bytes: int) -> None:
@@ -221,8 +259,14 @@ def main() -> int:
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     args = parser.parse_args()
 
-    board = args.board
-    output_dir = PROJECT_ROOT / "output" / board
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
+    # The artifact directory is owned by scripts/utils/build_layout.py:
+    # build.py stages into it and flash_sd.py looks for the image in it.
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, board)
 
     cf.section(f"aris image assembly: {board}")
 
@@ -285,7 +329,7 @@ def main() -> int:
     # ── Assemble SD card ──
     cf.blank()
     cf.step("Assembling SD card image")
-    sdcard = output_dir / "sdcard.img"
+    sdcard = build_layout.image_path(PROJECT_ROOT, board)
 
     # Create base image
     subprocess.run(["truncate", "-s", str(TOTAL_LBA * SECTOR), str(sdcard)], check=True)

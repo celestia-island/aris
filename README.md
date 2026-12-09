@@ -106,6 +106,31 @@ ships one at `tests/fixtures/tairitsu_website.wasm`, but it is a test input, not
 on today's host the component traps after emitting its HTML and the image comes out almost
 blank (the binary exits 2 on its own 1% non-black threshold).
 
+### Build a board image (firmware)
+
+```bash
+just build-board BOARD=nanopi-r3s      # stages and assembles target/output/<board>/
+just flash-board BOARD=nanopi-r3s DEVICE=/dev/sdb
+```
+
+The board directory and the image name are decided in one place
+(`scripts/utils/build_layout.py`); every script in the chain resolves them through it. Two
+scripts that stage artifacts on their own take explicit path arguments:
+
+- `python3 scripts/build_uboot.py <board> --output-dir <dir> --configs-dir <dir>` — `--output-dir`
+  is the directory the caller will read `idbloader.img` / `u-boot.itb` back from (defaults to the
+  board's directory), `--configs-dir` is where prebuilt artifacts are looked for under
+  `board/<board>/uboot/` (defaults to the checkout's `configs/`). A flag that is present but empty
+  or blank exits 2 instead of falling back, because a fallback silently writes somewhere else.
+- Board names are validated by `scripts/utils/build_layout.py` before any path is built; anything
+  that is not `^[a-z0-9][a-z0-9._-]*$` — empty, `.`, `..`, a path separator, a leading `-` — is
+  refused rather than resolved.
+
+The firmware build chain is **Linux or WSL only**: it shells out to `truncate`,
+`/usr/sbin/mkfs.ext4`, `genimage`/`mtools` and a Docker-based U-Boot build. Native Windows is not
+supported; on a Windows-native invocation `wsl_main_guard` re-execs the entry into WSL instead of
+running it there.
+
 ### Embed the engine
 
 ```rust

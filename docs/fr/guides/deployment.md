@@ -47,12 +47,18 @@ L'approvisionnement d'un nouvel appareil suit ces étapes :
 
 ```mermaid
 flowchart TB
-    FLASH["Flasher le micrologiciel\n(just flash-sd)"] --> FIRST["Premier démarrage\nconsole série"]
+    FLASH["Flasher le micrologiciel\n(just flash-board <board> <device>)"] --> FIRST["Premier démarrage\nconsole série"]
     FIRST --> ID["Générer l'identité de l'appareil\n(/data/device.toml)"]
     ID --> NET["Configurer le réseau\n(WAN DHCP + LAN statique)"]
     NET --> REG["Enregistrer auprès d'entelecheia\n(handshake WebSocket)"]
     REG --> CFG["Appliquer le modèle de\nconfiguration spécifique"]
     CFG --> DONE["Appareil prêt\npour le déploiement sur site"]
+```
+
+Le flashage prend la carte et le périphérique comme arguments de la recette : `BOARD` n'a pas de valeur par défaut dans `just`, donc le nom seul de la recette échoue faute d'argument :
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### Identité de l'appareil

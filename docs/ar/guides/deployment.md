@@ -45,12 +45,18 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["فلاش البرنامج\n(just flash-sd)"] --> FIRST["الإقلاع الأول\nوحدة التحكم التسلسلية"]
+    FLASH["فلاش البرنامج\n(just flash-board <board> <device>)"] --> FIRST["الإقلاع الأول\nوحدة التحكم التسلسلية"]
     FIRST --> ID["توليد هوية الجهاز\n(/data/device.toml)"]
     ID --> NET["تكوين الشبكة\n(WAN DHCP + LAN static)"]
     NET --> REG["التسجيل مع entelecheia\n(مصافحة WebSocket)"]
     REG --> CFG["تطبيق قالب تكوين\nخاص بالجهاز"]
     CFG --> DONE["الجهاز جاهز\nللنشر الميداني"]
+```
+
+عند الفلاش يُمرَّر اسم اللوحة والجهاز كوسيطات للوصفة: لا قيمة افتراضية لـ `BOARD` في `just`، لذا يفشل اسم الوصفة وحده بسبب وسيط ناقص:
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### هوية الجهاز

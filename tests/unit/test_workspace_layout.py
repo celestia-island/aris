@@ -196,11 +196,29 @@ def load_source(name: str, path: Path):
     return module
 
 
+def load_layout():
+    """Register ``build_layout`` as imported from ``scripts/utils``.
+
+    Resolved the way the build scripts resolve it (``sys.path`` entry) rather
+    than by file path, so the module is the one the scripts actually import.
+    """
+    import importlib
+
+    utils_dir = str(ROOT / "scripts" / "utils")
+    if utils_dir not in sys.path:
+        sys.path.insert(0, utils_dir)
+    sys.modules.pop("build_layout", None)
+    return importlib.import_module("build_layout")
+
+
 def check_build_script() -> None:
     script = ROOT / "scripts" / "build.py"
-    # build.py does `import build_env`; preload it cache-free as well.
+    # build.py does `import build_env` / `build_layout`; preload both
+    # cache-free as well. build_layout's working directory is imported
+    # early by the artifact contract check, so it registers through it.
     sys.path.insert(0, str(ROOT / "scripts" / "utils"))
     load_source("build_env", ROOT / "scripts" / "utils" / "build_env.py")
+    load_layout()
     module = load_source("aris_build_script", script)
     seen: dict = {}
 

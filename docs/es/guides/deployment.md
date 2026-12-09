@@ -46,12 +46,18 @@ El aprovisionamiento de un nuevo dispositivo sigue estos pasos:
 
 ```mermaid
 flowchart TB
-    FLASH["Grabar firmware\n(just flash-sd)"] --> FIRST["Primer arranque\nconsola serial"]
+    FLASH["Grabar firmware\n(just flash-board <board> <device>)"] --> FIRST["Primer arranque\nconsola serial"]
     FIRST --> ID["Generar identidad del dispositivo\n(/data/device.toml)"]
     ID --> NET["Configurar red\n(WAN DHCP + LAN estática)"]
     NET --> REG["Registrar con entelecheia\n(handshake WebSocket)"]
     REG --> CFG["Aplicar plantilla de\nconfiguración del dispositivo"]
     CFG --> DONE["Dispositivo listo\npara despliegue en campo"]
+```
+
+Al grabar se pasan la placa y el dispositivo como argumentos de la receta: `BOARD` no tiene valor por defecto en `just`, así que usar solo el nombre de la receta falla por argumento faltante:
+
+```bash
+just flash-board nanopi-r3s /dev/sdX
 ```
 
 ### Identidad del dispositivo
