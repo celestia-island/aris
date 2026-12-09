@@ -221,14 +221,24 @@ if __name__ == "__main__":
         print(f"build_uboot: {exc}", file=sys.stderr)
         sys.exit(2)
 
+    # One gate for the board name, before any path is built from it. Without
+    # this the name only reached ``board_name`` on the default-directory path,
+    # so an explicit ``--output-dir`` left ``configs/board/<board>/uboot`` — the
+    # prebuilt lookup — unguarded.
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        print(f"build_uboot: {exc}", file=sys.stderr)
+        sys.exit(2)
+
     # The destination is created by whoever writes into it —
     # build_uboot_docker creates its own before it does anything else, and the
     # prebuilt branch gets it made in obtain_uboot. This entry keeps no copy of
     # that step, so there is one place to keep right, not two.
     out = Path(output_arg) if output_arg is not None else None
     if out is None:
-        out = build_layout.board_output_dir(PROJECT_ROOT, args.board)
-    result = obtain_uboot(args.board, out, force_build=args.build,
+        out = build_layout.board_output_dir(PROJECT_ROOT, board)
+    result = obtain_uboot(board, out, force_build=args.build,
                           configs_root=Path(configs_arg) if configs_arg is not None else None)
     if result:
         print("\nU-Boot artifacts:")

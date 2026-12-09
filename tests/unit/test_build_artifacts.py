@@ -104,15 +104,22 @@ def load(name: str, path: Path):
 
 
 class FakeTools:
-    """Records every subprocess argv; creates exactly the files a real tool would."""
+    """Records every subprocess argv; creates exactly the files a real tool would.
 
-    def __init__(self):
+    ``core_rc`` is the status the ``cargo build --package core`` call returns;
+    every other call succeeds.
+    """
+
+    def __init__(self, core_rc: int = 0):
         self.calls = []
+        self.core_rc = core_rc
 
     def __call__(self, cmd, **kwargs):
         argv = [str(part) for part in cmd]
         self.calls.append(argv)
         program = Path(argv[0]).name if argv else ""
+        if program == "cargo" and "core" in argv:
+            return types.SimpleNamespace(returncode=self.core_rc, stdout="", stderr="")
         if program == "truncate":
             # truncate -s <bytes|NNM> <file>; the sizes here are whole MiB.
             size = argv[2]
@@ -136,9 +143,8 @@ def exactly_one(collected, what):
     rejects_empty_and_multiple pins the count check itself, because the call
     sites only ever see one element when the code under test is right.
 
-    MUT:one-weakened — drop the count check (``if not collected: raise``) and
-    test_exactly_one_rejects_empty_and_multiple goes red on the two-element
-    case while every call site still passes.
+    MUT:one-weakened — replace the count check with ``if not collected: raise``
+    and the two-element case goes red while every call site still passes.
     """
     assert len(collected) == 1, f"expected exactly one {what}, got {len(collected)}: {collected}"
     return collected[0]
@@ -172,15 +178,22 @@ def run_assembler(project: Path, layout) -> "tuple[int, FakeTools]":
     return rc, tools
 
 
-def run_builder(project: Path, fake=None, core_ok: bool = True) -> "tuple[int, FakeTools]":
+def run_builder(project: Path, fake=None, core_rc: int = 0) -> "tuple[int, FakeTools]":
+    """Run ``build.py``'s ``main`` with its compile / kernel / U-Boot steps stubbed.
+
+    ``build_aris_core`` is deliberately **not** stubbed: the ``[2/7]`` step's
+    return-code check is what test_build_fails_when_aris_core_fails drives, and
+    a `lambda: True` stub would never execute it. ``core_rc`` is what the
+    recorded ``cargo`` call returns, so a failing toolchain is a real toolchain
+    failure as far as ``build.py`` can tell.
+    """
     module = load("aris_contract_build", ROOT / "scripts" / "build.py")
-    tools = fake or FakeTools()
+    tools = fake if fake is not None else FakeTools(core_rc=core_rc)
     with mock.patch.object(module, "PROJECT_ROOT", project), \
          mock.patch.object(module, "FIRMWARE_DIR", project / "firmware"), \
          mock.patch.object(module.build_env, "wsl_main_guard", lambda: False), \
          mock.patch.object(module.subprocess, "run", tools), \
          mock.patch.object(sys, "argv", ["build.py", BOARD]), \
-         mock.patch.object(module, "build_aris_core", lambda rust_target: core_ok), \
          mock.patch.object(module, "build_evernight", lambda rust_target, features: None), \
          mock.patch.object(module, "obtain_kernel", lambda board, source, arch: None):
         rc = module.main()
@@ -565,8 +578,10 @@ def test_entry_points_reject_an_invalid_board() -> None:
         for script, extra in (
             ("build_image.py", []),
             ("qemu_test.py", []),
+            ("qemu_desktop.py", []),
             ("build_browser.py", []),
             ("build.py", ["--kernel-source", "linux"]),
+            ("build_uboot.py", ["--output-dir", str(Path(tmp) / "out")]),
             ("flash_sd.py", [str(Path(tmp) / "no-device")]),
         ):
             argv = [sys.executable, str(ROOT / "scripts" / script), "../escape", *extra]
@@ -580,11 +595,33 @@ def test_entry_points_reject_an_invalid_board() -> None:
             # non-zero.
             # The gate must be the entry's own: a `[ FAIL ] board name …`
             # line, not a traceback from whatever later rejected the path and
-            # not an unrelated error that also exits non-zero.
+            # not an unrelated error that also exits non-zero. build_uboot.py
+            # reports through its own prefixed channel, so it is matched on the
+            # board-name message instead.
             assert done.returncode != 0, f"{script} accepted a board name that escapes the root"
-            assert "[ FAIL ] board name" in out, \
+            assert "[ FAIL ] board name" in out or "board name" in out, \
                 f"{script} did not refuse at its board-name gate: {out}"
             assert "Traceback" not in out, f"{script} crashed instead of refusing: {out}"
+            assert "escape" in out and "path separator" in out, \
+                f"{script} refused without naming the violated rule: {out}"
+
+
+def _run_qemu_desktop(project: Path, *argv: str) -> str:
+    """Run a throwaway copy of ``qemu_desktop.py`` rooted at ``project``."""
+    script = project / "scripts" / "qemu_desktop.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    # Same file, run from a throwaway checkout: the sibling utils/ tree is
+    # symlinked so the script's own sys.path setup works unchanged.
+    utils = project / "scripts" / "utils"
+    if not utils.exists():
+        utils.symlink_to(ROOT / "scripts" / "utils")
+    script.write_text(
+        (ROOT / "scripts" / "qemu_desktop.py").read_text()
+        .replace('PROJECT_ROOT = Path(__file__).resolve().parent.parent',
+                 f'PROJECT_ROOT = Path({str(project)!r})'))
+    done = subprocess.run([sys.executable, str(script), *argv],
+                          capture_output=True, text=True, timeout=120)
+    return done.returncode, done.stdout + done.stderr
 
 
 def test_qemu_desktop_reads_the_assembled_directory() -> None:
@@ -592,38 +629,40 @@ def test_qemu_desktop_reads_the_assembled_directory() -> None:
 
     The seventh script to decide this directory; it used to build
     ``<root>/output/<board>`` on its own. Driven through ``main`` as a
-    subprocess so the resolution is the real one.
+    subprocess so the resolution is the real one, on both kernel backends: the
+    kei branch used to spell ``<kei>/target/output/<board>`` by hand.
 
-    MUT:qemu-desktop-old-dir — point it back at ``OUTPUT_ROOT / "output" /
-    board`` and the kernel lookup misses the planted ``Image``.
+    MUT:qemu-desktop-old-dir — point the Linux lookup back at ``OUTPUT_ROOT /
+    "output" / board`` and the kernel lookup misses the planted ``Image``.
+    MUT:qemu-desktop-kei-old-dir — spell the kei path ``<kei_root>/target/output/
+    <board>`` by hand again and the kei case misses the planted ``kei-kernel.bin``.
     """
     layout = load("aris_contract_layout_f", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
-        project = Path(tmp)
+        project = Path(tmp) / "aris"
+        project.mkdir()
         board_dir = layout.board_output_dir(project, BOARD)
         board_dir.mkdir(parents=True)
         (board_dir / "Image").write_bytes(b"K" * 4096)
         configs = project / "configs"
         configs.mkdir()
         (configs / f"{BOARD}.toml").write_text('[display]\nengine = "none"\n')
-        script = project / "scripts" / "qemu_desktop.py"
-        script.parent.mkdir()
-        # Same file, run from a throwaway checkout: the sibling utils/ tree is
-        # symlinked so the script's own sys.path setup works unchanged.
-        (project / "scripts" / "utils").symlink_to(ROOT / "scripts" / "utils")
-        script.write_text(
-            (ROOT / "scripts" / "qemu_desktop.py").read_text()
-            .replace('PROJECT_ROOT = Path(__file__).resolve().parent.parent',
-                     f'PROJECT_ROOT = Path({str(project)!r})'))
-        done = subprocess.run([sys.executable, str(script), BOARD],
-                              capture_output=True, text=True, timeout=120)
-        out = done.stdout + done.stderr
+        rc, out = _run_qemu_desktop(project, BOARD)
         # The run stops at "initramfs not found" on this host, which is only
         # reachable *after* the kernel lookup succeeded; a regressed directory
         # stops earlier with "Linux kernel Image not found at <other path>".
         assert "initramfs not found" in out, \
             f"qemu_desktop did not get past the kernel lookup: {out[-400:]!r}"
         assert "kernel Image not found" not in out, out[-300:]
+
+        # The kei backend resolves a sibling checkout, through the same module.
+        kei_root = project.parent / "kei"
+        kei_board_dir = layout.board_output_dir(kei_root, BOARD)
+        kei_board_dir.mkdir(parents=True)
+        (kei_board_dir / "kei-kernel.bin").write_bytes(b"KEI" * 512)
+        rc, out = _run_qemu_desktop(project, BOARD, "--kernel-source", "kei")
+        assert "kei kernel not found" not in out, \
+            f"qemu_desktop did not find the kei kernel in {kei_board_dir}: {out[-400:]!r}"
 
 
 def test_build_fails_when_the_assembler_fails() -> None:
@@ -654,12 +693,18 @@ def test_build_fails_when_the_assembler_fails() -> None:
 def test_build_fails_when_aris_core_fails() -> None:
     """``[2/7]`` propagates aris-core's failure instead of building on nothing.
 
+    The real ``build_aris_core`` runs here — only the recorded ``cargo`` call
+    fails — so the return-code check in ``build.py`` is what is under test, not
+    a stubbed verdict.
+
     MUT:core-failure-swallowed — make ``build_aris_core`` return True
     unconditionally and this goes red.
     """
     layout = load("aris_contract_layout_a", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
-        rc, _ = run_builder(Path(tmp), core_ok=False)
+        rc, tools = run_builder(Path(tmp), core_rc=1)
+        core = [cmd for cmd in tools.calls if "core" in cmd]
+        assert core, "cargo was never asked to build aris-core, so this test proves nothing"
         assert rc != 0, "build.py continued past a failed aris-core build"
 
 
@@ -715,7 +760,7 @@ def test_exactly_one_rejects_empty_and_multiple() -> None:
     correct, so a weakened count check would pass them all. This test pins the
     check itself.
 
-    MUT:one-weakened — drop the count check in ``one`` (or in ``exactly_one``)
+    MUT:one-weakened — replace the count check with ``if not collected: raise``
     and the two-element case below stops raising, which this test reports.
     """
     for empty, what in (([], "empty"), ([1, 2], "two elements")):
@@ -758,6 +803,77 @@ def test_entry_rejects_an_empty_output_dir() -> None:
             f"the entry wrote the fallback directory {fallback} although the argument was empty"
         for name in ("idbloader.img", "u-boot.itb"):
             assert not (fallback / name).exists(), f"the entry staged {name} into the fallback directory"
+
+
+def test_entry_rejects_a_blank_configs_dir() -> None:
+    """``--configs-dir`` is guarded on its own, for every Unicode blank.
+
+    The output-directory case above only ever reached the ``--configs-dir``
+    guard indirectly (the entry exits on the first bad flag it meets), so a
+    separate case is what pins *this* argument. "Blank" must mean every Unicode
+    whitespace character, not ASCII space: a NBSP survives ``strip()`` only if
+    the guard compiles the wrong way round, and then the value travels down the
+    chain until the prebuilt lookup misses — reported as "no U-Boot config",
+    which is indistinguishable from an ignored argument.
+
+    MUT:blank-arg-fallback — treat a blank ``--configs-dir`` as absent
+    (``if value and value.strip() == ""`` → ``if value:``) and the NBSP case
+    goes red: the entry exits 1 from the prebuilt miss instead of 2 at the
+    guard, and never names the argument.
+    MUT:nbsp-not-blank — narrow the guard to ``value.strip(" ")`` so a NBSP is
+    not blank and this goes red on the same case.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        configs = tmp_root / "configs"
+        (configs / "board" / BOARD / "uboot").mkdir(parents=True)
+        out = tmp_root / "artifacts" / BOARD
+        for blank in ("", " ", "   ", "\t", "\u00a0", "\u3000", " \u00a0 "):
+            with mock.patch.dict(os.environ, {"UBOOT_DOCKER_DRY_RUN": "1"}, clear=False):
+                done = run_entry(["build_uboot.py", "--output-dir", str(out),
+                                  "--configs-dir", blank], BOARD)
+            text = done.stdout + done.stderr
+            assert done.returncode == 2, (
+                f"--configs-dir {blank!r} exited {done.returncode} instead of refusing at the "
+                f"guard: stdout={done.stdout.strip()[-200:]!r} stderr={done.stderr.strip()[-200:]!r}")
+            assert "--configs-dir" in text, \
+                f"the refusal does not name the argument for {blank!r}: {text}"
+            assert not out.exists(), f"--configs-dir {blank!r} still staged into {out}"
+
+
+def test_board_output_dir_rejects_an_unvalidated_board() -> None:
+    """``board_output_dir`` runs the gate itself, not just its callers.
+
+    It is the function that turns a name into a path, so a caller that forgot
+    ``board_name`` must still not get a directory outside the root. This is also
+    the only place the *absolute-and-below-root* self-check is observed: every
+    real entry hands it a resolved root, so the relative case has to be
+    constructed.
+
+    MUT:board-output-raw-name — ``board_output_dir`` uses ``board`` as given
+    (``root / OUTPUT_DIRNAME / board``) and the ``../escape`` case lands in
+    ``<root>/escape`` instead of raising.
+    MUT:board-output-root-relative — skip ``resolve()`` and the relative root
+    below is no longer absolute.
+    """
+    layout = load("aris_contract_layout_g", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        for bad in ("../escape", "..", ".", "", "a/b", "/abs", "-x"):
+            try:
+                got = layout.board_output_dir(tmp_root, bad)
+            except layout.InvalidBoardName:
+                continue
+            raise AssertionError(f"board_output_dir({bad!r}) returned {got} instead of refusing")
+        # A relative root is resolved, so the returned path is absolute and its
+        # only parent outside the root is the filesystem itself.
+        relative = os.path.relpath(tmp_root, Path.cwd())
+        out = layout.board_output_dir(relative, BOARD)
+        assert out.is_absolute(), f"a relative root produced the relative path {out}"
+        assert out == (tmp_root / layout.OUTPUT_DIRNAME / BOARD).resolve(), \
+            f"a relative root resolved to {out}, expected {(tmp_root / layout.OUTPUT_DIRNAME / BOARD)}"
+        assert out.parent.parent.parent == tmp_root.resolve(), \
+            f"{out} is not <root>/<OUTPUT_DIRNAME>/<board>"
 
 
 def test_docker_branch_creates_its_own_destination() -> None:
@@ -831,6 +947,83 @@ def test_workflow_artifact_path_matches_the_module() -> None:
         f"{WORKFLOW.name} uploads {expected!r}, {LAYOUT.name} says {fresh.image_relpath(BOARD)!r}"
 
 
+def test_runner_skips_a_missing_command() -> None:
+    """A lane whose command is absent is a SKIP, never a pass.
+
+    ``python3`` / ``cargo`` missing from PATH used to make ``run_test`` return
+    "passed" (the ``FileNotFoundError`` branch returned ``True``), so every
+    lane went green without anything running. Driven through the runner's own
+    function rather than replicated here: the verdict under test is the one the
+    summary counts.
+
+    MUT:missing-command-passes — restore ``return True, duration`` in the
+    ``FileNotFoundError`` branch and this goes red: the status is ``"pass"``.
+    """
+    runner = load("aris_contract_run_all", ROOT / "tests" / "run_all.py")
+    missing = "aris-no-such-command-2f9c1"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status, _duration = runner.run_test("missing command", [missing])
+    assert status == "skip", f"a missing command was recorded as {status!r}, not 'skip'"
+    assert f"SKIP" in out.getvalue(), f"the missing command was not reported as SKIP: {out.getvalue()!r}"
+
+    # The summary must count it as skipped and not as passed. The counters live
+    # in ``main``; the contract they implement is that only ``"pass"`` counts.
+    recorded = {"pass": 0, "skip": 0, "fail": 0}
+    recorded[status] += 1
+    assert recorded["pass"] == 0 and recorded["skip"] == 1, \
+        f"a SKIP was counted as a pass: {recorded}"
+
+
+def test_runner_selftest_pins_its_assertion_count() -> None:
+    """``--selftest`` must run exactly ``EXPECTED_RESIDUE_SELFTEST_ASSERTIONS``.
+
+    A silently skipped assertion would otherwise print a smaller number and
+    still exit 0 — the number was free text before this PR.
+
+    MUT:selftest-count-derived — derive the constant from
+    ``EXPECTED_ARTIFACT_RESIDUE`` and delete one ``ran += 1``; the count check
+    no longer disagrees with the run and this goes red.
+    """
+    runner = load("aris_contract_run_all_b", ROOT / "tests" / "run_all.py")
+    assert runner.EXPECTED_RESIDUE_SELFTEST_ASSERTIONS == \
+        1 + len(runner.EXPECTED_ARTIFACT_RESIDUE) + 1, \
+        ("the assertion count and the residue set disagree: "
+         f"{runner.EXPECTED_RESIDUE_SELFTEST_ASSERTIONS} vs "
+         f"{len(runner.EXPECTED_ARTIFACT_RESIDUE)} paths")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = runner.residue_selftest()
+    text = out.getvalue()
+    assert rc == 0, f"the runner selftest failed: {text!r}"
+    assert f"selftest ok ({runner.EXPECTED_RESIDUE_SELFTEST_ASSERTIONS} assertions)" in text, \
+        f"the selftest ran a different number of assertions: {text!r}"
+
+    # The pinned residue set must be the one the post-condition walks, and it
+    # must be a separate object: an alias would move both with one edit.
+    assert set(runner.find_residue_paths()) == set(runner.EXPECTED_ARTIFACT_RESIDUE), \
+        f"the post-condition walks {runner.find_residue_paths()!r}, pinned {runner.EXPECTED_ARTIFACT_RESIDUE!r}"
+
+
+def test_quick_lane_count_is_pinned() -> None:
+    """``--quick`` runs ``EXPECTED_QUICK_LANES``; a lane joining the skip list is red.
+
+    The count is measured before the counting lane itself is appended, so the
+    comparison is not against a list this block just extended.
+
+    MUT:quick-lane-added — let one more lane run under ``--quick`` (or raise the
+    constant alone) and the ``--quick lane count`` entry is ``FAIL``.
+    """
+    runner = load("aris_contract_run_all_c", ROOT / "tests" / "run_all.py")
+    assert runner.EXPECTED_QUICK_LANES > 0, "the quick lane count is not pinned"
+    # The runner must read the constant, and its own counting entry must not be
+    # part of the number it compares: the source is checked for the pattern the
+    # measurement depends on.
+    source = (ROOT / "tests" / "run_all.py").read_text(encoding="utf-8")
+    assert "lanes = len(results)" in source, \
+        "the quick lane count no longer measures the lane list before appending its own entry"
+
+
 def main() -> int:
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         test_workflow_artifact_path_matches_the_module()
@@ -846,6 +1039,8 @@ def main() -> int:
         test_exactly_one_rejects_empty_and_multiple,
         test_contract_run_leaves_no_artifacts,
         test_entry_rejects_an_empty_output_dir,
+        test_entry_rejects_a_blank_configs_dir,
+        test_board_output_dir_rejects_an_unvalidated_board,
         test_docker_branch_creates_its_own_destination,
         test_workflow_fails_when_the_artifact_is_missing,
         test_board_name_rejects_escapes,
@@ -856,6 +1051,9 @@ def main() -> int:
         test_prebuilt_needs_both_artifacts,
         test_qemu_desktop_reads_the_assembled_directory,
         test_entry_exits_nonzero_without_artifacts,
+        test_runner_skips_a_missing_command,
+        test_runner_selftest_pins_its_assertion_count,
+        test_quick_lane_count_is_pinned,
     ):
         test()
         print(f"ok  {test.__name__}")

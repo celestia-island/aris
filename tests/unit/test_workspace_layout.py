@@ -199,11 +199,8 @@ def load_source(name: str, path: Path):
 def load_layout():
     """Register ``build_layout`` as imported from ``scripts/utils``.
 
-    Resolved the way the build scripts resolve it (``sys.path`` entry), not by
-    file path: a file-path registration leaves ``module.__file__`` pointing at
-    the test's own copy, and the tests that read the layout source from
-    ``build_layout.__file__`` would then inspect that copy instead of the
-    shipped module.
+    Resolved the way the build scripts resolve it (``sys.path`` entry) rather
+    than by file path, so the module is the one the scripts actually import.
     """
     import importlib
 

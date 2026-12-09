@@ -4,13 +4,20 @@
 Pure-Python assembly (no Docker needed). All partitions use ext4 because
 U-Boot supports ext4 and it eliminates the FAT/mtools dependency.
 
-Produces sdcard.img flashable with:
-    dd if=sdcard.img of=/dev/sdX bs=4M conv=fsync
-    bmaptool copy sdcard.img /dev/sdX
+Reads the staging tree ``scripts/build.py`` leaves behind and writes both it
+and the image into ``target/output/<board>/`` (the one owner of that path is
+``scripts/utils/build_layout.py``). Every command below is therefore run from
+the repository root with ``<board>/sdcard.img``:
+
+    dd if=target/output/<board>/sdcard.img of=/dev/sdX bs=4M conv=fsync
+    bmaptool copy target/output/<board>/sdcard.img /dev/sdX
 
 For Rockchip eMMC flashing via USB (maskrom mode):
     rkdeveloptool db MiniLoaderAll.bin
-    rkdeveloptool wl 0 sdcard.img
+    rkdeveloptool wl 0 target/output/<board>/sdcard.img
+
+Linux or WSL only: the assembly shells out to ``truncate`` and
+``/usr/sbin/mkfs.ext4``, neither of which exists on a native Windows host.
 
 Usage:
     python3 scripts/build_image.py nanopi-r3s

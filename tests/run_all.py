@@ -30,18 +30,19 @@ ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 #: report a false positive after any real build.
 ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
-#: The residue set itself is pinned outside the tuple that the check reads, so
-#: dropping a member reddens the selftest instead of silently narrowing it.
+#: The residue set, pinned **outside** the tuple the post-condition reads, so a
+#: member removed from :data:`ARTIFACT_RESIDUE` is caught instead of quietly
+#: narrowing the check. Same idea as ``EXPECTED_SELFTEST_ASSERTIONS`` in
+#: ``scripts/check_capabilities.py``. Changing the set on purpose means
+#: changing this line too — which is the point.
 EXPECTED_ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
-#: Number of assertions ``selftest()`` must run; a silently skipped check would
-#: otherwise print a smaller number and still exit 0 (same idea as
-#: ``EXPECTED_SELFTEST_ASSERTIONS`` in ``scripts/check_capabilities.py``).
-#: one set-equality check, two per planted path (reported, then clean),
-#: and one final clean re-check.
-#: one set-equality check, two per planted path (reported, then clean),
-#: plus the final clean-tree check.
-EXPECTED_RESIDUE_SELFTEST_ASSERTIONS = 1 + 2 * len(EXPECTED_ARTIFACT_RESIDUE) + 2
+#: Number of assertions :func:`residue_selftest` must run, pinned outside it.
+#: One set-equality check, one per planted path (each must be reported), and one
+#: final clean-tree check — ``1 + len(EXPECTED_ARTIFACT_RESIDUE) + 1``.
+#: Written as a literal on purpose: deriving it from the residue tuple would let
+#: a deleted ``ran += 1`` follow the tuple it is supposed to disagree with.
+EXPECTED_RESIDUE_SELFTEST_ASSERTIONS = 4
 
 #: Lanes a ``--quick`` run must execute. A lane that quietly joins the skip list
 #: would otherwise only show up as a smaller total.
@@ -49,12 +50,7 @@ EXPECTED_QUICK_LANES = 15
 
 
 def find_residue_paths():
-    """The residue paths the post-condition is built from.
-
-    Read by both :func:`find_residue` and :func:`residue_selftest`, so the
-    selftest compares against what the post-condition really walks, not
-    against ``root`` taken from the environment.
-    """
+    """The residue paths the post-condition is built from."""
     return tuple(ARTIFACT_RESIDUE)
 
 
@@ -66,11 +62,12 @@ def find_residue(root=None):
 
 
 def report_residue(root=None):
-    """Report the residue; True when the tree is clean.
+    """Post-condition: report the residue; True when the tree is clean.
 
     This is a **post-condition of the runner**, outside the test files: a check
     that proves itself from inside one body cannot be protected from the same
-    edit that weakens it.
+    edit that weakens it. Its inverse is :func:`residue_selftest`, which runs on
+    a planted tree on a different code path.
     """
     residue = find_residue(root)
     for path in residue:
@@ -81,39 +78,76 @@ def report_residue(root=None):
     return True
 
 
-def residue_selftest() -> int:
-    """Prove :func:`report_residue` can fail — it is the inverse verdict.
+def selftest_set_is_pinned() -> int:
+    """Assertion 1: the set the post-condition reads is the pinned one.
 
-    It plants every path in :data:`EXPECTED_ARTIFACT_RESIDUE` (the pinned copy,
-    not the tuple the check reads, so removing a member from the check is caught
-    here) and requires each one to be reported. Clean-up then re-checks the
-    clean direction.
+    A set-equality check, not a tuple-order check: order is not a fact anyone
+    relies on. Returns 1 on failure, 0 when it holds.
+    """
+    got = set(find_residue_paths())
+    if got != set(EXPECTED_ARTIFACT_RESIDUE):
+        print(f"  [!!] residue set is {sorted(got)!r}, pinned {sorted(EXPECTED_ARTIFACT_RESIDUE)!r}")
+        return 1
+    return 0
+
+
+def selftest_reports_a_planted_path(tmp):
+    """Assertion 2: every planted path is reported (the "dirty" direction).
+
+    This is the inverse verdict of :func:`report_residue` and it is why the
+    post-condition cannot be trivialised: making the post-condition return True
+    unconditionally makes *this* fail.
+
+    Returns ``(failed, assertions)`` — kept apart on purpose, because a single
+    int cannot say both "how many ran" and "did any fail" without the caller
+    reading a non-zero count as a failure.
+    """
+    assertions = 0
+    for rel in EXPECTED_ARTIFACT_RESIDUE:
+        planted = os.path.join(tmp, rel)
+        os.makedirs(planted, exist_ok=True)
+        assertions += 1
+        if report_residue(tmp):
+            print(f"  [!!] planted residue {rel!r} was not reported")
+            return True, assertions
+        os.rmdir(planted)
+    return False, assertions
+
+
+def selftest_reports_a_clean_tree(tmp) -> int:
+    """Assertion 3: a clean tree is reported clean (the "clean" direction).
+
+    The opposite failure to the one above: making the post-condition reject
+    everything must not pass as "the check works".
+    """
+    if not report_residue(tmp):
+        print("  [!!] a clean tree was reported as dirty")
+        return 1
+    return 0
+
+
+def residue_selftest() -> int:
+    """Prove :func:`report_residue` can fail — and can pass — on known inputs.
+
+    Three assertions with **opposite** failure directions, each its own
+    function, so neither "always True" nor "always False" survives both. The
+    planted paths come from :data:`EXPECTED_ARTIFACT_RESIDUE` (the pinned copy),
+    not from the tuple the post-condition reads.
     """
     import tempfile
 
     ran = 0
-    expected = EXPECTED_ARTIFACT_RESIDUE
-    # Compare what the check *actually reads*, through the same helper the
-    # post-condition uses: editing ARTIFACT_RESIDUE alone must be caught here.
     ran += 1
-    if tuple(find_residue_paths()) != tuple(expected):
-        print(f"  [!!] residue set is {find_residue_paths()!r}, expected {expected!r}")
+    if selftest_set_is_pinned():
         return 1
     with tempfile.TemporaryDirectory() as tmp:
-        for rel in expected:
-            planted = os.path.join(tmp, rel)
-            os.makedirs(planted)
-            ran += 1
-            if report_residue(tmp):
-                print(f"  [!!] planted residue {rel!r} was not reported")
-                return 1
-            ran += 1
-            os.rmdir(planted)
-    ran += 1
-    if not report_residue(tmp):
-        print("  [!!] a clean tree was reported as dirty")
-        return 1
-    ran += 1
+        failed, assertions = selftest_reports_a_planted_path(tmp)
+        ran += assertions
+        if failed:
+            return 1
+        ran += 1
+        if selftest_reports_a_clean_tree(tmp):
+            return 1
     if ran != EXPECTED_RESIDUE_SELFTEST_ASSERTIONS:
         print(f"SELFTEST FAIL: expected {EXPECTED_RESIDUE_SELFTEST_ASSERTIONS} "
               f"assertions, ran {ran}")
@@ -266,10 +300,17 @@ def main():
     # Post-condition: the run must not have left build artifacts in the tree.
     results.append(("No build artifacts left behind",
         ("pass" if report_residue() else "fail", 0.0)))
-    if args.quick and len(results) != EXPECTED_QUICK_LANES:
-        print(f"  [!!] --quick ran {len(results)} lanes, expected {EXPECTED_QUICK_LANES}")
-        results.append(("--quick lane count",
-                        ("pass" if len(results) == EXPECTED_QUICK_LANES else "fail", 0.0)))
+    if args.quick:
+        # ``lanes`` is the number of lanes this run executed, counted on the
+        # list as it stands now; the result below is appended *after* the
+        # measurement. The earlier version appended its own failing entry and
+        # then compared, so a lane that quietly joined the skip list only ever
+        # changed the count it was being compared against.
+        lanes = len(results)
+        results.append((f"--quick lane count ({lanes}/{EXPECTED_QUICK_LANES})",
+                        ("pass" if lanes == EXPECTED_QUICK_LANES else "fail", 0.0)))
+        if lanes != EXPECTED_QUICK_LANES:
+            print(f"  [!!] --quick ran {lanes} lanes, expected {EXPECTED_QUICK_LANES}")
 
     passed = skipped = 0
     failed = 0

@@ -39,6 +39,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_layout  # noqa: E402  (path setup above)
+import cli_format as cf  # noqa: E402  (path setup above)
 
 CONFIGS_DIR = PROJECT_ROOT / "configs"
 # Board directories come from the layout module; this script only reads them.
@@ -128,9 +129,18 @@ def main():
                        help="Override QEMU display backend (sdl/gtk/none/vnc=:0)")
     args = parser.parse_args()
 
+    # One gate for the board name, before it is used to open a config file or
+    # build any path: a name that escapes must be refused as such, not reported
+    # later as "Board config not found".
+    try:
+        board = build_layout.board_name(args.board)
+    except build_layout.InvalidBoardName as exc:
+        cf.fail(str(exc))
+        return 2
+
     # Load board config
     import tomllib
-    config_path = CONFIGS_DIR / f"{args.board}.toml"
+    config_path = CONFIGS_DIR / f"{board}.toml"
     if not config_path.exists():
         print(f"ERROR: Board config not found: {config_path}")
         sys.exit(1)
@@ -141,26 +151,21 @@ def main():
     display_section = config.get("display", {})
     engine = display_section.get("engine", "none")
     if engine == "none":
-        print(f"WARNING: Board '{args.board}' has display engine = 'none' (headless)")
+        print(f"WARNING: Board '{board}' has display engine = 'none' (headless)")
     else:
         res = display_section.get("resolution", [1024, 768])
         url = display_section.get("kiosk_url", "http://127.0.0.1:8080/")
-        print(f"[desktop] Board: {args.board}")
+        print(f"[desktop] Board: {board}")
         print(f"[desktop] Engine: {engine}")
         print(f"[desktop] Resolution: {res[0]}x{res[1]}")
         print(f"[desktop] Kiosk URL: {url}")
 
     # Find kernel
-    try:
-        board = build_layout.board_name(args.board)
-    except build_layout.InvalidBoardName as exc:
-        cf.fail(str(exc))
-        return 2
     board_output = build_layout.board_output_dir(OUTPUT_ROOT, board)
     if args.kernel_source == "kei":
         # Look for kei kernel in sibling directory
         kei_root = PROJECT_ROOT.parent / "kei"
-        kernel = kei_root / "target" / "output" / args.board / "kei-kernel.bin"
+        kernel = build_layout.board_output_dir(kei_root, board) / "kei-kernel.bin"
         if not kernel.exists():
             # Fallback to QEMU ELF
             kernel = kei_root / "target" / "osdk" / "aster-kernel" / "aster-kernel-osdk-bin.qemu_elf"
@@ -216,4 +221,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
