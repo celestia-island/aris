@@ -47,7 +47,7 @@ L'approvisionnement d'un nouvel appareil suit ces étapes :
 
 ```mermaid
 flowchart TB
-    FLASH["Flasher le micrologiciel\n(just flash-sd)"] --> FIRST["Premier démarrage\nconsole série"]
+    FLASH["Flasher le micrologiciel\n(just flash-board)"] --> FIRST["Premier démarrage\nconsole série"]
     FIRST --> ID["Générer l'identité de l'appareil\n(/data/device.toml)"]
     ID --> NET["Configurer le réseau\n(WAN DHCP + LAN statique)"]
     NET --> REG["Enregistrer auprès d'entelecheia\n(handshake WebSocket)"]

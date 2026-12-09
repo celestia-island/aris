@@ -186,10 +186,6 @@ def load_source(name: str, path: Path):
     bytecode — observed on this very test while mutating ``cwd=FIRMWARE_DIR``
     to ``cwd=PROJECT_ROOT`` (both 12 characters): the restored source was
     correct, the test still saw the mutant.
-
-    ``register=False`` is for modules executed only for their side effects
-    (``reload_layout`` below): the registered copy is expected to be the one
-    imported from the real ``scripts/utils`` directory.
     """
     import types
 
@@ -216,16 +212,6 @@ def load_layout():
         sys.path.insert(0, utils_dir)
     sys.modules.pop("build_layout", None)
     return importlib.import_module("build_layout")
-
-
-def reload_layout():
-    """Drop the registered ``build_layout`` so the next ``load_layout`` re-executes it.
-
-    The artifact contract re-reads the layout module after the test module has
-    been rewritten in place: without this the contract would grade the copy
-    imported at start-up rather than the one just changed.
-    """
-    sys.modules.pop("build_layout", None)
 
 
 def check_build_script() -> None:

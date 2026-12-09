@@ -171,7 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", action="store_true", help="Build from source (Docker)")
     args = parser.parse_args()
 
-    out = PROJECT_ROOT / "output" / args.board
+    out = PROJECT_ROOT / "target" / "output" / args.board
     out.mkdir(parents=True, exist_ok=True)
     result = obtain_uboot(args.board, out, force_build=args.build)
     if result:

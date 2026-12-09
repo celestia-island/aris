@@ -45,7 +45,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["燒錄韌體\n(just flash-sd)"] --> FIRST["首次啟動\n序列埠控制台"]
+    FLASH["燒錄韌體\n(just flash-board)"] --> FIRST["首次啟動\n序列埠控制台"]
     FIRST --> ID["生成裝置身分\n(/data/device.toml)"]
     ID --> NET["設定網路\n(WAN DHCP + LAN 靜態)"]
     NET --> REG["註冊到 entelecheia\n(WebSocket 交握)"]

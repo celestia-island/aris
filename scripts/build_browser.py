@@ -54,6 +54,7 @@ except ModuleNotFoundError:
 
 sys.path.insert(0, str(Path(__file__).parent / "utils"))
 import build_env
+import build_layout
 import cli_format as cf
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -313,7 +314,7 @@ def main() -> int:
         cf.ok("  headless 模式（engine=none），跳过浏览器构建")
         return 0
 
-    output_dir = PROJECT_ROOT / "target" / "output" / args.board
+    output_dir = build_layout.board_output_dir(PROJECT_ROOT, args.board)
     rootfs = output_dir / "rootfs"
     (rootfs / "usr" / "bin").mkdir(parents=True, exist_ok=True)
 

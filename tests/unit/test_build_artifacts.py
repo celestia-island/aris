@@ -29,6 +29,15 @@ MUT:assembler-dir-drift — point ``build_image.py`` back at ``output/<board>``
     rootfs is not found: "Rootfs not found", exit 1).
 MUT:flasher-name-drift — point ``flash_sd.py`` back at ``*/image.img`` and
     test_flasher_resolves_the_assembled_image goes red.
+MUT:flasher-oldest-wins — reverse the mtime sort (``images[-1:]`` →
+    ``images[:1]``, same length) in ``find_latest_image`` and
+    the same test goes red on the board-less branch.
+MUT:qemu-image-name-drift — point ``qemu_test.py`` back at
+    ``output_dir / "image.img"`` and test_qemu_boots_the_assembled_image goes
+    red.
+MUT:browser-dir-drift — point ``build_browser.py`` back at
+    ``PROJECT_ROOT / "output" / board`` and
+    test_browser_stages_into_the_assembled_rootfs goes red.
 MUT:workflow-path-drift — put ``output/…`` back into the workflow and
     test_workflow_artifact_path_matches_the_module goes red.
 MUT:layout-dir-drift — change ``OUTPUT_DIRNAME`` in the layout module alone and
@@ -194,6 +203,8 @@ def test_flasher_resolves_the_assembled_image() -> None:
     MUT:flasher-name-drift — restore the ``*/image.img`` glob and this goes red
     ("-b BOARD did not reach dd: flash_sd.py looked outside the contracted
     path": the candidate does not exist, so nothing is flashed).
+    MUT:flasher-oldest-wins — reverse the mtime sort (``images[0]``) and this
+    goes red: the board-less branch then dd's the older board's image.
     """
     layout = load("aris_contract_layout_b", LAYOUT)
     with tempfile.TemporaryDirectory() as tmp:
@@ -202,9 +213,19 @@ def test_flasher_resolves_the_assembled_image() -> None:
         fresh = layout.image_path(project, BOARD)
         fresh.parent.mkdir(parents=True)
         fresh.write_bytes(b"x" * 16)
-        older = project / layout.OUTPUT_DIRNAME / "older-board" / "image.img"
+        # An older image under one of two *contracted* names, plus a stale
+        # file under the retired name: the newest contracted image must win,
+        # the retired name must never be a candidate.
+        older_board, older = "older-board", project / layout.OUTPUT_DIRNAME / "older-board" / layout.IMAGE_NAME
         older.parent.mkdir(parents=True)
         older.write_bytes(b"")
+        import os as _os
+        _os.utime(older, (1_000_000_000, 1_000_000_000))
+        _os.utime(fresh, (1_600_000_000, 1_600_000_000))
+        retired = project / layout.OUTPUT_DIRNAME / "retired-board" / "image.img"
+        retired.parent.mkdir(parents=True)
+        retired.write_bytes(b"")
+        _os.utime(retired, (1_900_000_000, 1_900_000_000))
 
         rc, dd = run_flasher(project, ["-b", BOARD, str(project)])
         assert dd, "-b BOARD did not reach dd: flash_sd.py looked outside the contracted path"
@@ -213,16 +234,89 @@ def test_flasher_resolves_the_assembled_image() -> None:
         rc, dd = run_flasher(project, [str(project)])
         assert dd, "the board-less flasher found no image although the assembled one exists"
         assert f"if={fresh}" in dd[0], \
-            f"the board-less flasher picked {dd[0]}, expected the assembled {fresh} over {older}"
+            (f"the board-less flasher picked {dd[0]}, expected the newest contracted image {fresh} "
+             f"(newer mtime) over {older_board}'s {older} and the retired {retired}")
+
+
+def run_qemu(project: Path) -> "tuple[int, list[list[str]]]":
+    """Run ``qemu_test.py``'s ``main`` far enough to see what it boots.
+
+    ``main`` bails out before building the QEMU argv when the image it resolved
+    does not exist, so the image is planted first; ``qemu-system-aarch64`` is
+    faked on ``PATH`` and the real ``subprocess.run`` is recorded. The
+    reference returns whatever ``qemu_test.py`` decided to hand QEMU.
+    """
+    image = project / "target" / "output" / BOARD / "sdcard.img"
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(b"x" * 16)
+    with tempfile.TemporaryDirectory() as bindir:
+        (Path(bindir) / "qemu-system-aarch64").write_text("#!/bin/sh\nexit 0\n")
+        (Path(bindir) / "qemu-system-aarch64").chmod(0o755)
+        module = load("aris_contract_qemu_test", ROOT / "scripts" / "qemu_test.py")
+        tools = FakeTools()
+        with mock.patch.object(module, "PROJECT_ROOT", project), \
+             mock.patch.object(module.build_env, "wsl_main_guard", lambda: False), \
+             mock.patch.object(module.shutil, "which", lambda name: str(Path(bindir) / name)), \
+             mock.patch.object(module.subprocess, "run", tools), \
+             mock.patch.object(sys, "argv", ["qemu_test.py", BOARD]):
+            rc = module.main()
+    return rc, tools.calls
 
 
 def test_qemu_boots_the_assembled_image() -> None:
-    boot = load("aris_contract_qemu_test", ROOT / "scripts" / "qemu_test.py")
+    """``qemu_test.py`` drives QEMU with the very file the assembler wrote.
+
+    Not a comparison of two copies of the layout module: the script runs, and
+    the ``-drive file=…`` it hands QEMU is read back here.
+    MUT:qemu-image-name-drift — point ``qemu_test.py``'s image back at
+    ``output_dir / "image.img"`` and this goes red ("Image not found:
+    …/image.img", no QEMU call).
+    """
     layout = load("aris_contract_layout_c", LAYOUT)
-    project = Path("/project")
-    assert boot.build_layout.image_path(project, BOARD) == layout.image_path(project, BOARD), \
-        f"qemu_test.py boots {boot.build_layout.image_path(project, BOARD)}, " \
-        f"the assembler writes {layout.image_path(project, BOARD)}"
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        rc, calls = run_qemu(project)
+        qemu = [cmd for cmd in calls if any(Path(part).name == "qemu-system-aarch64" for part in cmd)]
+        assert qemu, f"qemu_test.py never reached QEMU (rc={rc}); it resolved {layout.image_path(project, BOARD)}"
+        drives = [part for part in qemu[0] if part.startswith("file=")]
+        assert drives, f"the QEMU argv carries no -drive file=: {qemu[0]}"
+        drives = [drives[0].split(",")[0][len("file="):]]
+        assert drives == [str(layout.image_path(project, BOARD))], \
+            f"qemu_test.py boots {drives}, the assembler writes {[str(layout.image_path(project, BOARD))]}"
+
+
+def test_browser_stages_into_the_assembled_rootfs() -> None:
+    """``build_browser.py`` puts the engine binary in the assembler's rootfs.
+
+    The builder runs with its engine builder stubbed; what is asserted is the
+    rootfs it created, which must be the contract's ``rootfs``.
+
+    MUT:browser-dir-drift — point ``build_browser.py`` back at
+    ``PROJECT_ROOT / "output" / board`` and this goes red (the rootfs is
+    created beside the contract, never inside it).
+    """
+    layout = load("aris_contract_layout_d", LAYOUT)
+    module = load("aris_contract_build_browser", ROOT / "scripts" / "build_browser.py")
+    seen = {}
+
+    def fake_builder(arch, rootfs):
+        seen["rootfs"] = Path(rootfs)
+        return True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        with mock.patch.object(module, "PROJECT_ROOT", project), \
+             mock.patch.object(module.build_env, "wsl_main_guard", lambda: False), \
+             mock.patch.object(module, "build_kei_fbtest", fake_builder), \
+             mock.patch.object(module, "load_board_config", lambda board: {
+                 "display": {"engine": "blitz-vello"}, "arch": "aarch64"}), \
+             mock.patch.object(sys, "argv", ["build_browser.py", BOARD]):
+            rc = module.main()
+        assert rc == 0, f"build_browser.py exited {rc} with a stubbed engine builder"
+        expected = layout.board_output_dir(project, BOARD) / "rootfs"
+        assert seen.get("rootfs") == expected, \
+            f"build_browser.py stages into {seen.get('rootfs')}, the assembler reads {expected}"
+        assert seen["rootfs"].is_dir()
 
 
 def workflow_artifact_path() -> str:
@@ -256,6 +350,7 @@ def main() -> int:
         test_builder_stages_where_the_assembler_reads,
         test_flasher_resolves_the_assembled_image,
         test_qemu_boots_the_assembled_image,
+        test_browser_stages_into_the_assembled_rootfs,
     ):
         test()
         print(f"ok  {test.__name__}")

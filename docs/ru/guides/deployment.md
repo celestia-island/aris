@@ -47,7 +47,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["Прошить прошивку\n(just flash-sd)"] --> FIRST["Первая загрузка\nпоследовательная консоль"]
+    FLASH["Прошить прошивку\n(just flash-board)"] --> FIRST["Первая загрузка\nпоследовательная консоль"]
     FIRST --> ID["Создать идентификатор устройства\n(/data/device.toml)"]
     ID --> NET["Настроить сеть\n(WAN DHCP + LAN статический)"]
     NET --> REG["Зарегистрировать в entelecheia\n(рукопожатие WebSocket)"]

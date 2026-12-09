@@ -45,7 +45,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["펌웨어 플래시\n(just flash-sd)"] --> FIRST["최초 부팅\n시리얼 콘솔"]
+    FLASH["펌웨어 플래시\n(just flash-board)"] --> FIRST["최초 부팅\n시리얼 콘솔"]
     FIRST --> ID["장치 ID 생성\n(/data/device.toml)"]
     ID --> NET["네트워크 구성\n(WAN DHCP + LAN 고정)"]
     NET --> REG["entelecheia에 등록\n(WebSocket 핸드셰이크)"]

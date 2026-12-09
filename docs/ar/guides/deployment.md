@@ -45,7 +45,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    FLASH["فلاش البرنامج\n(just flash-sd)"] --> FIRST["الإقلاع الأول\nوحدة التحكم التسلسلية"]
+    FLASH["فلاش البرنامج\n(just flash-board)"] --> FIRST["الإقلاع الأول\nوحدة التحكم التسلسلية"]
     FIRST --> ID["توليد هوية الجهاز\n(/data/device.toml)"]
     ID --> NET["تكوين الشبكة\n(WAN DHCP + LAN static)"]
     NET --> REG["التسجيل مع entelecheia\n(مصافحة WebSocket)"]
