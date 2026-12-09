@@ -32,11 +32,16 @@ ARIS_ROOT = os.path.join(SCRIPT_DIR, "..")
 #: what the lane is named after.
 ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
-#: The residue set, pinned **outside** the tuple the post-condition reads, so a
-#: member removed from :data:`ARTIFACT_RESIDUE` is caught instead of quietly
-#: narrowing the check. Same idea as ``EXPECTED_SELFTEST_ASSERTIONS`` in
-#: ``scripts/check_capabilities.py``. Changing the set on purpose means
-#: changing this line too — which is the point.
+#: The residue set as the selftest expects it, written out **separately** from
+#: :data:`ARTIFACT_RESIDUE` so that removing a member from the one the
+#: post-condition reads is caught instead of quietly narrowing the check. Same
+#: idea as ``EXPECTED_SELFTEST_ASSERTIONS`` in ``scripts/check_capabilities.py``.
+#:
+#: The protection is **by value**, not by object identity: CPython interns equal
+#: constant tuples, so the two names are in fact the same object at run time
+#: (``ARTIFACT_RESIDUE is EXPECTED_ARTIFACT_RESIDUE`` is True). That is fine —
+#: the check that catches an edit is the set-equality assertion in the selftest
+#: plus the pinned assertion count, both of which fail on either edit.
 EXPECTED_ARTIFACT_RESIDUE = ("target/output", "uboot-src")
 
 #: Number of assertions :func:`residue_selftest` must run, pinned outside it.
@@ -321,6 +326,7 @@ def main():
 
     passed = skipped = 0
     failed = 0
+    lanes_passed = 0  # passes that came from a real lane, not the bookkeeping entries
     for name, (status, duration) in results:
         if status is True:
             status = "pass"
@@ -329,6 +335,9 @@ def main():
         label = {"pass": "PASS", "fail": "FAIL", "skip": "SKIP"}[status]
         if status == "pass":
             passed += 1
+            if not name.startswith(("No board-image artifacts left behind",
+                                    "--quick lane count")):
+                lanes_passed += 1
         elif status == "skip":
             skipped += 1
         else:
@@ -343,6 +352,12 @@ def main():
         return 1
     if skipped:
         print(f"  {skipped} SKIPPED — not counted as passes")
+        if lanes_passed == 0:
+            # Nothing ran at all: a machine without the tools must not report
+            # success. "Every lane skipped" is an environment failure, not a
+            # green run.
+            print("  NOTHING RAN — every lane was skipped; install the tools")
+            return 1
         return 0
     print("  ALL PASSED")
     return 0

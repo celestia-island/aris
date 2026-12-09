@@ -87,12 +87,14 @@ def board_name(board) -> str:
     Every script that maps a board to a directory calls this before building a
     path, and so does the CI workflow, so the rule has one home.
 
-    MUT:board-name-escape — drop the checks here (``return board``) and
-    test_board_name_rejects_escapes goes red on its **first** rejected case,
-    ``board_name(None) returned None instead of failing`` — ``None`` is tried
-    before ``../x``. Every later case (separator, ``.``/``..``, NUL, leading
-    ``-``, the character class) is a separate assertion in the same loop and
-    reddens on the same edit.
+    The checks run in sequence and the first one that matches raises, so they
+    are **not** one edit. Removing all of them (``return board``) reddens
+    test_board_name_rejects_escapes on its first rejected case
+    (``board_name(None) returned None instead of failing``, ``None`` being tried
+    before ``../x``); removing a **single** check reddens only that check's own
+    case, because the ones before it still refuse the earlier inputs. The
+    trailing-hyphen decision is deliberate: ``a-`` is a legal single-segment
+    directory name, while a **leading** ``-`` reaches argparse as an option.
     """
     if board is None:
         raise InvalidBoardName(f"a board name is required; {_BOARD_NAME_RULES}")
@@ -121,10 +123,12 @@ def require_path_argument(value: str | None, flag: str) -> str | None:
     artifacts where nobody looks. Blank means blank for *every* Unicode
     whitespace character, not just ASCII space.
 
-    MUT:empty-arg-fallback — treat ``""`` as absent (``if False:`` on this
-    branch) and test_entry_rejects_an_empty_output_dir goes red:
-    ``an empty --output-dir exited 0: stdout="… Found prebuilt: …"`` — the
-    entry falls back to the checkout's board directory and stages there.
+    MUT:empty-arg-fallback — remove this branch (accept everything) and
+    test_entry_rejects_an_empty_output_dir goes red on its second assertion,
+    ``the refusal does not name the argument: "==> Obtaining U-Boot for
+    contract-board\n[  OK  ]   Found prebuilt: [...]\n\nU-Boot artifacts:\n
+    idbloader.img: idbloader.img\n u-boot.itb: u-boot.itb"`` — the entry falls
+    back to the checkout's board directory and stages there.
     MUT:nbsp-not-blank — narrow the guard to ``value.strip(" \t\n\r")`` and
     test_entry_rejects_a_blank_configs_dir goes red on the NBSP case:
     ``--configs-dir '\xa0' exited 1 instead of refusing at the guard``.

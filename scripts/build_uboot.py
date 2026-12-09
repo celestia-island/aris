@@ -13,6 +13,17 @@ Strategy (in order of preference):
 Usage:
     python3 scripts/build_uboot.py nanopi-r3s
     python3 scripts/build_uboot.py nanopi-r3s --build   # build from source
+
+Options:
+    --output-dir <dir>    where the artifacts go (default: the board directory
+                          the layout module defines). `build.py` passes its own
+                          so the child writes where the parent will read.
+    --configs-dir <dir>   root for the prebuilt lookup (<dir>/board/<board>/uboot/);
+                          defaults to the checkout's configs/.
+    --dry-run             report where the artifacts would go and stop: no
+                          clone, no container, and **nothing created on disk**.
+                          Exit status 0 — it answered the question it was
+                          asked; 1 is reserved for a real failure.
 """
 from __future__ import annotations
 
@@ -79,25 +90,32 @@ def build_uboot_docker(board: str, output_dir: Path, *,
     it silently gets a loader-less image while every message says the build
     succeeded.
 
-    MUT:dry-run-env-channel — read ``UBOOT_DOCKER_DRY_RUN`` again instead of
-    the parameter and test_docker_branch_creates_its_own_destination goes red
-    (the destination is created but the "Dry run" line never appears).
+    A dry run has **no side effects at all** — it returns before the
+    destination is created. Creating it was the one thing this branch still
+    did, and it did it only here (the prebuilt branch is clean), so the same
+    flag behaved differently depending on what happened to be on disk.
+
+    MUT:dry-run-mkdir — move the ``mkdir`` back above the ``dry_run`` return and
+    test_dry_run_creates_nothing goes red (the directory appears).
+    MUT:uboot-docker-mkdir — delete the ``mkdir`` entirely and
+    test_docker_branch_creates_its_own_destination goes red (a real run leaves
+    no destination).
     """
     board_cfg = UBOOT_BOARD_CFG
+
+    # Dry run: stop here, before the destination, the defconfig lookup, and any
+    # network or docker activity. What it proves is that the call reached this
+    # point with an acceptable destination — idbloader.img / u-boot.itb are real
+    # U-Boot build outputs, so a dry run can never stage anything.
+    if dry_run:
+        cf.info(f"  Dry run: destination would be {output_dir}, no clone, no container")
+        return None
 
     # This function owns its destination: the entry above no longer creates one
     # on its behalf, so a subprocess call that arrives with a path that does not
     # exist yet still gets its artifacts. Callers: `build.py` through
     # `__main__` (which reads the artifacts back out of this same directory).
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Dry run: stop here, before the defconfig lookup and before any network
-    # or docker activity. What it proves is the destination, nothing else —
-    # idbloader.img / u-boot.itb are real U-Boot build outputs, so a dry run
-    # can never stage anything.
-    if dry_run:
-        cf.info("  Dry run: destination resolved, no clone, no container")
-        return None
 
     cfg = board_cfg.get(board)
     if not cfg:
@@ -216,8 +234,8 @@ if __name__ == "__main__":
     parser.add_argument("board", nargs="?", default="nanopi-r3s")
     parser.add_argument("--build", action="store_true", help="Build from source (Docker)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Resolve the destination and stop before any clone or "
-                             "container; reports nothing to stage")
+                        help="Report the destination and stop: no clone, no container, "
+                             "nothing written. Exits 0 on success; 1 means a real failure.")
     parser.add_argument("--output-dir", default=None,
                         help="Artifact directory to write into. build.py passes its own, "
                              "because it is the side that reads the artifacts back; "
@@ -267,5 +285,11 @@ if __name__ == "__main__":
         print("\nU-Boot artifacts:")
         for name, path in result.items():
             print(f"  {name}: {path}")
+    elif args.dry_run:
+        # A dry run that resolved its destination is a *success*: it is the
+        # documented way to ask where the artifacts would go, and `1` is the
+        # real-failure code, so a caller chaining with `&&` would break on a
+        # question that was answered fine.
+        print(f"\nDry run: nothing staged. Destination would be {out}")
     else:
         sys.exit(1)

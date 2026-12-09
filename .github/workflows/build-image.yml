@@ -43,8 +43,17 @@ jobs:
         env:
           BOARD: ${{ inputs.board }}
         run: |
-          python3 -c "import sys; sys.path.insert(0, 'scripts/utils'); import build_layout; \
-          build_layout.board_name(sys.argv[1])" "$BOARD"
+          python3 - "$BOARD" <<'PY'
+          import sys
+          sys.path.insert(0, "scripts/utils")
+          import build_layout
+
+          try:
+              build_layout.board_name(sys.argv[1])
+          except build_layout.InvalidBoardName as exc:
+              print(f"Validate board name: {exc}", file=sys.stderr)
+              sys.exit(2)
+          PY
 
       - name: Build firmware
         # Entry points are the Python scripts; the setup-cross.sh / build.sh

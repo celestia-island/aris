@@ -64,11 +64,24 @@ def create_ext4_image(
     image_path: Path, source_dir: Path | None = None,
     size_mb: int = 64, label: str = "ARIS",
 ) -> bool:
-    """Create an ext4 filesystem image, optionally populated from source_dir."""
+    """Create an ext4 filesystem image, optionally populated from source_dir.
+
+    ``mkfs.ext4`` is looked up on ``PATH`` first and only falls back to the
+    absolute ``/usr/sbin`` path when it is not there. Hard-coding the absolute
+    path meant the call could never be intercepted: a test that puts a stand-in
+    first on ``PATH`` was silently running the host's real ``mkfs``, so the tool
+    invocation and its ``-d`` argument were unobservable — and the "no real
+    mkfs" claim in that test was false.
+
+    MUT:mkfs-absolute-path — call ``/usr/sbin/mkfs.ext4`` unconditionally again
+    and test_real_entry_writes_the_gpt_table goes red (the stand-in records
+    zero calls).
+    """
     truncate_cmd = ["truncate", "-s", f"{size_mb}M", str(image_path)]
     subprocess.run(truncate_cmd, check=True)
 
-    mkfs = ["/usr/sbin/mkfs.ext4", "-q", "-F", "-L", label]
+    mkfs_bin = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
+    mkfs = [mkfs_bin, "-q", "-F", "-L", label]
     if source_dir and source_dir.is_dir():
         mkfs.extend(["-d", str(source_dir)])
     mkfs.append(str(image_path))
@@ -196,7 +209,7 @@ def write_gpt(image_path: Path, partitions: list[dict]) -> None:
 
 
 def uuid_str_to_bytes(s: str) -> bytes:
-    """Convert a canonical UUID string to the 16 bytes GPT stores on disk.
+    """Convert a UUID string to the 16 bytes GPT stores on disk.
 
     GPT stores the first three groups little-endian and the last two in order,
     which is exactly ``uuid.UUID(s).bytes_le``. Parsing by hand group by group
@@ -209,9 +222,18 @@ def uuid_str_to_bytes(s: str) -> bytes:
     no OS will act on, so silently writing one hides the bug at the point where
     it can still be reported.
 
-    MUT:uuid-group-pair — slice the fourth group as ``[4:6]`` again and
-    test_uuid_str_to_bytes_matches_bytes_le goes red with ``ValueError`` (and
-    test_real_entry_writes_the_gpt_table exits 1 before the header is written).
+    Because it delegates to ``uuid.UUID``, it accepts everything that parser
+    does: upper case, ``urn:uuid:`` prefixes, braces, and a bare 32-hex-digit
+    string without separators. Every one of those parses to the same 16 bytes,
+    so the laxity costs nothing; the only caller passes module constants anyway.
+
+    MUT:uuid-group-pair — restore the **original** hand-written parser (the one
+    that calls ``int(...)`` on ``parts[3][4:6]``) and
+    test_uuid_str_to_bytes_matches_bytes_le goes red with ``ValueError``, and
+    test_real_entry_writes_the_gpt_table exits 1 before the header is written.
+    Restoring a *correct* fixed-width splice instead (``[0:2]`` + ``[2:4]``) is
+    an equivalent mutation — it produces the same 16 bytes — and is not claimed
+    here.
     """
     return uuid.UUID(s).bytes_le
 
