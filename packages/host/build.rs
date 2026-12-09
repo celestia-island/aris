@@ -110,9 +110,8 @@ fn main() {
     // Capability mapping (P5, slice 1): interfaces listed here are gated —
     // their registration carries a guard and returns early when the host
     // does not declare the capability. Everything NOT listed is registered
-    // unconditionally (556 of the 558 generated interfaces today — the exact
-    // counts are re-derived below and asserted by the count-bound test).
-    // Keyed by the WIT interface name.
+    // unconditionally (556 of the 558 generated interfaces today: 576 in browser-full.wit minus 18 manual). Keyed by the WIT
+    // interface name.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
