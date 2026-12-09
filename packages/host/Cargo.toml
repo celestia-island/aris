@@ -8,6 +8,8 @@ license-file.workspace = true
 description = "Native WASM component host for aris"
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
+getrandom = { version = "0.4", default-features = false, features = ["std"] }
 anyhow.workspace = true
 aris-render = { path = "../render", default-features = false, features = ["core", "render"] }
 tracing.workspace = true

@@ -965,6 +965,126 @@ impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
     }
 }
 
+// ===== Real clock and random providers (P0-6) =====
+// The two gated interfaces whose silent defaults were dangerous now serve
+// real values when declared: a monotonic clock anchored at host creation,
+// and CSPRNG-backed randomness. The remaining handle-scaffolding operations
+// of each interface stay fail-closed (stub_error) - they are unimplemented.
+
+/// Monotonic milliseconds since `start` (the host's creation). Never goes
+/// backwards; the epoch anchor is a separate value (`clock_origin_ms`).
+pub fn monotonic_now_ms(start: std::time::Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A UUID v4 string from CSPRNG bytes: version nibble 4, variant nibble
+/// 10xx, per RFC 4122 section 4.4.
+pub fn uuid_v4_from_bytes(mut b: [u8; 16]) -> String {
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Fill `buf` with CSPRNG bytes (getrandom - the same source the ecosystem's
+/// uuid/rand crates use).
+pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(buf).map_err(|e| e.to_string())
+}
+
+/// CSPRNG random bytes replacing the caller's buffer contents. The
+/// operation the WIT `crypto.get-random-values` maps to.
+pub fn crypto_get_random_values(mut array: Vec<u8>) -> Result<Vec<u8>, String> {
+    fill_random(&mut array)?;
+    Ok(array)
+}
+
+/// A fresh UUID v4 string. The operation the WIT `crypto.random-uuid` maps
+/// to.
+pub fn crypto_random_uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    fill_random(&mut b)?;
+    Ok(uuid_v4_from_bytes(b))
+}
+
+/// Register the real clock and random providers. Only the two load-bearing
+/// operations per interface are live; the rest of each interface stays
+/// fail-closed. Called from `build_linker` - deny-by-default still applies
+/// (an undeclared capability leaves the instance unregistered).
+fn register_real_clock_random(
+    linker: &mut wasmtime::component::Linker<HostDomState>,
+    capabilities: &Capabilities,
+    clock_start: std::time::Instant,
+    clock_origin_ms: f64,
+) -> anyhow::Result<()> {
+    if capabilities.clock {
+        let mut inst = linker.instance("tairitsu-browser:full/performance@0.2.0")?;
+        inst.func_wrap(
+            "now",
+            move |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+                  (): ()|
+                  -> Result<(f64,), wasmtime::Error> {
+                Ok((monotonic_now_ms(clock_start),))
+            },
+        )?;
+        inst.func_wrap(
+            "get-time-origin",
+            move |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+                  (): ()|
+                  -> Result<(f64,), wasmtime::Error> { Ok((clock_origin_ms,)) },
+        )?;
+        for name in ["to-json", "get-timing", "get-navigation", "get-entries"] {
+            inst.func_wrap(
+                name,
+                move |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+                      (): ()|
+                      -> Result<(u64,), wasmtime::Error> {
+                    Err(crate::stubs::stub_error("performance", name))
+                },
+            )?;
+        }
+    }
+    if capabilities.random {
+        let mut inst = linker.instance("tairitsu-browser:full/crypto@0.2.0")?;
+        inst.func_wrap(
+            "get-random-values",
+            |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (array,): (Vec<u8>,)|
+             -> Result<(Vec<u8>,), wasmtime::Error> {
+                crypto_get_random_values(array)
+                    .map(|out| (out,))
+                    .map_err(|e| wasmtime::Error::msg(format!("getrandom failed: {e}")))
+            },
+        )?;
+        inst.func_wrap(
+            "random-uuid",
+            |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (): ()|
+             -> Result<(String,), wasmtime::Error> {
+                crypto_random_uuid()
+                    .map(|id| (id,))
+                    .map_err(|e| wasmtime::Error::msg(format!("getrandom failed: {e}")))
+            },
+        )?;
+        inst.func_wrap(
+            "get-subtle",
+            |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (): ()|
+             -> Result<(u64,), wasmtime::Error> {
+                Err(crate::stubs::stub_error("crypto", "get-subtle"))
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Build a wasmtime `Linker` with the browser-world interfaces registered.
 pub fn build_linker(
     engine: &wasmtime::Engine,
@@ -979,6 +1099,12 @@ pub fn build_linker(
     // override them.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
+    let clock_start = std::time::Instant::now();
+    let clock_origin_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs_f64()
+        * 1000.0;
+    register_real_clock_random(&mut linker, &capabilities, clock_start, clock_origin_ms)?;
     crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
         HostDomState,
         HasSelf<HostDomState>,
@@ -2075,15 +2201,19 @@ mod p5_tests {
             2,
             "both fetch-gated registrations must carry the fetch guard"
         );
+        // P0-6: the clock/random guards are gone from the generated file —
+        // those interfaces are hand-registered in
+        // register_real_clock_random, which gates on the capabilities
+        // itself.
         assert_eq!(
             generated.matches("if !capabilities.clock {").count(),
-            1,
-            "the clock-gated registration must carry the clock guard"
+            0,
+            "the clock gate must have moved out of the generator"
         );
         assert_eq!(
             generated.matches("if !capabilities.random {").count(),
-            1,
-            "the random-gated registration must carry the random guard"
+            0,
+            "the random gate must have moved out of the generator"
         );
         // The top-level dispatch passes the capability set to gated fns.
         assert!(
@@ -2101,14 +2231,16 @@ mod p5_tests {
             generated.contains("register_fetch_later_result_stubs(linker, capabilities)?"),
             "the gated dispatch must pass the capability set (fetch-later-result)"
         );
-        // Slice 2: the clock and random interfaces joined the gated set.
+        // P0-6: the clock and random interfaces moved to MANUAL registration
+        // (register_real_clock_random serves them with live implementations),
+        // so the generator must NOT emit them.
         assert!(
-            generated.contains("fn register_performance_stubs("),
-            "performance (clock) gated registration must exist"
+            !generated.contains("fn register_performance_stubs("),
+            "performance must be hand-registered now"
         );
         assert!(
-            generated.contains("fn register_crypto_stubs("),
-            "crypto (random) gated registration must exist"
+            !generated.contains("fn register_crypto_stubs("),
+            "crypto must be hand-registered now"
         );
         // The core DOM surface is always registered.
         assert!(
@@ -2426,23 +2558,18 @@ mod p7_wiring_tests {
     #[test]
     fn gated_stubs_fail_closed_in_the_generated_source() {
         let generated = include_str!(concat!(env!("OUT_DIR"), "/aris_host_stubs_gen.rs"));
-        // Crypto's identity operation must error, not return an empty
-        // string (an empty UUID read as data is corruption).
+        // Crypto and performance are REAL providers now (hand-registered in
+        // register_real_clock_random) — their sections must be ABSENT from
+        // the generated file.
         assert!(
-            generated.contains("Err(crate::stubs::stub_error(\"crypto\", \"random-uuid\"))"),
-            "crypto#random-uuid must fail closed"
+            !generated.contains("fn register_crypto_stubs("),
+            "crypto must be hand-registered now"
         );
         assert!(
-            generated.contains("Err(crate::stubs::stub_error(\"crypto\", \"get-random-values\"))"),
-            "crypto#get-random-values must fail closed"
+            !generated.contains("fn register_performance_stubs("),
+            "performance must be hand-registered now"
         );
-        // The clock: a stubbed now() returning 0.0 would make timing jump
-        // to the epoch — it must error too.
-        assert!(
-            generated.contains("Err(crate::stubs::stub_error(\"performance\", \"now\"))"),
-            "performance#now must fail closed"
-        );
-        // The fetch pair.
+        // The fetch pair stays generator-emitted and fail-closed.
         assert!(
             generated.contains("Err(crate::stubs::stub_error(\"fetch-event\", \"get-client-id\"))"),
             "fetch-event#get-client-id must fail closed"
@@ -2453,35 +2580,28 @@ mod p7_wiring_tests {
             ),
             "fetch-later-result#get-activated must fail closed"
         );
-        // And the old silent default for random-uuid must be GONE from the
-        // crypto section — a bare contains of the error would pass even
-        // with the default still emitted behind it. (Other ungated
-        // interfaces legitimately return empty strings as their scaffold
-        // defaults; only the crypto section is pinned here.)
-        let crypto_section = generated
-            .split("fn register_crypto_stubs(")
-            .nth(1)
-            .unwrap_or("")
-            .split("\nfn register_")
-            .next()
-            .unwrap_or("");
+        // And the old crypto section must be gone entirely — a bare
+        // absence-of-error check would be vacuous if the section were still
+        // emitted with defaults. Other ungated interfaces legitimately
+        // return empty strings as their scaffold defaults; the crypto and
+        // performance sections must not exist at all.
         assert!(
-            crypto_section.contains("Err(crate::stubs::stub_error(\"crypto\", \"random-uuid\"))"),
-            "the crypto section must carry the fail-closed body"
+            !generated.contains("fn register_crypto_stubs("),
+            "the crypto section must not exist in the generated file"
         );
         assert!(
-            !crypto_section.contains("Ok((String::new(),))"),
-            "crypto's silent empty-string default must be gone from its section"
+            !generated.contains("fn register_performance_stubs("),
+            "the performance section must not exist in the generated file"
         );
-        // Count-bound: the generated file carries 27 gated error stubs
-        // (3 crypto + 16 performance + 7 fetch-event + 1
-        // fetch-later-result) plus 2 pre-existing platform-helpers ones
-        // (their ops return strings a scaffold guest can pass through) —
-        // 29 total. A regression anywhere must drop the count.
+        // Count-bound: the generated file carries 10 error stubs (7
+        // fetch-event + 1 fetch-later-result, still generator-emitted, plus
+        // 2 pre-existing platform-helpers ones). Crypto/performance moved
+        // to manual registration, so they are no longer in this count —
+        // their fail-closed arms live in register_real_clock_random.
         let err_stubs = generated.matches("Err(crate::stubs::stub_error(").count();
         assert!(
-            err_stubs >= 27,
-            "every gated stub body must fail closed; found only {err_stubs} error stubs (expected at least 27)"
+            err_stubs == 10,
+            "the generator's fail-closed stubs must number exactly 10; found {err_stubs}"
         );
     }
 
@@ -3831,5 +3951,183 @@ mod guest_timer_e2e {
             .expect("the fixture exports get-ran");
         let (ran,) = get_ran.call(&mut store, ()).unwrap();
         assert_eq!(ran, 1, "the component's on-timeout must have run");
+    }
+}
+
+/// The real clock and random providers (P0-6): the pure provider functions
+/// are pinned here, and `fill_random` carries the randomness-quality audit.
+#[cfg(test)]
+mod real_provider_tests {
+    use super::*;
+
+    /// Monotonic: two calls never go backwards, and both are plausible
+    /// magnitudes for a freshly started host (small, non-negative).
+    #[test]
+    fn monotonic_now_never_goes_backwards() {
+        let start = std::time::Instant::now();
+        let a = monotonic_now_ms(start);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = monotonic_now_ms(start);
+        assert!(b >= a, "monotonic clock must not go backwards: {a} -> {b}");
+        assert!(
+            (0.0..60_000.0).contains(&a),
+            "a fresh host's now() is small: {a}"
+        );
+    }
+
+    /// The epoch anchor is a plausible "now" in ms since the Unix epoch.
+    #[test]
+    fn clock_origin_is_plausible_epoch_ms() {
+        let origin = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0;
+        // Sometime after 2026-01-01 (1767225600000 ms) and before 2100.
+        assert!(
+            origin > 1_767_225_600_000.0 && origin < 4_102_444_800_000.0,
+            "the time origin must be a plausible epoch-ms now: {origin}"
+        );
+    }
+
+    /// UUID v4 shape: 8-4-4-4-12 hex, version nibble 4, variant 10xx.
+    #[test]
+    fn uuid_v4_has_the_rfc_shape() {
+        let mut b = [0u8; 16];
+        fill_random(&mut b).unwrap();
+        let id = uuid_v4_from_bytes(b);
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12],
+            "the 8-4-4-4-12 shape: {id}"
+        );
+        assert!(
+            id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "{id}"
+        );
+        // Version nibble: the first hex digit of part 3 must be '4'.
+        assert_eq!(
+            parts[2].chars().next().unwrap(),
+            '4',
+            "the version nibble must be 4: {id}"
+        );
+        // Variant: the first hex digit of part 4 must be 8/9/a/b (10xx).
+        let v = parts[3].chars().next().unwrap();
+        assert!(
+            matches!(v, '8' | '9' | 'a' | 'b'),
+            "the variant nibble must be 10xx: {id}"
+        );
+    }
+
+    /// Uniqueness smoke: two drawn UUIDs differ (a 122-bit space makes a
+    /// collision impossible in practice).
+    #[test]
+    fn two_drawn_uuids_differ() {
+        let mut b1 = [0u8; 16];
+        let mut b2 = [0u8; 16];
+        fill_random(&mut b1).unwrap();
+        fill_random(&mut b2).unwrap();
+        assert_ne!(uuid_v4_from_bytes(b1), uuid_v4_from_bytes(b2));
+    }
+
+    /// The randomness-quality audit: 64 KiB of CSPRNG output must use the
+    /// whole byte space (every one of the 256 values appears at least once)
+    /// and stay within loose uniformity bounds (each value within ±4σ of
+    /// the 256-per-value expectation). A stuck or heavily biased source
+    /// fails here long before a statistical suite would.
+    #[test]
+    fn fill_random_audit_uses_the_whole_byte_space() {
+        let n = 64 * 1024;
+        let mut buf = vec![0u8; n];
+        fill_random(&mut buf).unwrap();
+        let mut counts = [0usize; 256];
+        for byte in &buf {
+            counts[*byte as usize] += 1;
+        }
+        let zero_values = counts.iter().filter(|c| **c == 0).count();
+        assert_eq!(
+            zero_values, 0,
+            "every byte value must appear; {zero_values} values missing"
+        );
+        let expected = n as f64 / 256.0;
+        let sigma = (expected * (1.0 - 1.0 / 256.0)).sqrt();
+        for (value, count) in counts.iter().enumerate() {
+            let deviation = (*count as f64 - expected).abs();
+            assert!(
+                deviation <= 4.0 * sigma,
+                "byte value {value} deviates {deviation:.0} from the expected {expected:.0} (bound: {:.0}); the source is biased",
+                4.0 * sigma
+            );
+        }
+    }
+
+    /// Deny-by-default still applies to the real providers: with neither
+    /// clock nor random declared, `register_real_clock_random` registers
+    /// nothing (the instances stay unregistered, so importing guests fail
+    /// instantiation naming them — covered end-to-end by
+    /// deny_by_default_rejects_each_gated_interface_by_name).
+    #[test]
+    fn core_only_grants_no_real_provider() {
+        let caps = Capabilities::core_only();
+        assert!(!caps.clock && !caps.random, "core_only declares neither");
+    }
+
+    /// The provider function behind `crypto.random-uuid` never returns a
+    /// silent default (`MUT:real-uuid-default`: the provider reverted to an
+    /// empty string reds the shape and uniqueness checks).
+    #[test]
+    fn crypto_random_uuid_returns_rfc_shaped_fresh_values() {
+        let a = crypto_random_uuid().expect("the provider must not fail on the host");
+        let b = crypto_random_uuid().expect("the provider must not fail on the host");
+        for id in [&a, &b] {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                vec![8, 4, 4, 4, 12]
+            );
+            assert_eq!(
+                parts[2].chars().next().unwrap(),
+                '4',
+                "version nibble: {id}"
+            );
+            assert!(
+                matches!(parts[3].chars().next().unwrap(), '8' | '9' | 'a' | 'b'),
+                "variant: {id}"
+            );
+        }
+        assert_ne!(a, b, "two draws differ");
+    }
+
+    /// The provider function behind `crypto.get-random-values` replaces the
+    /// buffer contents with CSPRNG bytes, preserving length
+    /// (`MUT:real-values-default`: the provider reverted to echoing zeros
+    /// reds the changed-bytes check).
+    #[test]
+    fn crypto_get_random_values_freshens_the_buffer() {
+        let original = vec![0u8; 256];
+        let out = crypto_get_random_values(original.clone()).expect("must not fail on the host");
+        assert_eq!(out.len(), original.len(), "length preserved");
+        assert_ne!(
+            out, original,
+            "256 zero bytes must never come back unchanged"
+        );
+        let out2 = crypto_get_random_values(out.clone()).expect("must not fail");
+        assert_ne!(out2, out, "two draws differ");
+    }
+
+    /// The provider behind `performance.now` is monotonic and nonzero
+    /// (`MUT:real-clock-zero`: the provider reverted to a constant 0.0 reds
+    /// the strict-increase check).
+    #[test]
+    fn crypto_clock_provider_ticks() {
+        let start = std::time::Instant::now();
+        let a = monotonic_now_ms(start);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let b = monotonic_now_ms(start);
+        assert!(
+            b > a,
+            "now() must strictly increase across a sleep: {a} -> {b}"
+        );
     }
 }

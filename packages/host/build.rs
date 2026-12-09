@@ -54,6 +54,12 @@ fn main() {
         "geolocation-callbacks",
         "idb-callbacks",
         "file-reader-callbacks",
+        // The clock and random interfaces are REAL providers (P0-6): their
+        // two load-bearing operations are hand-registered with live
+        // implementations and the rest of each interface stays fail-closed,
+        // so the generator must not emit them at all.
+        "performance",
+        "crypto",
     ]
     .into_iter()
     .collect();
