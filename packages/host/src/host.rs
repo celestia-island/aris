@@ -4498,6 +4498,34 @@ mod real_storage_tests {
         Ok(())
     }
 
+    /// The positive arm: a manifest declaring `storage` admits a component
+    /// that imports the storage interface (mirrors the crypto probe's
+    /// `a_random_capability_manifest_admits_the_crypto_component`).
+    #[test]
+    fn a_storage_capability_manifest_admits_the_storage_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const WAT: &str = r#"(component
+  (import "tairitsu-browser:full/storage@0.2.0" (instance $i
+    (export "get-length" (func (param "self" u64) (result u32)))
+  ))
+)
+"#;
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"storage\"]\n",
+        )?;
+        let caps = m.required_capabilities();
+        assert!(caps.storage, "the manifest declares storage");
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, WAT)?;
+        linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("a storage-declaring manifest must admit the component: {e}"))?;
+        Ok(())
+    }
+
     /// A failed persist is OBSERVABLE (`MUT:persist-error`: the error
     /// dropped back to a warn reds this). The path is a directory, so
     /// `std::fs::write` fails on every platform; the error must surface.
