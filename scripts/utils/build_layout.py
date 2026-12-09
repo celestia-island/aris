@@ -155,11 +155,25 @@ def board_output_dir(project_root: Path, board: str) -> Path:
     name = board_name(board)
     root = Path(project_root).resolve()
     target = root / OUTPUT_DIRNAME / name
+    require_below_root(root, target)
+    return target
+
+
+def require_below_root(root: Path, target: Path) -> None:
+    """The layout invariant: ``target`` is absolute and really below ``root``.
+
+    A separate function so it can be exercised on its own — including from a
+    ``python -O`` child, which is the only way to show that a check is a
+    ``raise`` and not an ``assert`` (asserts disappear under ``-O``, silently
+    removing the second line of defence behind :func:`board_name`).
+
+    MUT:assert-selfcheck — replace both ``raise`` statements with ``assert``
+    and test_layout_selfcheck_is_a_raise goes red.
+    """
     if not target.is_absolute():
         raise LayoutInvariantError(f"{target} is not absolute")
     if root not in target.parents:
         raise LayoutInvariantError(f"{target} is not below {root}")
-    return target
 
 
 def image_relpath(board: str) -> str:

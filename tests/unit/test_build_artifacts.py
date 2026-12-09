@@ -944,6 +944,54 @@ def test_board_output_dir_rejects_an_unvalidated_board() -> None:
             f"{out} is not <root>/<OUTPUT_DIRNAME>/<board>"
 
 
+def test_layout_selfcheck_is_a_raise() -> None:
+    """The below-the-root check raises, so ``python -O`` cannot delete it.
+
+    ``assert`` statements vanish under ``-O``; a second line of defence a flag
+    removes is not one. The verdict is taken in a ``-O`` child: in *this*
+    process an ``assert`` would still fire and the test would pass on the very
+    code it is meant to reject.
+
+    MUT:assert-selfcheck — replace the two ``raise`` statements in
+    ``require_below_root`` with ``assert`` and the ``-O`` child stops refusing
+    (rc 0 instead of 3), so this goes red.
+    """
+    layout = load("aris_contract_layout_o", LAYOUT)
+    assert callable(getattr(layout, "require_below_root", None)), \
+        "the layout invariant is not a function this test can drive"
+    assert issubclass(layout.LayoutInvariantError, RuntimeError)
+    assert not issubclass(layout.LayoutInvariantError, AssertionError), \
+        "the guard must not be catchable as AssertionError"
+
+    # The verdict first, in a child with asserts stripped: this is the half an
+    # `assert` cannot fake. In this process an `assert` would still fire, so
+    # running it here first would mask the regression.
+    program = (
+        "import sys; sys.path.insert(0, %r); import build_layout as L\n"
+        "from pathlib import Path\n"
+        "try:\n"
+        "    L.require_below_root(Path('/tmp/root-for-invariant'), Path('/elsewhere/x'))\n"
+        "except L.LayoutInvariantError:\n"
+        "    raise SystemExit(3)\n"
+        "raise SystemExit(0)\n"
+    ) % (str(UTILS),)
+    done = subprocess.run([sys.executable, "-O", "-c", program],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 3, \
+        (f"under -O the invariant no longer refuses (rc={done.returncode}); "
+         f"it is an assert, not a raise: {done.stderr[-400:]!r}")
+
+    # And in this process both branches refuse as well.
+    root = Path("/tmp/root-for-invariant")
+    for root_arg, target in ((root, Path("/elsewhere/x")),
+                             (root, Path("relative/x"))):
+        try:
+            layout.require_below_root(root_arg, target)
+        except layout.LayoutInvariantError:
+            continue
+        raise AssertionError(f"require_below_root({root_arg}, {target}) accepted an escaping target")
+
+
 def test_docker_branch_creates_its_own_destination() -> None:
     """``build_uboot_docker`` makes the destination before it does anything else.
 
@@ -1427,6 +1475,7 @@ def main() -> int:
         test_entry_rejects_an_empty_output_dir,
         test_entry_rejects_a_blank_configs_dir,
         test_board_output_dir_rejects_an_unvalidated_board,
+        test_layout_selfcheck_is_a_raise,
         test_docker_branch_creates_its_own_destination,
         test_dry_run_has_no_environment_channel,
         test_dry_run_stages_nothing_from_prebuilt,
