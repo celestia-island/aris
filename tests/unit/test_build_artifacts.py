@@ -1008,20 +1008,44 @@ def test_runner_selftest_pins_its_assertion_count() -> None:
 def test_quick_lane_count_is_pinned() -> None:
     """``--quick`` runs ``EXPECTED_QUICK_LANES``; a lane joining the skip list is red.
 
-    The count is measured before the counting lane itself is appended, so the
-    comparison is not against a list this block just extended.
+    The runner's ``main`` is driven with every lane stubbed out, so what is
+    observed is the lane bookkeeping itself: the number of lanes executed, and
+    whether the ``--quick lane count`` entry agrees with the pinned constant.
+    A test that only read the constant would pass while the comparison stayed
+    broken — the earlier version appended its own entry before measuring.
 
-    MUT:quick-lane-added — let one more lane run under ``--quick`` (or raise the
-    constant alone) and the ``--quick lane count`` entry is ``FAIL``.
+    MUT:quick-lane-added — let one more lane run under ``--quick`` and the
+    ``--quick lane count`` entry is ``FAIL`` in this run's output.
+    MUT:quick-lane-constant-drift — move ``EXPECTED_QUICK_LANES`` off the real
+    lane count and the same entry is ``FAIL``.
     """
     runner = load("aris_contract_run_all_c", ROOT / "tests" / "run_all.py")
-    assert runner.EXPECTED_QUICK_LANES > 0, "the quick lane count is not pinned"
-    # The runner must read the constant, and its own counting entry must not be
-    # part of the number it compares: the source is checked for the pattern the
-    # measurement depends on.
-    source = (ROOT / "tests" / "run_all.py").read_text(encoding="utf-8")
-    assert "lanes = len(results)" in source, \
-        "the quick lane count no longer measures the lane list before appending its own entry"
+    lanes = []
+
+    def fake_run_test(name, cmd, timeout=120):
+        lanes.append(name)
+        return "pass", 0.0
+
+    argv = sys.argv
+    out = io.StringIO()
+    try:
+        sys.argv = ["run_all.py", "--quick"]
+        with mock.patch.object(runner, "run_test", fake_run_test), \
+             contextlib.redirect_stdout(out):
+            rc = runner.main()
+    finally:
+        sys.argv = argv
+    text = out.getvalue()
+    assert rc == 0, f"the stubbed quick run did not pass: {text[-800:]!r}"
+    # The measured count is every lane the run executed, including the
+    # post-condition lane, which is recorded without going through ``run_test``.
+    executed = len(lanes) + 1
+    assert executed == runner.EXPECTED_QUICK_LANES, \
+        (f"--quick executed {executed} lanes ({len(lanes)} through run_test plus the "
+         f"post-condition), pinned {runner.EXPECTED_QUICK_LANES}: {lanes}")
+    assert f"--quick lane count ({executed}/{runner.EXPECTED_QUICK_LANES})" in text, \
+        f"the lane-count entry does not report the measured number: {text[-400:]!r}"
+    assert "[FAIL]" not in text, f"a stubbed --quick run reported a failure: {text[-400:]!r}"
 
 
 def main() -> int:
