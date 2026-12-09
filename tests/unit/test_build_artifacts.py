@@ -574,9 +574,56 @@ def test_entry_points_reject_an_invalid_board() -> None:
                 argv = [sys.executable, str(ROOT / "scripts" / script), "-b", "../escape",
                         str(Path(tmp) / "no-device")]
             done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+            out = done.stdout + done.stderr
+            # A refusal must be the *gate's* refusal, not a later accident
+            # (missing device, missing image, bad config) that also exits
+            # non-zero.
+            # The gate must be the entry's own: a `[ FAIL ] board name …`
+            # line, not a traceback from whatever later rejected the path and
+            # not an unrelated error that also exits non-zero.
             assert done.returncode != 0, f"{script} accepted a board name that escapes the root"
-            assert "board name" in (done.stdout + done.stderr), \
-                f"{script} did not explain the refusal: {done.stdout + done.stderr}"
+            assert "[ FAIL ] board name" in out, \
+                f"{script} did not refuse at its board-name gate: {out}"
+            assert "Traceback" not in out, f"{script} crashed instead of refusing: {out}"
+
+
+def test_qemu_desktop_reads_the_assembled_directory() -> None:
+    """``qemu_desktop.py`` looks for the kernel where ``build.py`` wrote it.
+
+    The seventh script to decide this directory; it used to build
+    ``<root>/output/<board>`` on its own. Driven through ``main`` as a
+    subprocess so the resolution is the real one.
+
+    MUT:qemu-desktop-old-dir — point it back at ``OUTPUT_ROOT / "output" /
+    board`` and the kernel lookup misses the planted ``Image``.
+    """
+    layout = load("aris_contract_layout_f", LAYOUT)
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp)
+        board_dir = layout.board_output_dir(project, BOARD)
+        board_dir.mkdir(parents=True)
+        (board_dir / "Image").write_bytes(b"K" * 4096)
+        configs = project / "configs"
+        configs.mkdir()
+        (configs / f"{BOARD}.toml").write_text('[display]\nengine = "none"\n')
+        script = project / "scripts" / "qemu_desktop.py"
+        script.parent.mkdir()
+        # Same file, run from a throwaway checkout: the sibling utils/ tree is
+        # symlinked so the script's own sys.path setup works unchanged.
+        (project / "scripts" / "utils").symlink_to(ROOT / "scripts" / "utils")
+        script.write_text(
+            (ROOT / "scripts" / "qemu_desktop.py").read_text()
+            .replace('PROJECT_ROOT = Path(__file__).resolve().parent.parent',
+                     f'PROJECT_ROOT = Path({str(project)!r})'))
+        done = subprocess.run([sys.executable, str(script), BOARD],
+                              capture_output=True, text=True, timeout=120)
+        out = done.stdout + done.stderr
+        # The run stops at "initramfs not found" on this host, which is only
+        # reachable *after* the kernel lookup succeeded; a regressed directory
+        # stops earlier with "Linux kernel Image not found at <other path>".
+        assert "initramfs not found" in out, \
+            f"qemu_desktop did not get past the kernel lookup: {out[-400:]!r}"
+        assert "kernel Image not found" not in out, out[-300:]
 
 
 def test_build_fails_when_the_assembler_fails() -> None:
@@ -807,6 +854,7 @@ def main() -> int:
         test_build_fails_when_the_assembler_fails,
         test_build_fails_when_aris_core_fails,
         test_prebuilt_needs_both_artifacts,
+        test_qemu_desktop_reads_the_assembled_directory,
         test_entry_exits_nonzero_without_artifacts,
     ):
         test()

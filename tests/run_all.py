@@ -48,10 +48,20 @@ EXPECTED_RESIDUE_SELFTEST_ASSERTIONS = 1 + 2 * len(EXPECTED_ARTIFACT_RESIDUE) + 
 EXPECTED_QUICK_LANES = 15
 
 
+def find_residue_paths():
+    """The residue paths the post-condition is built from.
+
+    Read by both :func:`find_residue` and :func:`residue_selftest`, so the
+    selftest compares against what the post-condition really walks, not
+    against ``root`` taken from the environment.
+    """
+    return tuple(ARTIFACT_RESIDUE)
+
+
 def find_residue(root=None):
     """Paths under ``root`` present from any path in :data:`ARTIFACT_RESIDUE`."""
     root = root or ARIS_ROOT
-    return [os.path.join(root, rel) for rel in ARTIFACT_RESIDUE
+    return [os.path.join(root, rel) for rel in find_residue_paths()
             if os.path.exists(os.path.join(root, rel))]
 
 
@@ -83,10 +93,12 @@ def residue_selftest() -> int:
 
     ran = 0
     expected = EXPECTED_ARTIFACT_RESIDUE
-    if tuple(ARTIFACT_RESIDUE) != tuple(expected):
-        print(f"  [!!] residue set is {ARTIFACT_RESIDUE!r}, expected {expected!r}")
-        return 1
+    # Compare what the check *actually reads*, through the same helper the
+    # post-condition uses: editing ARTIFACT_RESIDUE alone must be caught here.
     ran += 1
+    if tuple(find_residue_paths()) != tuple(expected):
+        print(f"  [!!] residue set is {find_residue_paths()!r}, expected {expected!r}")
+        return 1
     with tempfile.TemporaryDirectory() as tmp:
         for rel in expected:
             planted = os.path.join(tmp, rel)
