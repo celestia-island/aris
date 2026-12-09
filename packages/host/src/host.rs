@@ -369,6 +369,12 @@ pub struct Capabilities {
     pub stdio: bool,
     /// The guest sees the host's environment variables.
     pub env: bool,
+    /// The guest gets a persistent, capability-gated localStorage area.
+    /// Deny-by-default: undeclared means the `storage` instance is not
+    /// registered at all, so an importing guest fails instantiation
+    /// (`MUT:storage-gate`: the gate dropped, so a non-holder receives an
+    /// area).
+    pub storage: bool,
     /// The guest gets a read-only scratch directory mounted at /scratch.
     /// Implemented via wasmtime-wasi's `preopened_dir` (takes
     /// `impl AsRef<Path>` + FsPerms — no extra dependency).
@@ -385,6 +391,7 @@ impl Capabilities {
             fetch: false,
             clock: false,
             random: false,
+            storage: false,
             stdio: false,
             env: false,
             preopen: false,
@@ -397,6 +404,7 @@ impl Capabilities {
             fetch: true,
             clock: false,
             random: false,
+            storage: false,
             stdio: false,
             env: false,
             preopen: false,
@@ -608,6 +616,13 @@ pub struct HostDomState {
     pub frames: Vec<HostFrame>,
     pub next_timer_id: i32,
     pub next_frame_id: u32,
+    /// The persistent localStorage area (P0-6): a JSON file-backed map,
+    /// lazily loaded and written through on every mutation. Each
+    /// `HostDomState` owns a distinct file (a unique default path), so two
+    /// hosts never share — or clobber — an area. The WIT
+    /// `storage-handle` is accepted but not dereferenced: one area per
+    /// host, with per-origin namespaces left to the manifest work.
+    pub storage: std::rc::Rc<std::cell::RefCell<StorageArea>>,
 }
 
 /// One pending component timer. `every` is `Some` for `set-interval`.
@@ -715,6 +730,12 @@ pub fn pending_work_trap(full: crate::limits::PendingWorkFull) -> wasmtime::Erro
 }
 
 impl HostDomState {
+    /// Redirect the storage area to `path`. Must be called before the
+    /// first storage access; replaces the area wholesale.
+    pub fn set_storage_path(&mut self, path: std::path::PathBuf) {
+        self.storage = std::rc::Rc::new(std::cell::RefCell::new(StorageArea::new(path)));
+    }
+
     pub fn new(width: i32, height: i32, capabilities: Capabilities) -> anyhow::Result<Self> {
         Ok(Self::with_limits(
             width,
@@ -751,6 +772,18 @@ impl HostDomState {
             cancelled_propagations: std::collections::HashSet::new(),
             dispatching_propagation: None,
             table: ResourceTable::new(),
+            // Per-host-process default: a unique path per HostDomState, so
+            // two hosts never share (and never clobber) an area. A
+            // production app redirects it to its own state directory via
+            // `set_storage_path` (`MUT:storage-shared-path`: the fixed
+            // machine-wide default restored, so hosts collide).
+            storage: std::rc::Rc::new(std::cell::RefCell::new(StorageArea::new(
+                std::env::temp_dir().join(format!(
+                    "aris-local-storage-{}-{}.json",
+                    std::process::id(),
+                    NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                )),
+            ))),
             wasi: build_wasi_ctx(&capabilities),
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
@@ -1082,7 +1115,164 @@ fn register_real_clock_random(
             },
         )?;
     }
+    // Storage is capability-gated like the clock and random providers: a
+    // guest without the capability gets no instance at all (deny-by-default
+    // — an importing guest fails instantiation naming the interface). Its
+    // operations are REAL: a persistent file-backed map (持久化重开). The
+    // handle is accepted but not dereferenced — one area per host process.
+    if capabilities.storage {
+        let mut inst = linker.instance("tairitsu-browser:full/storage@0.2.0")?;
+        inst.func_wrap(
+            "get-length",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self,): (u64,)|
+             -> Result<(u32,), wasmtime::Error> {
+                Ok((caller.data_mut().storage.borrow_mut().len(),))
+            },
+        )?;
+        inst.func_wrap(
+            "key",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self, index): (u64, u32)|
+             -> Result<(Option<String>,), wasmtime::Error> {
+                Ok((caller.data_mut().storage.borrow_mut().key(index),))
+            },
+        )?;
+        inst.func_wrap(
+            "get-item",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self, key): (u64, String)|
+             -> Result<(Option<String>,), wasmtime::Error> {
+                Ok((caller.data_mut().storage.borrow_mut().get_item(&key),))
+            },
+        )?;
+        inst.func_wrap(
+            "set-item",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self, key, value): (u64, String, String)|
+             -> Result<(), wasmtime::Error> {
+                caller
+                    .data_mut()
+                    .storage
+                    .borrow_mut()
+                    .set_item(key, value)
+                    .map_err(wasmtime::Error::msg)
+            },
+        )?;
+        inst.func_wrap(
+            "remove-item",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self, key): (u64, String)|
+             -> Result<(), wasmtime::Error> {
+                caller
+                    .data_mut()
+                    .storage
+                    .borrow_mut()
+                    .remove_item(&key)
+                    .map_err(wasmtime::Error::msg)
+            },
+        )?;
+        inst.func_wrap(
+            "clear",
+            |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+             (_self,): (u64,)|
+             -> Result<(), wasmtime::Error> {
+                caller
+                    .data_mut()
+                    .storage
+                    .borrow_mut()
+                    .clear()
+                    .map_err(wasmtime::Error::msg)
+            },
+        )?;
+    }
     Ok(())
+}
+
+/// Monotonic counter for per-host storage paths: every HostDomState gets a
+/// unique default area, so two hosts never share (or clobber) one file.
+static NEXT_STATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The persistent localStorage area (P0-6): a JSON file-backed key-value
+/// map. Loaded lazily from `path` on first access; every mutation writes
+/// through, so a host restart sees the previous host's data (持久化重开).
+#[derive(Debug)]
+pub struct StorageArea {
+    path: std::path::PathBuf,
+    map: std::collections::BTreeMap<String, String>,
+    loaded: bool,
+}
+
+impl StorageArea {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            map: std::collections::BTreeMap::new(),
+            loaded: false,
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) {
+            self.map = map;
+        }
+    }
+
+    /// Write the map through to disk. The error is RETURNED, not swallowed:
+    /// a failed persist is data loss, so the guest sees a trap rather than
+    /// a silently-dropped write (`MUT:persist-error`: the error dropped
+    /// back to a warn reds `a_failed_persist_is_observable`).
+    fn persist(&self) -> Result<(), String> {
+        let text = serde_json::to_string(&self.map)
+            .map_err(|e| format!("localStorage serialize failed: {e}"))?;
+        std::fs::write(&self.path, text).map_err(|e| format!("localStorage persist failed: {e}"))
+    }
+
+    pub fn len(&mut self) -> u32 {
+        self.ensure_loaded();
+        self.map.len() as u32
+    }
+
+    pub fn is_empty(&mut self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn key(&mut self, index: u32) -> Option<String> {
+        self.ensure_loaded();
+        self.map.keys().nth(index as usize).cloned()
+    }
+
+    pub fn get_item(&mut self, key: &str) -> Option<String> {
+        self.ensure_loaded();
+        self.map.get(key).cloned()
+    }
+
+    pub fn set_item(&mut self, key: String, value: String) -> Result<(), String> {
+        self.ensure_loaded();
+        self.map.insert(key, value);
+        self.persist()
+    }
+
+    pub fn remove_item(&mut self, key: &str) -> Result<(), String> {
+        self.ensure_loaded();
+        if self.map.remove(key).is_some() {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.ensure_loaded();
+        self.map.clear();
+        self.persist()
+    }
 }
 
 /// Build a wasmtime `Linker` with the browser-world interfaces registered.
@@ -2288,6 +2478,7 @@ mod wasi_policy_tests {
             fetch: false,
             clock: false,
             random: false,
+            storage: false,
             stdio,
             env,
             preopen,
@@ -4134,5 +4325,269 @@ mod real_provider_tests {
             b > a,
             "now() must strictly increase across a sleep: {a} -> {b}"
         );
+    }
+}
+
+/// The real storage provider (P0-6): the StorageArea operations are pinned
+/// here, including the persistence-reopen end to end (`MUT:storage-set`:
+/// set_item reverted to a no-op reds everything downstream;
+/// `MUT:storage-persist`: dropping the file write reds the reopen test).
+#[cfg(test)]
+mod real_storage_tests {
+    use super::*;
+    use crate::manifest::AppManifest;
+
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aris-storage-test-{}-{}.json",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// Set/get/remove round trip on one area, plus length and key ordering.
+    #[test]
+    fn storage_round_trip_and_key_order() {
+        let mut area = StorageArea::new(unique_path("roundtrip"));
+        assert_eq!(area.len(), 0, "a fresh area is empty");
+        area.set_item("b".to_owned(), "2".to_owned()).unwrap();
+        area.set_item("a".to_owned(), "1".to_owned()).unwrap();
+        assert_eq!(area.len(), 2);
+        // BTreeMap ordering: keys come back sorted.
+        assert_eq!(area.key(0), Some("a".to_owned()));
+        assert_eq!(area.key(1), Some("b".to_owned()));
+        assert_eq!(area.key(2), None, "out of range is None");
+        assert_eq!(area.get_item("a"), Some("1".to_owned()));
+        area.remove_item("a").unwrap();
+        assert_eq!(area.get_item("a"), None);
+        assert_eq!(area.len(), 1);
+        // The removal must have persisted: a reopen sees only "b".
+        let mut reopened = StorageArea::new(area.path.clone());
+        assert_eq!(reopened.len(), 1, "remove_item must write through");
+        assert_eq!(reopened.get_item("b"), Some("2".to_owned()));
+        area.clear().unwrap();
+        assert_eq!(area.len(), 0);
+        // And the clear must have persisted too.
+        let mut reopened = StorageArea::new(area.path.clone());
+        assert_eq!(reopened.len(), 0, "clear must write through");
+        let _ = std::fs::remove_file(&area.path);
+    }
+
+    /// 持久化重开, end to end: host A writes through to the file; a FRESH
+    /// area on the same path (a reopened host) reads A's data back.
+    #[test]
+    fn storage_persists_across_a_reopen() {
+        let path = unique_path("reopen");
+        {
+            let mut first = StorageArea::new(path.clone());
+            first
+                .set_item("session".to_owned(), "survives".to_owned())
+                .unwrap();
+            // And the file exists on disk right after the mutation.
+            assert!(path.exists(), "the mutation must write through");
+        }
+        {
+            let mut second = StorageArea::new(path.clone());
+            assert_eq!(
+                second.get_item("session"),
+                Some("survives".to_owned()),
+                "a reopened area must see the previous host's data"
+            );
+            assert_eq!(second.len(), 1);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The JSON file on disk carries the map as key/value pairs — the
+    /// reopen format is the file format.
+    #[test]
+    fn the_file_is_key_value_json() {
+        let path = unique_path("format");
+        let mut area = StorageArea::new(path.clone());
+        area.set_item("k".to_owned(), "v".to_owned()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"k\""),
+            "the key must be in the file: {text}"
+        );
+        assert!(
+            text.contains("\"v\""),
+            "the value must be in the file: {text}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Deny-by-default: a guest without the `storage` capability gets no
+    /// storage instance (an importing component fails instantiation naming
+    /// it), and each HostDomState gets its OWN default path — two hosts
+    /// never share (or clobber) an area (`MUT:storage-gate` /
+    /// `MUT:storage-shared-path`).
+    #[test]
+    fn storage_is_gated_and_each_host_gets_its_own_area() {
+        // The capability is deny-by-default.
+        assert!(
+            !Capabilities::core_only().storage,
+            "core_only withholds storage"
+        );
+        assert!(
+            !Capabilities::with_fetch().storage,
+            "with_fetch withholds storage"
+        );
+        // Two hosts have distinct default paths.
+        let a = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+        let b = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+        let pa = a.storage.borrow().path.clone();
+        let pb = b.storage.borrow().path.clone();
+        assert_ne!(pa, pb, "each host must get its own storage path");
+        // And a write in one is invisible to the other.
+        {
+            let mut a = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+            a.storage
+                .borrow_mut()
+                .set_item("k".to_owned(), "a-only".to_owned())
+                .unwrap();
+            let mut b = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+            assert_eq!(
+                b.storage.borrow_mut().get_item("k"),
+                None,
+                "no cross-host leak"
+            );
+            let _ = std::fs::remove_file(&a.storage.borrow().path);
+            let _ = std::fs::remove_file(&b.storage.borrow().path);
+        }
+    }
+
+    /// The denial is real end to end: a component importing `storage`
+    /// fails instantiation naming the interface under a manifest that
+    /// declares no capabilities.
+    #[test]
+    fn deny_by_default_rejects_a_storage_importing_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const WAT: &str = r#"(component
+  (import "tairitsu-browser:full/storage@0.2.0" (instance $i
+    (export "get-length" (func (param "self" u64) (result u32)))
+  ))
+)
+"#;
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let caps = m.required_capabilities();
+        assert!(!caps.storage, "the manifest declares no storage");
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, WAT)?;
+        let err = linker
+            .instantiate_pre(&component)
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("instantiate_pre must fail under deny-by-default")?;
+        assert!(
+            err.contains("matching implementation was not found"),
+            "the failure must be the missing-registration mechanism: {err}"
+        );
+        assert!(
+            err.contains("storage"),
+            "the failure must name the interface: {err}"
+        );
+        Ok(())
+    }
+
+    /// The positive arm: a manifest declaring `storage` admits a component
+    /// that imports the storage interface (mirrors the crypto probe's
+    /// `a_random_capability_manifest_admits_the_crypto_component`).
+    #[test]
+    fn a_storage_capability_manifest_admits_the_storage_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const WAT: &str = r#"(component
+  (import "tairitsu-browser:full/storage@0.2.0" (instance $i
+    (export "get-length" (func (param "self" u64) (result u32)))
+  ))
+)
+"#;
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"storage\"]\n",
+        )?;
+        let caps = m.required_capabilities();
+        assert!(caps.storage, "the manifest declares storage");
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, caps)?;
+        let component = wasmtime::component::Component::new(&engine, WAT)?;
+        linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("a storage-declaring manifest must admit the component: {e}"))?;
+        Ok(())
+    }
+
+    /// A failed persist is OBSERVABLE (`MUT:persist-error`: the error
+    /// dropped back to a warn reds this). The path is a directory, so
+    /// `std::fs::write` fails on every platform; the error must surface.
+    #[test]
+    fn a_failed_persist_is_observable() {
+        // A directory can never be opened as a file for writing.
+        let dir_path = std::env::temp_dir().join(format!(
+            "aris-storage-dir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let mut area = StorageArea::new(dir_path.clone());
+        let err = area
+            .set_item("k".to_owned(), "v".to_owned())
+            .expect_err("a write into a directory must fail");
+        assert!(
+            err.contains("persist failed"),
+            "the error must name the failure: {err}"
+        );
+        // remove_item: the write-through of a REMOVAL is observable the
+        // same way — remove after the failed set, on a path whose write
+        // succeeds, and the error disappears once the write succeeds.
+        let ok_path = std::env::temp_dir().join(format!(
+            "aris-storage-ok-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut ok_area = StorageArea::new(ok_path.clone());
+        ok_area.set_item("k".to_owned(), "v".to_owned()).unwrap();
+        ok_area.remove_item("k").unwrap();
+        assert_eq!(ok_area.get_item("k"), None, "removed");
+        let _ = std::fs::remove_file(&ok_path);
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    /// set_storage_path redirects the area wholesale: the default path's
+    /// data does not leak into a redirected host.
+    #[test]
+    fn set_storage_path_replaces_the_area() {
+        let shared = unique_path("redirect-src");
+        {
+            let mut host = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+            host.set_storage_path(shared.clone());
+            host.storage
+                .borrow_mut()
+                .set_item("from".to_owned(), "redirected".to_owned())
+                .unwrap();
+            assert_eq!(
+                host.storage.borrow_mut().get_item("from"),
+                Some("redirected".to_owned())
+            );
+            // And it landed on the redirected path, not the default one.
+            assert!(
+                shared.exists(),
+                "the redirected area must be the one written"
+            );
+        }
+        let _ = std::fs::remove_file(&shared);
     }
 }

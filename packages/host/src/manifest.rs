@@ -31,7 +31,7 @@ pub struct AppManifest {
 }
 
 /// Capability names this host understands.
-pub const KNOWN_CAPABILITIES: [&str; 3] = ["fetch", "clock", "random"];
+pub const KNOWN_CAPABILITIES: [&str; 4] = ["fetch", "clock", "random", "storage"];
 
 impl AppManifest {
     /// Parse from TOML text. Unknown capability names are rejected with the
@@ -96,6 +96,7 @@ impl AppManifest {
             fetch: self.capabilities.contains("fetch"),
             clock: self.capabilities.contains("clock"),
             random: self.capabilities.contains("random"),
+            storage: self.capabilities.contains("storage"),
             // WASI knobs are capability-gated too (the stdio/env/preopen
             // fields added in the provider slice); the manifest's
             // capability list is a fetch/clock/random string set and does
@@ -141,12 +142,14 @@ capabilities = ["fetch", "clock", "random"]
 
     #[test]
     fn an_unknown_capability_fails_naming_it() {
+        // `storage` became a known capability (P0-6); use a name that is
+        // still unknown so the rejection path stays covered.
         let err = AppManifest::parse(
-            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"storage\"]\n",
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"bluetooth\"]\n",
         )
         .unwrap_err();
         assert!(
-            err.contains("unknown capability `storage`"),
+            err.contains("unknown capability `bluetooth`"),
             "must name the offending capability: {err}"
         );
     }
