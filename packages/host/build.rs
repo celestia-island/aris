@@ -54,6 +54,12 @@ fn main() {
         "geolocation-callbacks",
         "idb-callbacks",
         "file-reader-callbacks",
+        // The clock and random interfaces are REAL providers (P0-6): their
+        // two load-bearing operations are hand-registered with live
+        // implementations and the rest of each interface stays fail-closed,
+        // so the generator must not emit them at all.
+        "performance",
+        "crypto",
     ]
     .into_iter()
     .collect();
@@ -103,20 +109,19 @@ fn main() {
     // Capability mapping (P5, slice 1): interfaces listed here are gated —
     // their registration carries a guard and returns early when the host
     // does not declare the capability. Everything NOT listed is registered
-    // unconditionally (557 of the 561 interfaces today). Keyed by the WIT
+    // unconditionally (557 of the 559 generated interfaces today: 576 in browser-full.wit minus 17 manual). Keyed by the WIT
     // interface name.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
     // vendored WIT file.
-    let capability_of: std::collections::HashMap<&'static str, &'static str> = [
-        ("fetch-later-result", "fetch"),
-        ("fetch-event", "fetch"),
-        ("performance", "clock"),
-        ("crypto", "random"),
-    ]
-    .into_iter()
-    .collect();
+    // P0-6: performance/crypto moved to manual_interfaces (they are REAL
+    // providers now, hand-registered in register_real_clock_random), so
+    // only the fetch pair remains gated here.
+    let capability_of: std::collections::HashMap<&'static str, &'static str> =
+        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
+            .into_iter()
+            .collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
@@ -280,7 +285,7 @@ fn generate_stubs(
         ));
     }
 
-    // Generate the top-level registration function. The 4 interfaces in
+    // Generate the top-level registration function. The 2 fetch-pair interfaces in
     // `capability_of` are gated (their registration takes the capability
     // set and returns early when undeclared); the other 557 are registered
     // unconditionally. This is NOT a general deny-by-default: storage,
