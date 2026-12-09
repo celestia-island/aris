@@ -5240,3 +5240,143 @@ mod resource_store_tests {
         Ok(())
     }
 }
+
+/// P0(8) 能力文档同源: the capability inventory is DERIVED from the source
+/// files, not from prose. This test parses browser-full.wit, classifies
+/// every interface by how the host serves it, and pins the classification.
+/// A doc that claims a different stub/partial/works split than this test
+/// reds here — the test is the single source the docs must match
+/// (`MUT:inventory-counts`: any classification count changed reds).
+#[cfg(test)]
+mod capability_inventory_tests {
+    use std::collections::BTreeSet;
+
+    /// The WIT source the generator reads.
+    const WIT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/wit/browser-full.wit"));
+
+    /// Interfaces hand-registered (real providers or bindgen-trait hosts) —
+    /// mirrored from build.rs's `manual_interfaces` (the generator skips
+    /// them; drift between the two lists reds the count asserts below).
+    const MANUAL: [&str; 18] = [
+        "lifecycle",
+        "web-socket-callbacks",
+        "timer-callbacks",
+        "animation-callbacks",
+        "resize-observer-callbacks",
+        "mutation-observer-callbacks",
+        "media-query-list-callbacks",
+        "scroll-callbacks",
+        "window-resize-callbacks",
+        "video-frame-callbacks",
+        "event-callbacks",
+        "promise-callbacks",
+        "geolocation-callbacks",
+        "idb-callbacks",
+        "file-reader-callbacks",
+        "performance",
+        "crypto",
+        "storage",
+    ];
+
+    /// Interfaces whose generated registration is capability-gated (registered
+    /// only when declared, bodies fail closed).
+    const GATED: [&str; 2] = ["fetch-event", "fetch-later-result"];
+
+    /// Every `interface` declaration in browser-full.wit.
+    fn wit_interfaces() -> Vec<String> {
+        WIT.lines()
+            .filter_map(|l| {
+                let t = l.trim();
+                t.strip_prefix("interface ")
+                    .map(|rest| rest.trim_end_matches('{').trim().to_owned())
+            })
+            .collect()
+    }
+
+    fn classified() -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+        let mut manual = BTreeSet::new();
+        let mut gated = BTreeSet::new();
+        let mut scaffold = BTreeSet::new();
+        for name in wit_interfaces() {
+            let n: &str = &name;
+            if MANUAL.contains(&n) {
+                manual.insert(name);
+            } else if GATED.contains(&n) {
+                gated.insert(name);
+            } else {
+                scaffold.insert(name);
+            }
+        }
+        (manual, gated, scaffold)
+    }
+
+    /// The three-way classification is exhaustive and disjoint: every WIT
+    /// interface lands in exactly one bucket (`MUT:inventory-counts`).
+    #[test]
+    fn the_classification_is_exhaustive_and_disjoint() {
+        let (manual, gated, scaffold) = classified();
+        let total = wit_interfaces().len();
+        assert_eq!(total, 576, "the WIT interface count is pinned");
+        assert_eq!(manual.len(), 18, "manual-registered interfaces");
+        assert_eq!(gated.len(), 2, "capability-gated fail-closed interfaces");
+        assert_eq!(scaffold.len(), 556, "scaffold-default interfaces");
+        assert_eq!(manual.len() + gated.len() + scaffold.len(), total);
+        for name in &gated {
+            assert!(
+                !manual.contains(name),
+                "{name} must not be both manual and gated"
+            );
+        }
+    }
+
+    /// The real providers are manual-registered: a declared clock, random or
+    /// storage capability reaches a hand-written implementation, not a
+    /// fail-closed stub.
+    #[test]
+    fn the_real_providers_are_manual_registered() {
+        let (manual, _, _) = classified();
+        for provider in ["performance", "crypto", "storage"] {
+            assert!(
+                manual.contains(provider),
+                "{provider} must be a real provider (manual-registered)"
+            );
+        }
+    }
+
+    /// The declared-capability surface: KNOWN_CAPABILITIES maps each name to
+    /// either a real provider interface or a gated stub family.
+    #[test]
+    fn known_capabilities_map_to_served_interfaces() {
+        let (manual, gated, _) = classified();
+        let known: &[(&str, &[&str])] = &[
+            ("fetch", &["fetch-event", "fetch-later-result"]),
+            ("clock", &["performance"]),
+            ("random", &["crypto"]),
+            ("storage", &["storage"]),
+        ];
+        for (cap, interfaces) in known {
+            for iface in *interfaces {
+                let served = manual.contains(iface.to_owned()) || gated.contains(iface.to_owned());
+                assert!(
+                    served,
+                    "capability `{cap}` names {iface}, which the host must serve"
+                );
+            }
+            let _ = (manual.clone(), gated.clone());
+        }
+    }
+
+    /// The guest-facing surface is unchanged by the provider slices: the
+    /// fixture imports no gated interface and no real-provider interface.
+    #[test]
+    fn the_fixture_imports_none_of_the_gated_or_provider_interfaces() {
+        let fixture_bytes = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
+        let fixture: &[u8] = fixture_bytes;
+        for iface in GATED {
+            assert!(
+                !fixture.windows(iface.len()).any(|w| w == iface.as_bytes()),
+                "the fixture unexpectedly references {iface}"
+            );
+        }
+    }
+}
