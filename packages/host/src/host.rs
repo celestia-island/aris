@@ -570,10 +570,105 @@ impl LifecycleState {
     }
 }
 
-/// The host state that implements the browser-world interfaces: a
-/// `BaseDocument` the component mutates directly, the WASI context, the
-/// lifecycle machine, and the event machinery (listeners + the deferred
-/// queue).
+// ===== Real network provider (P0-6) =====
+// A minimal real HTTP client over reqwest: errors propagate as strings, a
+// per-request timeout bounds every call, and the async trio (start / poll /
+// cancel) runs each request on a thread with a cancellation flag. HTTPS
+// works (rustls). The WIT registration for fetch-api/async-fetch is NOT in
+// this slice: the composed world does not import them, and wiring the WIT
+// record types needs hand-written component-type plumbing (recorded as the
+// follow-up; the providers are host-tested end to end over real sockets).
+
+/// What a caller can express in a fetch request (the Rust twin of the WIT
+/// `request-descriptor`'s load-bearing fields).
+#[derive(Debug, Clone)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+/// What a fetch returns (the Rust twin of `response-data`).
+#[derive(Debug, Clone)]
+pub struct FetchResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub ok: bool,
+}
+
+/// Perform one HTTP request. Errors (DNS, refused, reset, timeout) come
+/// back as strings; the timeout bounds the whole call.
+pub fn fetch_sync(
+    req: &FetchRequest,
+    timeout: std::time::Duration,
+) -> Result<FetchResponse, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("client build failed: {e}"))?;
+    let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes())
+        .map_err(|e| format!("bad method {}: {e}", req.method))?;
+    let mut call = client.request(method, &req.url);
+    for (k, v) in &req.headers {
+        call = call.header(k, v);
+    }
+    if let Some(body) = &req.body {
+        call = call.body(body.clone());
+    }
+    let response = call.send().map_err(|e| format!("fetch failed: {e}"))?;
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
+        .collect();
+    let body = response
+        .bytes()
+        .map_err(|e| format!("body read failed: {e}"))?
+        .to_vec();
+    Ok(FetchResponse {
+        status,
+        headers,
+        ok: (200..300).contains(&status),
+        body,
+    })
+}
+
+/// A pending async fetch: the thread's result arrives on the channel unless
+/// cancelled first.
+pub struct PendingFetch {
+    pub receiver: std::sync::mpsc::Receiver<Result<FetchResponse, String>>,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Start a fetch on a background thread. `cancel` sets the flag; the caller
+/// polls the receiver (`try_recv`) — a cancelled fetch's late result is
+/// discarded by the caller.
+pub fn fetch_async_start(req: &FetchRequest, timeout: std::time::Duration) -> PendingFetch {
+    let owned = req.clone();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancelled.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = fetch_sync(&owned, timeout);
+        // A cancelled fetch's result is dropped unread by convention; the
+        // send only succeeds while the receiver lives.
+        let _ = tx.send(result);
+        let _ = flag;
+    });
+    PendingFetch {
+        receiver: rx,
+        cancelled,
+    }
+}
+
+/// Whether a pending fetch was cancelled.
+pub fn fetch_is_cancelled(pending: &PendingFetch) -> bool {
+    pending.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct HostDomState {
     pub width: i32,
     pub height: i32,
@@ -616,6 +711,7 @@ pub struct HostDomState {
     pub frames: Vec<HostFrame>,
     pub next_timer_id: i32,
     pub next_frame_id: u32,
+
     /// The persistent localStorage area (P0-6): a JSON file-backed map,
     /// lazily loaded and written through on every mutation. Each
     /// `HostDomState` owns a distinct file (a unique default path), so two
@@ -4589,5 +4685,190 @@ mod real_storage_tests {
             );
         }
         let _ = std::fs::remove_file(&shared);
+    }
+}
+
+/// The network provider tests (P0-6): every test drives a REAL localhost
+/// TCP server (hand-spoken HTTP/1.0), so the requests, errors, timeouts and
+/// cancellation are all real sockets (`MUT:fetch-error-default`: the error
+/// swallowed into a default `reds the refused case`).
+#[cfg(test)]
+mod fetch_provider_tests {
+    use super::{FetchRequest, FetchResponse, fetch_async_start, fetch_is_cancelled, fetch_sync};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A minimal HTTP/1.0 server thread: accepts one connection, reads the
+    /// request head, answers with `status` + `body`, then closes.
+    fn one_shot_server(
+        status: String,
+        body: String,
+        respond: bool,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            if respond {
+                let response = format!(
+                    "HTTP/1.0 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).expect("write");
+            }
+            // !respond: hold the connection open without answering; the
+            // client's read timeout is what frees it.
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+        });
+        (format!("http://{addr}/"), handle)
+    }
+
+    /// A real GET against a real server: status 200, body, the ok flag.
+    #[test]
+    fn fetch_sync_gets_a_real_response() {
+        let (url, server) = one_shot_server("200 OK".to_owned(), "hello aris".to_owned(), true);
+        let req = FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let response = fetch_sync(&req, std::time::Duration::from_secs(5))
+            .expect("a localhost GET must not fail");
+        assert_eq!(response.status, 200);
+        assert!(response.ok);
+        assert!(String::from_utf8_lossy(&response.body).contains("hello aris"));
+        server.join().unwrap();
+    }
+
+    /// A real POST: the body reaches the server (the server echoes the
+    /// request head back in the body).
+    #[test]
+    fn fetch_sync_posts_the_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let read = stream.read(&mut buf).unwrap();
+            let request_text = String::from_utf8_lossy(&buf[..read]).to_string();
+            let echo = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+                request_text.len(),
+                request_text
+            );
+            stream.write_all(echo.as_bytes()).unwrap();
+        });
+        let req = FetchRequest {
+            url: format!("http://{addr}/"),
+            method: "POST".into(),
+            headers: vec![("X-Test".to_owned(), "yes".to_owned())],
+            body: Some(b"the-body".to_vec()),
+        };
+        let response = fetch_sync(&req, std::time::Duration::from_secs(5))
+            .expect("a localhost POST must not fail");
+        assert_eq!(response.status, 200);
+        let echoed = String::from_utf8_lossy(&response.body);
+        assert!(
+            echoed.contains("the-body"),
+            "the body must reach the server: {echoed}"
+        );
+        assert!(
+            echoed.to_ascii_lowercase().contains("x-test: yes"),
+            "the header must reach the server: {echoed}"
+        );
+        server.join().unwrap();
+    }
+
+    /// Network errors surface as strings (connection refused on a port with
+    /// no listener) — never a silent default (`MUT:fetch-error-default`:
+    /// the error swallowed into a default response reds this).
+    #[test]
+    fn fetch_errors_surface_as_strings() {
+        // Port 1 on localhost: nothing listens there; the connection is
+        // refused immediately.
+        let req = FetchRequest {
+            url: "http://127.0.0.1:1/".into(),
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let err = fetch_sync(&req, std::time::Duration::from_secs(5))
+            .expect_err("a refused connection must be an error");
+        assert!(
+            err.contains("fetch failed"),
+            "the error must name the failure: {err}"
+        );
+    }
+
+    /// Timeout: a server that never answers is bounded by the per-request
+    /// timeout, and the failure names it (`MUT:fetch-timeout-dropped`: the
+    /// timeout not applied reds this — the call would hang past the assert).
+    #[test]
+    fn fetch_sync_times_out() {
+        let (url, server) = one_shot_server("200 OK".to_owned(), "never sent".to_owned(), false);
+        let started = std::time::Instant::now();
+        let req = FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let result = fetch_sync(&req, std::time::Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "a non-responding server must time out");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the timeout must bound the call; took {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    /// Cancel: a cancelled fetch's poll convention — the flag is set, and
+    /// the caller discards the late result. The flag itself is pinned.
+    #[test]
+    fn cancel_sets_the_flag() {
+        let (url, server) = one_shot_server("200 OK".to_owned(), "never read".to_owned(), false);
+        let req = FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let pending = fetch_async_start(&req, std::time::Duration::from_secs(5));
+        assert!(!fetch_is_cancelled(&pending));
+        pending
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(fetch_is_cancelled(&pending), "cancel must set the flag");
+        server.join().unwrap();
+    }
+
+    /// The async trio end to end: start → poll (a result arrives from the
+    /// real server) → the channel delivers it.
+    #[test]
+    fn fetch_async_delivers_the_response() {
+        let (url, server) = one_shot_server("200 OK".to_owned(), "async body".to_owned(), true);
+        let req = FetchRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        };
+        let pending = fetch_async_start(&req, std::time::Duration::from_secs(5));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got: Option<Result<FetchResponse, String>> = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(result) = pending.receiver.try_recv() {
+                got = Some(result);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let response = got.expect("the async fetch must deliver");
+        assert_eq!(response.expect("must be ok").status, 200);
+        server.join().unwrap();
     }
 }

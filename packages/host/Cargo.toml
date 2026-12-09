@@ -9,6 +9,7 @@ description = "Native WASM component host for aris"
 
 [dependencies]
 getrandom = { version = "0.4", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 serde_json = "1"
 anyhow.workspace = true
 aris-render = { path = "../render", default-features = false, features = ["core", "render"] }
