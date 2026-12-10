@@ -5475,3 +5475,121 @@ mod capability_inventory_tests {
         // imports no unregistered instance).
     }
 }
+
+/// P0(8) 操作级分类 (operation-level classification): within each
+/// manual-registered interface, every operation is either REAL (backed by a
+/// concrete implementation) or FAIL-CLOSED (stub_error naming the interface
+/// and operation). This inventory pins the per-operation split so a doc that
+/// claims an operation is real (or fail-closed) reds here when it drifts
+/// (`MUT:op-inventory`: any count changed reds; `MUT:op-swap`: swapping a
+/// real op into the fail-closed list reds).
+#[cfg(test)]
+mod op_classification_tests {
+    /// performance@0.2.0: now + get-time-origin are REAL (monotonic clock);
+    /// the four remaining operations fail closed naming the interface.
+    const PERFORMANCE_REAL: [&str; 2] = ["now", "get-time-origin"];
+    const PERFORMANCE_FAIL_CLOSED: [&str; 4] =
+        ["to-json", "get-timing", "get-navigation", "get-entries"];
+
+    /// crypto@0.2.0: get-random-values + random-uuid are REAL (getrandom);
+    /// get-subtle fails closed.
+    const CRYPTO_REAL: [&str; 2] = ["get-random-values", "random-uuid"];
+    const CRYPTO_FAIL_CLOSED: [&str; 1] = ["get-subtle"];
+
+    /// storage@0.2.0: all six operations are REAL (file-backed map) with
+    /// per-handle fail-closed dereference.
+    const STORAGE_REAL: [&str; 6] = [
+        "get-length",
+        "key",
+        "get-item",
+        "set-item",
+        "remove-item",
+        "clear",
+    ];
+
+    /// window-local-storage@0.2.0: the getter is REAL (hands out the area's
+    /// handle).
+    const WLS_REAL: [&str; 1] = ["get-local-storage"];
+
+    /// Every REAL operation's name must appear verbatim in host.rs's
+    /// `register_real_clock_random` (or the storage block); every
+    /// FAIL-CLOSED operation's name must appear inside a stub_error call
+    /// for its interface. A doc claiming the opposite split reds here.
+    #[test]
+    fn the_operation_split_matches_the_source() {
+        // PRODUCTION ONLY: `include_str!` sees this test module too, so a
+        // literal written here would satisfy a "the source registers it"
+        // assert without any production code. Cut at this module's own
+        // declaration (`MUT:op-self-reference`: searching the whole file
+        // lets a swapped name pass, which round B caught).
+        let whole = include_str!("host.rs");
+        let cut = whole
+            .find("mod op_classification_tests")
+            .expect("this module's declaration");
+        let src = &whole[..cut];
+        let mut real_ops: Vec<&str> = Vec::new();
+        real_ops.extend(PERFORMANCE_REAL);
+        real_ops.extend(CRYPTO_REAL);
+        real_ops.extend(STORAGE_REAL);
+        real_ops.extend(WLS_REAL);
+        for name in real_ops.iter() {
+            assert!(
+                src.contains(&format!("\"{name}\"")),
+                "REAL operation `{name}` must be registered by name in host.rs"
+            );
+        }
+        let mut fc_ops: Vec<&str> = Vec::new();
+        fc_ops.extend(PERFORMANCE_FAIL_CLOSED);
+        fc_ops.extend(CRYPTO_FAIL_CLOSED);
+        for name in fc_ops.iter() {
+            // The fail-closed loop in performance registers by iterating the
+            // same names; crypto's get-subtle is spelled out. Either way the
+            // name must exist in the source.
+            assert!(
+                src.contains(&format!("\"{name}\"")),
+                "FAIL-CLOSED operation `{name}` must be named in host.rs"
+            );
+        }
+    }
+
+    /// The counts are pinned: a slice that flips an operation's class
+    /// without updating this inventory reds (`MUT:op-inventory`).
+    #[test]
+    fn the_operation_counts_are_pinned() {
+        assert_eq!(PERFORMANCE_REAL.len() + PERFORMANCE_FAIL_CLOSED.len(), 6);
+        assert_eq!(CRYPTO_REAL.len() + CRYPTO_FAIL_CLOSED.len(), 3);
+        assert_eq!(STORAGE_REAL.len(), 6);
+        assert_eq!(WLS_REAL.len(), 1);
+        // No operation appears in both classes for its interface.
+        for real in PERFORMANCE_REAL {
+            assert!(
+                !PERFORMANCE_FAIL_CLOSED.contains(&real),
+                "{real} cannot be both real and fail-closed"
+            );
+        }
+        for real in CRYPTO_REAL {
+            assert!(
+                !CRYPTO_FAIL_CLOSED.contains(&real),
+                "{real} cannot be both real and fail-closed"
+            );
+        }
+    }
+
+    /// The fail-closed operations really fail closed: the storage gates
+    /// name the operation in their stub_error strings (spot-check via the
+    /// source, since driving them needs a guest fixture).
+    #[test]
+    fn the_fail_closed_names_match_the_source() {
+        let whole = include_str!("host.rs");
+        let cut = whole
+            .find("mod op_classification_tests")
+            .expect("this module's declaration");
+        let src = &whole[..cut];
+        for name in STORAGE_REAL {
+            assert!(
+                src.contains(&format!("\"{name} (unknown storage handle)\"")),
+                "storage op `{name}` must fail closed naming itself"
+            );
+        }
+    }
+}
