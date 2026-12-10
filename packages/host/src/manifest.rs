@@ -313,9 +313,6 @@ capabilities = ["fetch", "clock", "random"]
         assert!(m.resources.is_empty());
     }
 
-    /// The `[limits]` table reaches `AppManifest::limits`; an absent table
-    /// leaves the defaults.
-    #[test]
     /// P0(6) preopen capability: a manifest declaring `preopen` reaches the
     /// Capabilities struct.
     #[test]
@@ -330,6 +327,9 @@ capabilities = ["fetch", "clock", "random"]
         );
     }
 
+    /// The `[limits]` table reaches `AppManifest::limits`; an absent table
+    /// leaves the defaults.
+    #[test]
     fn a_limits_table_reaches_the_manifest() {
         let with = AppManifest::parse(
             "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n[limits]\nfuel = 7\nmax_memories = 1\n",
