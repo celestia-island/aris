@@ -887,9 +887,16 @@ pub struct HostDomState {
     /// lazily loaded and written through on every mutation. Each
     /// `HostDomState` owns a distinct file (a unique default path), so two
     /// hosts never share — or clobber — an area. The WIT
-    /// `storage-handle` is accepted but not dereferenced: one area per
+    /// Dereferenced by the six storage operations (unknown handles fail
     /// host, with per-origin namespaces left to the manifest work.
     pub storage: std::rc::Rc<std::cell::RefCell<StorageArea>>,
+    /// The guest-visible handle for the storage area, minted at host
+    /// creation. The WIT `storage` operations dereference it: an unknown
+    /// handle is fail-closed (stub_error), never a silent default.
+    pub storage_handle: u64,
+    /// The guest-visible handle for the window-local-storage getter — the
+    /// same area, reached through a second WIT interface.
+    pub window_local_storage_handle: u64,
 }
 
 /// One pending component timer. `every` is `Some` for `set-interval`.
@@ -1030,6 +1037,7 @@ impl HostDomState {
         // one seed — a second one would detach the guest's output from the
         // painted tree.
         let limiter = limits.store_limits();
+        let shared_handle = NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             width,
             height,
@@ -1051,6 +1059,13 @@ impl HostDomState {
                     NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 )),
             ))),
+            // One area, two WIT doors: both handles carry the SAME minted
+            // value, so a handle obtained through `window-local-storage` is
+            // valid at the `storage` operations and vice versa
+            // (`MUT:wls-handle-mint`: different values red the shared-area
+            // test).
+            storage_handle: shared_handle,
+            window_local_storage_handle: shared_handle,
             wasi: build_wasi_ctx(&capabilities),
             dom: HostDom::new(),
             listeners: std::collections::HashMap::new(),
@@ -1386,7 +1401,8 @@ fn register_real_clock_random(
     // guest without the capability gets no instance at all (deny-by-default
     // — an importing guest fails instantiation naming the interface). Its
     // operations are REAL: a persistent file-backed map (持久化重开). The
-    // handle is accepted but not dereferenced — one area per host process.
+    // The storage operations dereference their handle parameter (unknown
+    // handles fail closed).
     if capabilities.storage {
         let mut inst = linker.instance("tairitsu-browser:full/storage@0.2.0")?;
         inst.func_wrap(
@@ -1394,6 +1410,12 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self,): (u64,)|
              -> Result<(u32,), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "get-length (unknown storage handle)",
+                    )));
+                }
                 Ok((caller.data_mut().storage.borrow_mut().len(),))
             },
         )?;
@@ -1402,6 +1424,12 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self, index): (u64, u32)|
              -> Result<(Option<String>,), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "key (unknown storage handle)",
+                    )));
+                }
                 Ok((caller.data_mut().storage.borrow_mut().key(index),))
             },
         )?;
@@ -1410,6 +1438,12 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self, key): (u64, String)|
              -> Result<(Option<String>,), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "get-item (unknown storage handle)",
+                    )));
+                }
                 Ok((caller.data_mut().storage.borrow_mut().get_item(&key),))
             },
         )?;
@@ -1418,6 +1452,12 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self, key, value): (u64, String, String)|
              -> Result<(), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "set-item (unknown storage handle)",
+                    )));
+                }
                 caller
                     .data_mut()
                     .storage
@@ -1431,6 +1471,12 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self, key): (u64, String)|
              -> Result<(), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "remove-item (unknown storage handle)",
+                    )));
+                }
                 caller
                     .data_mut()
                     .storage
@@ -1444,12 +1490,32 @@ fn register_real_clock_random(
             |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
              (_self,): (u64,)|
              -> Result<(), wasmtime::Error> {
+                if _self != caller.data().storage_handle {
+                    return Err(wasmtime::Error::msg(crate::stubs::stub_error(
+                        "storage",
+                        "clear (unknown storage handle)",
+                    )));
+                }
                 caller
                     .data_mut()
                     .storage
                     .borrow_mut()
                     .clear()
                     .map_err(wasmtime::Error::msg)
+            },
+        )?;
+        // The window-local-storage getter hands out the SAME area's handle:
+        // a guest reaching localStorage through `window.localStorage` and
+        // through the storage interface share one map
+        // (`MUT:wls-handle-mint`: the getter returning a different handle
+        // reds the shared-area test).
+        let mut wls = linker.instance("tairitsu-browser:full/window-local-storage@0.2.0")?;
+        wls.func_wrap(
+            "get-local-storage",
+            move |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
+                  (_self,): (u64,)|
+                  -> Result<(u64,), wasmtime::Error> {
+                Ok((caller.data().window_local_storage_handle,))
             },
         )?;
     }
@@ -4687,6 +4753,23 @@ mod real_storage_tests {
             "the value must be in the file: {text}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The two WIT doors carry the SAME handle value: the handle minted as
+    /// `window_local_storage_handle` is valid at the `storage` operations
+    /// and vice versa (`MUT:wls-handle-mint`: different minted values red
+    /// the cross-door test).
+    #[test]
+    fn the_two_storage_handles_share_one_area() {
+        let host = HostDomState::new(100, 100, Capabilities::core_only()).unwrap();
+        assert_eq!(
+            host.storage_handle, host.window_local_storage_handle,
+            "one area, two WIT doors: the handles must carry the same value"
+        );
+        assert_ne!(
+            host.storage_handle, 0,
+            "the handle is minted, not a stub zero"
+        );
     }
 
     /// Deny-by-default: a guest without the `storage` capability gets no

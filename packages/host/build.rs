@@ -61,6 +61,7 @@ fn main() {
         "performance",
         "crypto",
         "storage",
+        "window-local-storage",
     ]
     .into_iter()
     .collect();
