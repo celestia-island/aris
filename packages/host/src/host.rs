@@ -5552,14 +5552,40 @@ mod op_classification_tests {
         }
     }
 
-    /// The counts are pinned: a slice that flips an operation's class
-    /// without updating this inventory reds (`MUT:op-inventory`).
+    /// The counts are pinned AND each class's list has no duplicates: a
+    /// slice that flips an operation's class reds on the count
+    /// (`MUT:op-inventory`), and an equal-length drop+duplicate (drop one
+    /// real op, list another twice) reds on the dedupe check
+    /// (`MUT:op-dup-equal-length` — round B's probe survived the count
+    /// alone because a length pins how many, not which).
     #[test]
     fn the_operation_counts_are_pinned() {
         assert_eq!(PERFORMANCE_REAL.len() + PERFORMANCE_FAIL_CLOSED.len(), 6);
         assert_eq!(CRYPTO_REAL.len() + CRYPTO_FAIL_CLOSED.len(), 3);
         assert_eq!(STORAGE_REAL.len(), 6);
         assert_eq!(WLS_REAL.len(), 1);
+        // Equal-length drop+duplicate protection: each list must be
+        // duplicate-free, so removing an operation cannot hide behind a
+        // repeated name.
+        use std::collections::HashSet;
+        for (class, list) in [
+            ("PERFORMANCE_REAL", PERFORMANCE_REAL.as_slice()),
+            (
+                "PERFORMANCE_FAIL_CLOSED",
+                PERFORMANCE_FAIL_CLOSED.as_slice(),
+            ),
+            ("CRYPTO_REAL", CRYPTO_REAL.as_slice()),
+            ("CRYPTO_FAIL_CLOSED", CRYPTO_FAIL_CLOSED.as_slice()),
+            ("STORAGE_REAL", STORAGE_REAL.as_slice()),
+            ("WLS_REAL", WLS_REAL.as_slice()),
+        ] {
+            let unique = list.iter().collect::<HashSet<_>>();
+            assert_eq!(
+                unique.len(),
+                list.len(),
+                "{class} contains a duplicate: {list:?} — an operation was likely dropped and another listed twice"
+            );
+        }
         // No operation appears in both classes for its interface.
         for real in PERFORMANCE_REAL {
             assert!(
