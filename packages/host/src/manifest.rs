@@ -44,7 +44,7 @@ pub struct ResourceDecl {
 }
 
 /// Capability names this host understands.
-pub const KNOWN_CAPABILITIES: [&str; 4] = ["fetch", "clock", "random", "storage"];
+pub const KNOWN_CAPABILITIES: [&str; 5] = ["fetch", "clock", "random", "storage", "preopen"];
 
 impl AppManifest {
     /// Parse from TOML text. Unknown capability names are rejected with the
@@ -153,13 +153,9 @@ impl AppManifest {
             clock: self.capabilities.contains("clock"),
             random: self.capabilities.contains("random"),
             storage: self.capabilities.contains("storage"),
-            // WASI knobs are capability-gated too (the stdio/env/preopen
-            // fields added in the provider slice); the manifest's
-            // capability list is a fetch/clock/random string set and does
-            // not carry WASI knobs yet, so they stay off here.
+            preopen: self.capabilities.contains("preopen"),
             stdio: false,
             env: false,
-            preopen: false,
         }
     }
 }
@@ -315,6 +311,20 @@ capabilities = ["fetch", "clock", "random"]
     fn an_absent_resources_table_means_none() {
         let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n").unwrap();
         assert!(m.resources.is_empty());
+    }
+
+    /// P0(6) preopen capability: a manifest declaring `preopen` reaches the
+    /// Capabilities struct.
+    #[test]
+    fn a_preopen_capability_reaches_the_manifest() {
+        let m = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"preopen\"]\n",
+        )
+        .unwrap();
+        assert!(
+            m.required_capabilities().preopen,
+            "preopen must be declarable via the manifest"
+        );
     }
 
     /// The `[limits]` table reaches `AppManifest::limits`; an absent table
