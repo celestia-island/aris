@@ -887,7 +887,7 @@ pub struct HostDomState {
     /// lazily loaded and written through on every mutation. Each
     /// `HostDomState` owns a distinct file (a unique default path), so two
     /// hosts never share — or clobber — an area. The WIT
-    /// `storage-handle` is accepted but not dereferenced: one area per
+    /// Dereferenced by the six storage operations (unknown handles fail
     /// host, with per-origin namespaces left to the manifest work.
     pub storage: std::rc::Rc<std::cell::RefCell<StorageArea>>,
     /// The guest-visible handle for the storage area, minted at host
@@ -1059,15 +1059,11 @@ impl HostDomState {
                     NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 )),
             ))),
-            // One area, two WIT doors: the two handles carry the SAME value so
-            // a handle minted through `window-local-storage` is valid at the
-            // `storage` operations and vice versa (`MUT:wls-handle-mint`:
-            // different values red the shared-area test).
-            // One area, two WIT doors: the two handles carry the SAME
-            // minted value, so a handle obtained through
-            // `window-local-storage` is valid at the `storage` operations
-            // and vice versa (`MUT:wls-handle-mint`: different values red
-            // the shared-area test).
+            // One area, two WIT doors: both handles carry the SAME minted
+            // value, so a handle obtained through `window-local-storage` is
+            // valid at the `storage` operations and vice versa
+            // (`MUT:wls-handle-mint`: different values red the shared-area
+            // test).
             storage_handle: shared_handle,
             window_local_storage_handle: shared_handle,
             wasi: build_wasi_ctx(&capabilities),
@@ -1405,7 +1401,8 @@ fn register_real_clock_random(
     // guest without the capability gets no instance at all (deny-by-default
     // — an importing guest fails instantiation naming the interface). Its
     // operations are REAL: a persistent file-backed map (持久化重开). The
-    // handle is accepted but not dereferenced — one area per host process.
+    // The storage operations dereference their handle parameter (unknown
+    // handles fail closed).
     if capabilities.storage {
         let mut inst = linker.instance("tairitsu-browser:full/storage@0.2.0")?;
         inst.func_wrap(
