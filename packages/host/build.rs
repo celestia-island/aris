@@ -7,6 +7,8 @@
 
 use std::{collections::HashSet, fs::File, io::Write, path::Path};
 
+include!("skip_table.rs");
+
 fn main() {
     println!("cargo:rerun-if-changed=wit/browser-full.wit");
     println!("cargo:rerun-if-changed=wit/composed");
@@ -31,82 +33,17 @@ fn main() {
         }
     };
 
-    // Interfaces that are manually implemented (don't generate stubs for these)
-    let manual_interfaces: HashSet<&'static str> = [
-        // aris-host implements lifecycle manually (via bindgen traits).
-        "lifecycle",
-        // Guest-owned callback interfaces: the component implements these
-        // (13 of them are both imported and exported in the composed world;
-        // only web-socket-callbacks is export-only). The host must not
-        // register instances for them — a future guest that imports one of
-        // the 13 will fail instantiation until host callbacks land.
-        "web-socket-callbacks",
-        "timer-callbacks",
-        "animation-callbacks",
-        "resize-observer-callbacks",
-        "mutation-observer-callbacks",
-        "media-query-list-callbacks",
-        "scroll-callbacks",
-        "window-resize-callbacks",
-        "video-frame-callbacks",
-        "event-callbacks",
-        "promise-callbacks",
-        "geolocation-callbacks",
-        "idb-callbacks",
-        "file-reader-callbacks",
-        // The clock, random and storage interfaces are REAL providers
-        // (P0-6): their load-bearing operations are hand-registered with
-        // live implementations (clock/random) or a persistent file-backed
-        // map (storage), and the generator must not emit them at all.
-        "performance",
-        "crypto",
-        "storage",
-        "window-local-storage",
-    ]
-    .into_iter()
-    .collect();
-
-    // Functions that aris-host implements manually in host.rs
-    // (register_core_dom): the stub generator skips these so the real
-    // handlers are the only registration (wasmtime rejects duplicates).
-    let manual_functions: std::collections::HashMap<&'static str, HashSet<&'static str>> = [
-        (
-            "document",
-            ["create-element", "create-text-node", "get-body"]
-                .into_iter()
-                .collect(),
-        ),
-        (
-            "node",
-            ["append-child", "set-text-content", "get-text-content"]
-                .into_iter()
-                .collect(),
-        ),
-        ("element", ["set-attribute"].into_iter().collect()),
-        ("parent-node", ["query-selector"].into_iter().collect()),
-        (
-            "non-element-parent-node",
-            ["get-element-by-id"].into_iter().collect(),
-        ),
-        (
-            "css-style-declaration",
-            ["set-property"].into_iter().collect(),
-        ),
-        (
-            "event-target",
-            [
-                "add-event-listener",
-                "remove-event-listener",
-                "prevent-default",
-                "stop-propagation",
-            ]
-            .into_iter()
-            .collect(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-
+    // What the generator must not emit. The tables live in skip_table.rs so that
+    // the tests read the same constants instead of parsing this script.
+    let manual_interfaces: HashSet<&'static str> = MANUAL_INTERFACES.iter().copied().collect();
+    let manual_functions: std::collections::HashMap<&'static str, HashSet<&'static str>> =
+        MANUAL_FUNCTIONS
+            .iter()
+            .map(|(interface, functions)| {
+                let functions: HashSet<&'static str> = functions.iter().copied().collect();
+                (*interface, functions)
+            })
+            .collect();
     // Parse the WIT file to find all interfaces and their functions
     // Capability mapping (P5, slice 1): interfaces listed here are gated —
     // their registration carries a guard and returns early when the host

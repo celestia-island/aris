@@ -98,16 +98,20 @@ fn call_world(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     debug_assert!(world_function(function.interface, function.name).is_some());
+    let host = context
+        .get_data::<HostState>()
+        .expect("the runtime installs the host state");
+    if host.1.expired() {
+        host.1.refused.set(true);
+        return Err(JsNativeError::error()
+            .with_message("the call outlived its deadline")
+            .into());
+    }
     let arguments = args
         .iter()
         .map(from_js)
         .collect::<JsResult<Vec<HostVal>>>()?;
-    let outcome = {
-        let host = context
-            .get_data::<HostState>()
-            .expect("the runtime installs the host state");
-        (function.call)(&mut host.0.borrow_mut(), &arguments)
-    };
+    let outcome = (function.call)(&mut host.0.borrow_mut(), &arguments);
     outcome
         .map(to_js)
         .map_err(|message| JsNativeError::error().with_message(message).into())

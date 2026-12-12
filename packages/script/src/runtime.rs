@@ -1,35 +1,110 @@
 //! The runtime a host drives: load an entry module, call its exports.
 
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use aris_host::HostDomState;
 use boa_engine::builtins::promise::PromiseState;
+use boa_engine::job::{Job, JobExecutor, SimpleJobExecutor};
 use boa_engine::object::JsObject;
+use boa_engine::object::builtins::JsPromise;
 use boa_engine::property::Attribute;
+use boa_engine::vm::RuntimeLimits;
 use boa_engine::{
     Context, JsError, JsResult, JsString, JsValue, Module, NativeFunction, Source, js_string,
 };
 
 use crate::loader::WorldLoader;
 
-/// The host state as the context holds it. `Context::insert_data` takes any type;
-/// the newtype keeps `Rc<RefCell<..>>` from standing for something else.
-pub(crate) struct HostState(pub(crate) Rc<RefCell<HostDomState>>);
+/// The host state as the context holds it, with the clock of the running
+/// scope. `Context::insert_data` takes any type; the newtype keeps
+/// `Rc<RefCell<..>>` from standing for something else.
+pub(crate) struct HostState(pub(crate) Rc<RefCell<HostDomState>>, pub(crate) Rc<Clock>);
 
-/// The entry module's export the host calls first: `lifecycle.start` on the wasm door.
+/// The export the entry module gives the host to call first. The wasm door
+/// knows it as the exported `lifecycle.start`.
 pub const START_EXPORT: &str = "onStart";
+
+/// What one load or one export call may cost. A budget is always present;
+/// an embedder loosens it explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptLimits {
+    /// Loop iterations one function call may run before the engine throws.
+    /// The engine counts per call, so nested calls each get this budget.
+    pub loop_iteration: u64,
+    /// Function calls one thread of execution may nest before the engine
+    /// throws.
+    pub recursion: usize,
+    /// Wall-clock budget for one load or one export call. It is checked when
+    /// the script calls a host function and when it queues a job, so
+    /// straight-line work between two checks is bounded by the iteration
+    /// limit, not by the clock. A promise nothing can settle reaches it too.
+    pub deadline: Duration,
+}
+
+impl Default for ScriptLimits {
+    /// One million iterations per call, the engine's own recursion limit of
+    /// 512, and five seconds per call.
+    fn default() -> Self {
+        Self {
+            loop_iteration: 1_000_000,
+            recursion: 512,
+            deadline: Duration::from_secs(5),
+        }
+    }
+}
+
+/// The deadline of the running scope, and whether anything refused because
+/// it had passed.
+#[derive(Debug, Default)]
+pub(crate) struct Clock {
+    deadline: Cell<Option<Instant>>,
+    pub(crate) refused: Cell<bool>,
+}
+
+impl Clock {
+    /// True once the running scope's deadline has passed.
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline
+            .get()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
+/// The engine's own queues behind the clock: a job offered after the
+/// deadline is dropped instead of queued, so a storm of microtasks ends with
+/// the drain instead of running until the host dies.
+struct BoundedJobs {
+    inner: Rc<SimpleJobExecutor>,
+    clock: Rc<Clock>,
+}
+
+impl JobExecutor for BoundedJobs {
+    fn enqueue_job(self: Rc<Self>, job: Job, context: &mut Context) {
+        if self.clock.expired() {
+            self.clock.refused.set(true);
+            return;
+        }
+        self.inner.clone().enqueue_job(job, context);
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
+        self.inner.clone().run_jobs(context)
+    }
+}
 
 /// Why the script door refused.
 #[derive(Debug)]
 pub enum ScriptError {
-    /// The engine refused: a parse, link or evaluation error.
+    /// The engine refused: a parse, link or evaluation error, a rejected
+    /// promise, a limit.
     Engine(JsError),
-    /// The entry module has not finished evaluating: top-level await is not
-    /// supported.
-    Pending,
+    /// The call outlived its wall-clock budget (`ScriptLimits::deadline`): a host
+    /// function refused, or a job was dropped.
+    Deadline,
     /// No entry module is loaded, or it does not export the function called.
     MissingExport(String),
 }
@@ -38,7 +113,7 @@ impl fmt::Display for ScriptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ScriptError::Engine(error) => write!(f, "script: {error}"),
-            ScriptError::Pending => write!(f, "script: the entry module is still running"),
+            ScriptError::Deadline => write!(f, "script: the call outlived its deadline"),
             ScriptError::MissingExport(name) => {
                 write!(f, "script: the entry module does not export `{name}`")
             }
@@ -52,45 +127,89 @@ impl std::error::Error for ScriptError {}
 pub struct ScriptRuntime {
     context: Context,
     host: Rc<RefCell<HostDomState>>,
+    clock: Rc<Clock>,
+    limits: ScriptLimits,
     entry: Option<Module>,
 }
 
 impl ScriptRuntime {
+    /// A runtime over `state` under the default limits.
     pub fn new(state: HostDomState) -> JsResult<Self> {
+        Self::with_limits(state, ScriptLimits::default())
+    }
+
+    /// A runtime over `state` under `limits`.
+    pub fn with_limits(state: HostDomState, limits: ScriptLimits) -> JsResult<Self> {
         let host = Rc::new(RefCell::new(state));
+        let clock = Rc::new(Clock::default());
+        let jobs = Rc::new(BoundedJobs {
+            inner: Rc::new(SimpleJobExecutor::new()),
+            clock: clock.clone(),
+        });
         let mut context = Context::builder()
             .module_loader(Rc::new(WorldLoader::default()))
+            .job_executor(jobs)
             .build()?;
-        context.insert_data(HostState(host.clone()));
+        apply_engine_limits(&mut context, &limits);
+        context.insert_data(HostState(host.clone(), clock.clone()));
         install_console(&mut context)?;
         Ok(Self {
             context,
             host,
+            clock,
+            limits,
             entry: None,
         })
     }
 
-    /// Parse, link and evaluate `source` as the component's entry module.
-    /// A failed load leaves no entry module behind.
+    /// The limits this runtime runs under.
+    pub fn limits(&self) -> ScriptLimits {
+        self.limits
+    }
+
+    /// Run under ${F}limits${F} from the next call on. The iteration and recursion
+    /// limits reach the engine at once; the deadline is read when a scope opens.
+    pub fn set_limits(&mut self, limits: ScriptLimits) {
+        apply_engine_limits(&mut self.context, &limits);
+        self.limits = limits;
+    }
+
+    /// Run `work` under one deadline. A host function the script calls, or a job
+    /// it queues, after the deadline refuses and the scope reports `Deadline`
+    /// whatever else the work returned.
+    fn within_deadline<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> Result<T, ScriptError> {
+        self.clock.refused.set(false);
+        self.clock
+            .deadline
+            .set(Some(Instant::now() + self.limits.deadline));
+        let outcome = work(self);
+        self.clock.deadline.set(None);
+        if self.clock.refused.get() {
+            Err(ScriptError::Deadline)
+        } else {
+            Ok(outcome)
+        }
+    }
+
+    /// Parse, link and evaluate `source` as the component's entry module. A
+    /// failed load leaves no entry module behind.
     pub fn load(&mut self, source: &str, name: &str) -> Result<(), ScriptError> {
         self.entry = None;
+        self.within_deadline(|runtime| runtime.load_module(source, name))?
+    }
+
+    fn load_module(&mut self, source: &str, name: &str) -> Result<(), ScriptError> {
         let parse = Source::from_bytes(source.as_bytes()).with_path(Path::new(name));
         let module = Module::parse(parse, None, &mut self.context).map_err(ScriptError::Engine)?;
         let settled = module.load_link_evaluate(&mut self.context);
+        self.settle(&settled)?;
         self.context.run_jobs().map_err(ScriptError::Engine)?;
-        match settled.state() {
-            PromiseState::Fulfilled(_) => {}
-            PromiseState::Rejected(reason) => {
-                return Err(ScriptError::Engine(JsError::from_opaque(reason)));
-            }
-            PromiseState::Pending => return Err(ScriptError::Pending),
-        }
         self.entry = Some(module);
         Ok(())
     }
 
     /// Call the entry module's export `name`: `Ok(None)` when nothing by that
-    /// name is exported or it is not a function. The jobs the call queued
+    /// name is exported or it is not a function. The jobs the call queues
     /// (promise callbacks, dynamic imports) run before it returns, as the
     /// main loop drains after each export call on the wasm door.
     pub fn call_export(
@@ -98,15 +217,50 @@ impl ScriptRuntime {
         name: &str,
         args: &[JsValue],
     ) -> Result<Option<JsValue>, ScriptError> {
+        self.within_deadline(|runtime| runtime.call(name, args))?
+    }
+
+    fn call(&mut self, name: &str, args: &[JsValue]) -> Result<Option<JsValue>, ScriptError> {
         let export = self.export_value(name)?;
         let Some(function) = export.as_ref().and_then(JsValue::as_function) else {
             return Ok(None);
         };
-        let result = function
+        let returned = function
             .call(&JsValue::undefined(), args, &mut self.context)
-            .map_err(ScriptError::Engine);
+            .map_err(ScriptError::Engine)?;
+        // A function that returned a promise has not finished: settle it here,
+        // so an async export reports its rejection like a sync one.
+        let returned = match returned.as_promise() {
+            Some(promise) => self.settle(&promise)?,
+            None => returned,
+        };
         self.context.run_jobs().map_err(ScriptError::Engine)?;
-        result.map(Some)
+        Ok(Some(returned))
+    }
+
+    /// Wait for ${F}promise${F} to settle under the running scope's deadline: the
+    /// jobs it needs run here, and a promise nothing can settle reaches the
+    /// deadline instead of spinning on the CPU. A rejection is the error of
+    /// the call that waited.
+    fn settle(&mut self, promise: &JsPromise) -> Result<JsValue, ScriptError> {
+        loop {
+            match promise.state() {
+                PromiseState::Fulfilled(value) => return Ok(value),
+                PromiseState::Rejected(reason) => {
+                    return Err(ScriptError::Engine(JsError::from_opaque(reason)));
+                }
+                PromiseState::Pending => {
+                    if self.clock.expired() {
+                        self.clock.refused.set(true);
+                        return Err(ScriptError::Deadline);
+                    }
+                    self.context.run_jobs().map_err(ScriptError::Engine)?;
+                    if matches!(promise.state(), PromiseState::Pending) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
     }
 
     /// The entry module's export `name`, `None` when there is none.
@@ -121,7 +275,10 @@ impl ScriptRuntime {
         Ok((!value.is_undefined()).then_some(value))
     }
 
-    /// Call the export the wasm door knows as `lifecycle.start`.
+    /// Call the export the wasm door knows as `lifecycle.start`. The component
+    /// moves the host machine to `Running` itself, by calling the `start` it imports
+    /// from `@celestia-island/tairitsu-world/lifecycle`, as a wasm component does; the host
+    /// never moves the machine on a component's behalf.
     pub fn start(&mut self) -> Result<(), ScriptError> {
         match self.call_export(START_EXPORT, &[])? {
             Some(_) => Ok(()),
@@ -140,6 +297,14 @@ impl ScriptRuntime {
     pub fn state_mut(&self) -> RefMut<'_, HostDomState> {
         self.host.borrow_mut()
     }
+}
+
+/// Put the iteration and recursion limits to the engine. The deadline is the
+/// runtime's own: the engine has no clock.
+fn apply_engine_limits(context: &mut Context, limits: &ScriptLimits) {
+    let engine: &mut RuntimeLimits = context.runtime_limits_mut();
+    engine.set_loop_iteration_limit(limits.loop_iteration);
+    engine.set_recursion_limit(limits.recursion);
 }
 
 /// `console` with the four levels that write a line. It is the one

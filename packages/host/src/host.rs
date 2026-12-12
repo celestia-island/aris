@@ -1274,14 +1274,6 @@ impl HostDomState {
     }
 }
 
-impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
-    /// The WIT `lifecycle::start`. It moves the host machine to `Running`
-    /// so the pumps begin honouring work.
-    fn start(&mut self) -> Result<(), String> {
-        self.transition(LifecycleState::Running)
-    }
-}
-
 // ===== Real clock and random providers (P0-6) =====
 // The two gated interfaces whose silent defaults were dangerous now serve
 // real values when declared: a monotonic clock anchored at host creation,
@@ -1615,8 +1607,6 @@ pub fn build_linker(
     engine: &wasmtime::Engine,
     capabilities: Capabilities,
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
-    use wasmtime::component::HasSelf;
-
     let mut linker = wasmtime::component::Linker::new(engine);
 
     // Stubs first (they cover every interface whose capability is declared
@@ -1630,10 +1620,7 @@ pub fn build_linker(
         .as_secs_f64()
         * 1000.0;
     register_real_clock_random(&mut linker, &capabilities, clock_start, clock_origin_ms)?;
-    crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-        HostDomState,
-        HasSelf<HostDomState>,
-    >(&mut linker, |state| state)?;
+    register_lifecycle(&mut linker)?;
 
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
@@ -1752,11 +1739,7 @@ mod tests {
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
 
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)
-        .unwrap();
+        register_lifecycle(&mut linker).unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
@@ -1940,8 +1923,20 @@ world_functions! {
     }
 }
 
+world_functions! {
+    /// `lifecycle@0.2.0`. `start` moves the host machine to `Running`, so the pumps
+    /// begin honouring work. A component calls it from its own start function, on
+    /// either door; the host never moves the machine on a component's behalf.
+    "lifecycle" => register_lifecycle / LIFECYCLE_FNS {
+        ("start" fn lifecycle_start(state: &mut HostDomState,) -> (Result<(), String>,) {
+            (state.transition(LifecycleState::Running),)
+        })
+    }
+}
+
 /// Every function the `world_functions!` blocks declare, by interface.
 static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
+    LIFECYCLE_FNS,
     DOCUMENT_FNS,
     NODE_FNS,
     ELEMENT_FNS,
@@ -1976,11 +1971,7 @@ mod run_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only()).unwrap();
         register_core_dom(&mut linker).unwrap();
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)
-        .unwrap();
+        register_lifecycle(&mut linker).unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
@@ -2137,10 +2128,7 @@ mod pixel_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2367,10 +2355,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2459,10 +2444,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2534,10 +2516,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2636,10 +2615,7 @@ mod async_flag_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;

@@ -7,7 +7,9 @@ use boa_engine::{JsBigInt, JsNativeError, JsResult, JsString, JsValue};
 /// value is `undefined`.
 pub(crate) fn to_js(value: HostVal) -> JsValue {
     match value {
-        HostVal::Unit | HostVal::OptStr(None) | HostVal::OptU64(None) => JsValue::undefined(),
+        HostVal::None | HostVal::Unit | HostVal::OptStr(None) | HostVal::OptU64(None) => {
+            JsValue::undefined()
+        }
         HostVal::Bool(flag) => JsValue::from(flag),
         HostVal::U64(number) | HostVal::OptU64(Some(number)) => {
             JsValue::from(JsBigInt::from(number))
@@ -22,7 +24,7 @@ pub(crate) fn to_js(value: HostVal) -> JsValue {
 /// `u64` (a handle), a string, or a boolean. Anything else is refused by name.
 pub(crate) fn from_js(argument: &JsValue) -> JsResult<HostVal> {
     if argument.is_undefined() || argument.is_null() {
-        return Ok(HostVal::OptStr(None));
+        return Ok(HostVal::None);
     }
     if let Some(handle) = argument.as_bigint() {
         return u64::try_from(handle.to_i128())

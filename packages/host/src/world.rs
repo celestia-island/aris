@@ -9,8 +9,9 @@
 //! from the typed closure wasmtime binds, the script door calls it through the
 //! value codec. One body, one trace line, one argument order.
 //!
-//! The declaration lists what the host implements. Everything else in the world
-//! is a generated stub on the wasm door (`stubs.rs`) and absent from the table.
+//! Every declared function is on both doors. The rest of the world is either
+//! hand-registered on the wasm door only (`register_real_clock_random`, the storage
+//! area) or a generated stub (`stubs.rs`), and absent from the table.
 
 use crate::host::HostDomState;
 
@@ -19,6 +20,10 @@ use crate::host::HostDomState;
 pub enum HostVal {
     /// No value (a function without a result).
     Unit,
+    /// No argument: `undefined` or `null` where the WIT has an `option`. The one
+    /// shape the script door produces for an absent value, whatever the
+    /// parameter's type.
+    None,
     /// A WIT `bool`.
     Bool(bool),
     /// A WIT `u64`, which is also how every handle travels.
@@ -29,6 +34,21 @@ pub enum HostVal {
     OptStr(Option<String>),
     /// A WIT `option<u64>`.
     OptU64(Option<u64>),
+}
+
+impl std::fmt::Display for HostVal {
+    /// The value as the script guest spells it; a handle is a `bigint`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostVal::None => write!(f, "none"),
+            HostVal::Unit | HostVal::OptStr(None) | HostVal::OptU64(None) => {
+                write!(f, "undefined")
+            }
+            HostVal::Bool(flag) => write!(f, "{flag}"),
+            HostVal::U64(number) | HostVal::OptU64(Some(number)) => write!(f, "{number}n"),
+            HostVal::Str(text) | HostVal::OptStr(Some(text)) => write!(f, "{text:?}"),
+        }
+    }
 }
 
 /// How a declared parameter is read from the script door's arguments.
@@ -44,7 +64,7 @@ pub trait IntoHostVal {
 }
 
 fn mismatch(wanted: &str, got: &HostVal) -> String {
-    format!("expected {wanted}, got {got:?}")
+    format!("expected {wanted}, got {got}")
 }
 
 impl FromHostVal for String {
@@ -60,7 +80,7 @@ impl FromHostVal for String {
 impl<T: FromHostVal> FromHostVal for Option<T> {
     fn from_host_val(value: &HostVal) -> Result<Self, String> {
         match value {
-            HostVal::OptStr(None) | HostVal::OptU64(None) => Ok(None),
+            HostVal::None | HostVal::OptStr(None) | HostVal::OptU64(None) => Ok(None),
             HostVal::OptStr(Some(text)) => T::from_host_val(&HostVal::Str(text.clone())).map(Some),
             HostVal::OptU64(Some(number)) => T::from_host_val(&HostVal::U64(*number)).map(Some),
             other => T::from_host_val(other).map(Some),
@@ -72,7 +92,7 @@ impl FromHostVal for u64 {
     fn from_host_val(value: &HostVal) -> Result<Self, String> {
         match value {
             HostVal::U64(number) => Ok(*number),
-            other => Err(mismatch("a u64", other)),
+            other => Err(mismatch("a bigint handle", other)),
         }
     }
 }
@@ -81,7 +101,7 @@ impl FromHostVal for bool {
     fn from_host_val(value: &HostVal) -> Result<Self, String> {
         match value {
             HostVal::Bool(flag) => Ok(*flag),
-            other => Err(mismatch("a bool", other)),
+            other => Err(mismatch("a boolean", other)),
         }
     }
 }
@@ -232,7 +252,7 @@ pub(crate) use world_functions;
 #[cfg(test)]
 mod tests {
     use super::{FromHostVal, HostVal, IntoHostVal};
-    use crate::host::{Capabilities, HostDomState, world_function, world_table};
+    use crate::host::{Capabilities, HostDomState, LifecycleState, world_function, world_table};
     use crate::limits::Limits;
 
     fn state() -> HostDomState {
@@ -265,68 +285,71 @@ mod tests {
         }
     }
 
-    /// The quoted names of one region of the stub generator's skip table, in
-    /// order: a name that follows an opening parenthesis starts an interface,
-    /// every other one is a function of the interface started last.
-    fn skipped_names(region: &str) -> Vec<(String, String)> {
-        let mut names = Vec::new();
-        let mut interface = String::new();
-        let mut previous = '\0';
-        let mut chars = region.chars();
-        while let Some(c) = chars.next() {
-            if c != '"' {
-                if !c.is_whitespace() {
-                    previous = c;
-                }
-                continue;
-            }
-            let quoted: String = chars.by_ref().take_while(|c| *c != '"').collect();
-            chars.next();
-            if previous == '(' {
-                interface = quoted;
-            } else {
-                names.push((interface.clone(), quoted));
-            }
-            previous = '"';
-        }
-        names
-    }
+    include!("../skip_table.rs");
 
-    #[test]
-    fn skipped_names_reads_the_shape_of_the_skip_table() {
+    /// The names must be unique on that side: a name listed twice still passes a
+    /// set comparison, yet wasmtime refuses the second registration.
+    fn assert_unique(names: &[(String, String)], side: &str) {
+        let mut sorted = names.to_vec();
+        sorted.sort();
+        sorted.dedup();
         assert_eq!(
-            skipped_names("= [(\n \"a\", [\"x\", \"y\"]), (\"b\", [\"z\"])].into_iter()"),
-            vec![
-                ("a".to_owned(), "x".to_owned()),
-                ("a".to_owned(), "y".to_owned()),
-                ("b".to_owned(), "z".to_owned()),
-            ]
+            sorted.len(),
+            names.len(),
+            "'{side} lists a name twice: {:?}'",
+            names
         );
     }
 
-    /// The names the stub generator skips must be exactly the names declared
-    /// here: a name missing from that list gets a stub as well, and wasmtime
-    /// refuses the second definition of one import.
+    /// Every declared function is shielded from a second definition: the
+    /// stub generator skips it by name, or leaves its whole interface
+    /// alone. Every name it skips still names a declared function, and no
+    /// name is listed twice on either side.
     #[test]
-    fn declared_functions_are_exactly_the_stub_generator_skip_list() {
-        let build_script = include_str!("../build.rs");
-        let region = build_script
-            .split("let manual_functions")
-            .nth(1)
-            .and_then(|rest| rest.split("let capability_of").next())
-            .expect("build.rs has a manual_functions table before capability_of");
-        let mut skipped = skipped_names(region);
+    fn every_declared_function_is_shielded_from_a_stub() {
+        let mut skipped: Vec<(String, String)> = MANUAL_FUNCTIONS
+            .iter()
+            .flat_map(|(interface, functions)| {
+                functions
+                    .iter()
+                    .map(move |name| ((*interface).to_owned(), (*name).to_owned()))
+            })
+            .collect();
         skipped.sort();
-
-        let mut declared: Vec<(String, String)> = world_table()
+        let declared: Vec<(String, String)> = world_table()
             .map(|f| (f.interface.to_owned(), f.name.to_owned()))
             .collect();
-        declared.sort();
-        declared.dedup();
+        assert_unique(&skipped, "the stub generator's skip table");
+        assert_unique(&declared, "the world_functions! declarations");
 
-        assert_eq!(declared, skipped);
+        // An interface the generator stubs function by function declares exactly
+        // what it skips; one it leaves alone declares what it likes.
+        let mut partial: Vec<(String, String)> = declared
+            .iter()
+            .filter(|(interface, _)| !MANUAL_INTERFACES.contains(&interface.as_str()))
+            .cloned()
+            .collect();
+        partial.sort();
+        assert_eq!(partial, skipped);
     }
-
+    /// `lifecycle.start` is declared like every other function: a script component
+    /// moves the host machine to `Running` itself, as a wasm component does, and
+    /// the second call is refused with the machine's own words.
+    #[test]
+    fn lifecycle_start_moves_the_machine_as_on_the_wasm_door() {
+        let mut state = state();
+        assert_eq!(state.lifecycle, LifecycleState::Idle);
+        assert_eq!(
+            call(&mut state, "lifecycle", "start", &[]).unwrap(),
+            HostVal::Unit,
+        );
+        assert_eq!(state.lifecycle, LifecycleState::Running);
+        let error = call(&mut state, "lifecycle", "start", &[]).unwrap_err();
+        assert_eq!(
+            error,
+            "cannot move from Running to Running; the lifecycle has no such edge"
+        );
+    }
     /// The script door reaches the bodies the wasm door binds: for the same
     /// calls it hands out the same handles, leaves the same tree and paints
     /// the same pixels as the `HostDom` methods those bodies call.
@@ -516,7 +539,7 @@ mod tests {
             &[HostVal::U64(7), HostVal::OptStr(None)],
         )
         .unwrap_err();
-        assert_eq!(error, "expected a string, got U64(7)");
+        assert_eq!(error, "expected a string, got 7n");
         assert_eq!(
             world_function("document", "create-element").unwrap().params,
             2
@@ -544,7 +567,7 @@ mod tests {
         assert_eq!(accepted.into_host_val().unwrap(), HostVal::Unit);
         assert_eq!(
             <u64 as FromHostVal>::from_host_val(&HostVal::OptU64(Some(3))),
-            Err("expected a u64, got OptU64(Some(3))".to_owned())
+            Err("expected a bigint handle, got 3n".to_owned())
         );
     }
 }

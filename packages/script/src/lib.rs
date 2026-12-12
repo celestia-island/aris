@@ -20,11 +20,17 @@
 //! - The environment is the ECMAScript built-ins and `console`: no `window`, no
 //!   `document`, no timers. What a module may do, it imports.
 //! - The entry module's exports are the component's exports. `ScriptRuntime::start` calls
-//!   `onStart`, which the wasm door knows as `lifecycle.start`.
+//!   `onStart`, which the wasm door knows as the exported `lifecycle.start`. The component
+//!   moves the host machine to `Running` itself by calling the `start` it imports from
+//!   `@celestia-island/tairitsu-world/lifecycle`, exactly as a wasm component does.
+//! - Every load and every export call runs under `ScriptLimits`: an iteration limit per
+//!   call, a recursion limit, and a wall-clock deadline checked at host calls and job
+//!   queues. The wasm door bounds its guests with `aris_host::Limits`; this door bounds
+//!   its scripts here. Memory is not bounded on this door: the engine has no heap limit.
 
 mod loader;
 mod runtime;
 mod value;
 
 pub use loader::WORLD_PREFIX;
-pub use runtime::{START_EXPORT, ScriptError, ScriptRuntime};
+pub use runtime::{START_EXPORT, ScriptError, ScriptLimits, ScriptRuntime};

@@ -1,15 +1,20 @@
 //! The script door, end to end: a JS module imports the world's interfaces,
 //! builds a document, and the document paints.
 
-use aris_host::{Capabilities, HostDomState, Limits, host::render_to_frame};
+use aris_host::{
+    Capabilities, HostDomState, Limits,
+    host::{LifecycleState, render_to_frame},
+};
 use aris_render::RenderConfig;
 use aris_script::{START_EXPORT, ScriptError, ScriptRuntime, WORLD_PREFIX};
 
-/// The component under test: it imports what it needs and builds on `onStart`.
+/// The component under test: it moves the host machine to `Running` itself and
+/// builds on `onStart`, importing only world interfaces.
 ///
-/// The box is what makes the pixel assertion mean something: this host builds
-/// its document without a font context, so glyphs do not paint yet (a gap of
-/// `HostDom::new`, tracked with the stylesheet slice). Boxes paint, so a
+/// The box is what makes the pixel assertion mean something: this host gives
+/// its document no fonts (`HostDom::new` takes the default document config, and
+/// `aris-host` builds blitz-dom without `system-fonts`), so glyphs do not paint
+/// yet: a gap tracked with the stylesheet slice. Boxes paint, so a
 /// document that differs from the empty seed proves the paint path ran over
 /// the tree the script built.
 const COMPONENT: &str = r#"
@@ -17,8 +22,10 @@ import { createElement, createTextNode, getBody } from "@celestia-island/tairits
 import { appendChild } from "@celestia-island/tairitsu-world/node";
 import { setAttribute } from "@celestia-island/tairitsu-world/element";
 import { setProperty } from "@celestia-island/tairitsu-world/css-style-declaration";
+import { start } from "@celestia-island/tairitsu-world/lifecycle";
 
 export function onStart() {
+    start();
     const heading = createElement("h1", undefined);
     const text = createTextNode("hello from script");
     const box = createElement("div", undefined);
@@ -71,8 +78,10 @@ fn a_script_component_builds_the_tree_the_host_methods_build() {
     // Loading runs the module, not the component: nothing is built until the
     // host calls `onStart`, exactly as `lifecycle.start` works on the wasm door.
     assert_eq!(paints(&mut component), paints(&mut fresh_runtime()));
+    assert_eq!(component.state().lifecycle, LifecycleState::Idle);
 
     component.start().unwrap();
+    assert_eq!(component.state().lifecycle, LifecycleState::Running);
 
     let mut oracle = fresh_runtime();
     let (heading, box_node, nodes, handles, next_handle) = {
@@ -156,14 +165,26 @@ fn the_environment_has_no_browser_globals() {
         .load(
             r#"export const globals = [typeof window, typeof document, typeof self,
                typeof setTimeout, typeof requestAnimationFrame, typeof fetch,
-               typeof console].join(" ");"#,
+               typeof console, typeof console.log, typeof console.info,
+               typeof console.warn, typeof console.error].join(" ");
+export const logged = ["log", "info", "warn", "error"].map((level) => {
+    try {
+        console[level]("probe", 1n, null);
+        return "ok";
+    } catch (error) {
+        return "threw";
+    }
+}).join(" ");"#,
             "globals.js",
         )
         .unwrap();
     assert_eq!(
         text_of(&mut runtime, "globals"),
-        "undefined undefined undefined undefined undefined undefined object"
+        "undefined undefined undefined undefined undefined undefined object \
+         function function function function"
     );
+    // …and each level writes a line instead of throwing.
+    assert_eq!(text_of(&mut runtime, "logged"), "ok ok ok ok");
 }
 
 /// Only world interfaces resolve, and only the interfaces the host declares.
@@ -232,7 +253,7 @@ export function onStart() {
         text_of(&mut runtime, "refusals"),
         "expected a bigint handle, a string, a boolean or undefined, got 5\n\
          document.create-element takes 2 argument(s), got 1\n\
-         expected a string, got U64(1)\n\
+         expected a string, got 1n\n\
          handle out of range: -1"
     );
 }
@@ -264,4 +285,43 @@ export function onStart() {
 #[test]
 fn the_world_prefix_is_the_import_root() {
     assert_eq!(WORLD_PREFIX, "@celestia-island/tairitsu-world/");
+}
+
+/// `onStart` is the export the host calls, and the component moves the host
+/// machine to `Running` itself by calling the declared `start`: a component that
+/// never calls it leaves the machine `Idle`, and a second call is refused with the
+/// machine's own words — as on the wasm door.
+#[test]
+fn the_component_moves_the_machine_to_running_itself() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r#"
+import { start } from "@celestia-island/tairitsu-world/lifecycle";
+export let refusal = "none";
+export function onStart() {
+    start();
+    try {
+        start();
+    } catch (error) {
+        refusal = error.message;
+    }
+}
+"#,
+            "twice.js",
+        )
+        .unwrap();
+    assert_eq!(runtime.state().lifecycle, LifecycleState::Idle);
+    runtime.start().unwrap();
+    assert_eq!(runtime.state().lifecycle, LifecycleState::Running);
+    assert_eq!(
+        text_of(&mut runtime, "refusal"),
+        "cannot move from Running to Running; the lifecycle has no such edge"
+    );
+
+    let mut idle = fresh_runtime();
+    idle.load("export function onStart() {}", "idle.js")
+        .unwrap();
+    idle.start().unwrap();
+    assert_eq!(idle.state().lifecycle, LifecycleState::Idle);
 }
