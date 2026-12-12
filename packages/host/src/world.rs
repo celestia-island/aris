@@ -56,12 +56,14 @@ impl FromHostVal for String {
     }
 }
 
-impl FromHostVal for Option<String> {
+/// `option<T>`: an absent value, or a present one read as `T`.
+impl<T: FromHostVal> FromHostVal for Option<T> {
     fn from_host_val(value: &HostVal) -> Result<Self, String> {
         match value {
-            HostVal::Str(text) => Ok(Some(text.clone())),
-            HostVal::OptStr(text) => Ok(text.clone()),
-            other => Err(mismatch("a string or none", other)),
+            HostVal::OptStr(None) | HostVal::OptU64(None) => Ok(None),
+            HostVal::OptStr(Some(text)) => T::from_host_val(&HostVal::Str(text.clone())).map(Some),
+            HostVal::OptU64(Some(number)) => T::from_host_val(&HostVal::U64(*number)).map(Some),
+            other => T::from_host_val(other).map(Some),
         }
     }
 }

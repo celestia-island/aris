@@ -292,6 +292,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aris-script"
+version = "0.1.0"
+dependencies = [
+ "aris-host",
+ "aris-render",
+ "boa_engine",
+]
+
+[[package]]
 name = "aris-wasm"
 version = "0.1.0"
 dependencies = [
