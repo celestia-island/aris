@@ -12,6 +12,7 @@ members = [
     "packages/js",
     "packages/wasm",
     "packages/host",
+    "packages/script",
     "packages/cli",
 ]
 

@@ -1,0 +1,267 @@
+//! The script door, end to end: a JS module imports the world's interfaces,
+//! builds a document, and the document paints.
+
+use aris_host::{Capabilities, HostDomState, Limits, host::render_to_frame};
+use aris_render::RenderConfig;
+use aris_script::{START_EXPORT, ScriptError, ScriptRuntime, WORLD_PREFIX};
+
+/// The component under test: it imports what it needs and builds on `onStart`.
+///
+/// The box is what makes the pixel assertion mean something: this host builds
+/// its document without a font context, so glyphs do not paint yet (a gap of
+/// `HostDom::new`, tracked with the stylesheet slice). Boxes paint, so a
+/// document that differs from the empty seed proves the paint path ran over
+/// the tree the script built.
+const COMPONENT: &str = r#"
+import { createElement, createTextNode, getBody } from "@celestia-island/tairitsu-world/document";
+import { appendChild } from "@celestia-island/tairitsu-world/node";
+import { setAttribute } from "@celestia-island/tairitsu-world/element";
+import { setProperty } from "@celestia-island/tairitsu-world/css-style-declaration";
+
+export function onStart() {
+    const heading = createElement("h1", undefined);
+    const text = createTextNode("hello from script");
+    const box = createElement("div", undefined);
+    const body = getBody();
+    appendChild(body, box);
+    appendChild(body, heading);
+    appendChild(heading, text);
+    setAttribute(heading, "id", "title");
+    setProperty(box, "width", "32px", undefined);
+    setProperty(box, "height", "32px", undefined);
+    setProperty(box, "background-color", "rgb(0, 0, 0)", undefined);
+}
+"#;
+
+fn config() -> RenderConfig {
+    RenderConfig {
+        width: 64,
+        height: 64,
+        scale: 1.0,
+    }
+}
+
+fn fresh_runtime() -> ScriptRuntime {
+    ScriptRuntime::new(HostDomState::with_limits(
+        64,
+        64,
+        Capabilities::core_only(),
+        Limits::default(),
+    ))
+    .unwrap()
+}
+
+fn paints(runtime: &mut ScriptRuntime) -> Vec<u8> {
+    let mut state = runtime.state_mut();
+    render_to_frame(&mut state.dom, &config()).unwrap().rgba
+}
+
+fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
+    let value = runtime.export_value(name).unwrap().unwrap();
+    value.as_string().unwrap().to_std_string_escaped()
+}
+
+/// The acceptance: a module that imports only world interfaces builds the
+/// same tree, node for node, as the host methods behind those interfaces.
+#[test]
+fn a_script_component_builds_the_tree_the_host_methods_build() {
+    let mut component = fresh_runtime();
+    component.load(COMPONENT, "component.js").unwrap();
+
+    // Loading runs the module, not the component: nothing is built until the
+    // host calls `onStart`, exactly as `lifecycle.start` works on the wasm door.
+    assert_eq!(paints(&mut component), paints(&mut fresh_runtime()));
+
+    component.start().unwrap();
+
+    let mut oracle = fresh_runtime();
+    let (heading, box_node, nodes, handles, next_handle) = {
+        let mut state = oracle.state_mut();
+        let heading = state.dom.create_element("h1");
+        let text = state.dom.create_text_node("hello from script");
+        let box_node = state.dom.create_element("div");
+        let body = state.dom.body.unwrap();
+        state.dom.append_child(body, box_node);
+        state.dom.append_child(body, heading);
+        state.dom.append_child(heading, text);
+        state.dom.set_attribute(heading, "id", "title");
+        state.dom.set_style_property(box_node, "width", "32px");
+        state.dom.set_style_property(box_node, "height", "32px");
+        state
+            .dom
+            .set_style_property(box_node, "background-color", "rgb(0, 0, 0)");
+        (
+            heading,
+            box_node,
+            state.dom.node_count(),
+            state.dom.handles.len(),
+            state.dom.next_handle,
+        )
+    };
+
+    let state = component.state_mut();
+    // The script door handed out the handles the host methods hand out…
+    assert_eq!(state.dom.find_by_id("title"), Some(heading));
+    assert_eq!(state.dom.find_by_tag("div"), Some(box_node));
+    assert_eq!(
+        state.dom.text_content(heading).as_deref(),
+        Some("hello from script")
+    );
+    assert_eq!(state.dom.node_count(), nodes);
+    assert_eq!(state.dom.handles.len(), handles);
+    assert_eq!(state.dom.next_handle, next_handle);
+    drop(state);
+
+    // …and the tree it built paints what the same tree paints when the host
+    // methods build it directly.
+    let painted = paints(&mut component);
+    assert_eq!(painted, paints(&mut oracle));
+    assert_ne!(painted, paints(&mut fresh_runtime()));
+}
+
+/// `onStart` is the export the host calls; a module without it is not a
+/// component, exactly as a wasm component must export `lifecycle.start`.
+#[test]
+fn a_module_without_on_start_is_not_a_component() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load("export const answer = 42;", "no-lifecycle.js")
+        .unwrap();
+    let error = runtime.start().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("script: the entry module does not export `{START_EXPORT}`")
+    );
+    assert_eq!(
+        runtime.export_value("answer").unwrap().unwrap().as_number(),
+        Some(42.0)
+    );
+    assert!(runtime.call_export("missing", &[]).unwrap().is_none());
+}
+
+#[test]
+fn nothing_is_exported_before_a_module_is_loaded() {
+    let mut runtime = fresh_runtime();
+    assert!(matches!(
+        runtime.call_export(START_EXPORT, &[]),
+        Err(ScriptError::MissingExport(_))
+    ));
+}
+
+/// The environment is server-style: the ECMAScript built-ins and `console`.
+#[test]
+fn the_environment_has_no_browser_globals() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r#"export const globals = [typeof window, typeof document, typeof self,
+               typeof setTimeout, typeof requestAnimationFrame, typeof fetch,
+               typeof console].join(" ");"#,
+            "globals.js",
+        )
+        .unwrap();
+    assert_eq!(
+        text_of(&mut runtime, "globals"),
+        "undefined undefined undefined undefined undefined undefined object"
+    );
+}
+
+/// Only world interfaces resolve, and only the interfaces the host declares.
+#[test]
+fn imports_resolve_only_to_declared_world_interfaces() {
+    let cases: [(&str, &str); 3] = [
+        (
+            r#"import { readFileSync } from "node:fs";"#,
+            "only `@celestia-island/tairitsu-world/<interface>` imports resolve here, not `node:fs`",
+        ),
+        (
+            r#"import { innerWidth } from "@celestia-island/tairitsu-world/window";"#,
+            "this host declares no function of the `window` interface",
+        ),
+        (
+            r#"import { noSuchOperation } from "@celestia-island/tairitsu-world/document";"#,
+            "noSuchOperation",
+        ),
+    ];
+    for (source, expected) in cases {
+        let mut runtime = fresh_runtime();
+        let error = runtime.load(source, "importer.js").unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "{source:?} failed with {error}, not with {expected:?}"
+        );
+        // A refused load leaves the document as it was.
+        assert_eq!(paints(&mut runtime), paints(&mut fresh_runtime()));
+    }
+}
+
+/// Arguments are read strictly: a number is not a handle, a missing argument
+/// is a wrong count, and each refusal names the function.
+#[test]
+fn refused_arguments_are_thrown_by_name() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r#"
+import { createElement } from "@celestia-island/tairitsu-world/document";
+import { setAttribute } from "@celestia-island/tairitsu-world/element";
+export let refusals = "";
+export function onStart() {
+    const lines = [];
+    for (const attempt of [
+        () => setAttribute(5, "id", "x"),
+        () => createElement("h1"),
+        () => createElement("h1", 1n),
+        () => setAttribute(-1n, "id", "x"),
+    ]) {
+        try {
+            attempt();
+            lines.push("accepted");
+        } catch (error) {
+            lines.push(error.message);
+        }
+    }
+    refusals = lines.join("\n");
+}
+"#,
+            "refusals.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+    assert_eq!(
+        text_of(&mut runtime, "refusals"),
+        "expected a bigint handle, a string, a boolean or undefined, got 5\n\
+         document.create-element takes 2 argument(s), got 1\n\
+         expected a string, got U64(1)\n\
+         handle out of range: -1"
+    );
+}
+
+/// One specifier is one module: a static import and a dynamic one see the
+/// same function objects, so the loader is not re-parsing per referrer.
+#[test]
+fn one_specifier_is_one_module() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r#"
+import { createElement as staticCreateElement } from "@celestia-island/tairitsu-world/document";
+export let verdict = "unset";
+export function onStart() {
+    import("@celestia-island/tairitsu-world/document").then((again) => {
+        verdict = String(staticCreateElement === again.createElement);
+    });
+}
+"#,
+            "identity.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+    assert_eq!(text_of(&mut runtime, "verdict"), "true");
+}
+
+/// The prefix the loader accepts is the one this crate exports.
+#[test]
+fn the_world_prefix_is_the_import_root() {
+    assert_eq!(WORLD_PREFIX, "@celestia-island/tairitsu-world/");
+}
