@@ -413,3 +413,37 @@ fn the_console_switch_is_what_lets_a_line_out() {
         assert_eq!(found, written, "with {setting:?} the stderr was:\n{stderr}");
     }
 }
+
+/// `call_export`'s half of the same rule: a name that is exported but is not a
+/// function is `Ok(None)`, while `export_value` still hands the value back.
+#[test]
+fn call_export_answers_none_for_an_export_that_is_not_a_function() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load("export const other = 42;", "other.js")
+        .unwrap();
+    assert!(runtime.call_export("other", &[]).unwrap().is_none());
+    assert!(runtime.call_export("absent", &[]).unwrap().is_none());
+    // The value is still there to read: none of this is a missing name.
+    let value = runtime.export_value("other").unwrap().unwrap();
+    assert_eq!(value.as_number(), Some(42.0));
+}
+
+/// A name the module exports with the value `undefined` is exported: it is not
+/// callable, and it is not missing either.
+#[test]
+fn an_undefined_start_export_is_still_an_export() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load("export const onStart = undefined;", "undef.js")
+        .unwrap();
+    let error = runtime.start().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "script: the entry module's `onStart` is not a function"
+    );
+    // And a name it does not export is still missing.
+    let mut absent = fresh_runtime();
+    absent.load("export const other = 1;", "absent.js").unwrap();
+    assert!(matches!(absent.start(), Err(ScriptError::MissingExport(_))));
+}

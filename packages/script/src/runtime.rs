@@ -120,7 +120,8 @@ pub enum ScriptError {
     /// promise, a limit.
     Engine(JsError),
     /// The call outlived its wall-clock budget (`ScriptLimits::deadline`): a host
-    /// function refused, or a job was dropped.
+    /// function refused, a job was dropped, or a promise nothing can settle ran
+    /// out the wait.
     Deadline,
     /// No entry module is loaded, or it does not export the name called.
     MissingExport(String),
@@ -293,23 +294,36 @@ impl ScriptRuntime {
         }
     }
 
-    /// The entry module's export `name`, `None` when there is none.
+    /// The entry module's export `name`, `None` when the module does not
+    /// export that name at all. An export whose value is `undefined` is a value:
+    /// it is what the module said, and `None` would report a name that is
+    /// there as one that is not.
     pub fn export_value(&mut self, name: &str) -> Result<Option<JsValue>, ScriptError> {
         let entry = self
             .entry
             .as_ref()
             .ok_or_else(|| ScriptError::MissingExport(name.to_owned()))?;
-        let value = entry
-            .get_value(JsString::from(name), &mut self.context)
+        let key = JsString::from(name);
+        // The namespace holds every export, including the ones whose value is
+        // `undefined`, so a name is missing only when it is not in there.
+        let namespace = entry.namespace(&mut self.context);
+        let exported = namespace
+            .has_property(key.clone(), &mut self.context)
             .map_err(ScriptError::Engine)?;
-        Ok((!value.is_undefined()).then_some(value))
+        if !exported {
+            return Ok(None);
+        }
+        let value = entry
+            .get_value(key, &mut self.context)
+            .map_err(ScriptError::Engine)?;
+        Ok(Some(value))
     }
 
     /// Call the export the wasm door knows as `lifecycle.start`. The component
     /// moves the host machine to `Running` itself, by calling the `start` it imports
     /// from `@celestia-island/tairitsu-world/lifecycle`. `aris_app` does it for a wasm
     /// guest after the guest's export returns, because the fixture never calls the
-    /// `start` it exports the like of; a script component has no such host.
+    /// `start` it stands for; a script component has no such host.
     pub fn start(&mut self) -> Result<(), ScriptError> {
         let Some(export) = self.export_value(START_EXPORT)? else {
             return Err(ScriptError::MissingExport(START_EXPORT.to_owned()));

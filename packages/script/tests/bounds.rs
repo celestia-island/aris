@@ -49,12 +49,33 @@ fn a_runaway_loop_stops_at_the_iteration_limit() {
         ..ScriptLimits::default()
     });
     assert_eq!(runtime.limits().loop_iteration, 100_000);
+    // The script counts its own trips, so the guard sees the budget the engine
+    // was handed and not merely that some bound exists: a limit wired in as a
+    // constant would stop the loop far from a hundred thousand.
     runtime
-        .load("export function onStart() { while (true) {} }", "loop.js")
+        .load(
+            r#"
+export let trips = 0;
+export function onStart() {
+    try { for (;;) { trips++; } } catch (error) { trips = trips; }
+}
+"#,
+            "loop.js",
+        )
         .unwrap();
     let began = Instant::now();
     let error = runtime.start().unwrap_err();
     assert!(error.to_string().contains("iteration loops"), "{error}");
+    let trips = runtime
+        .export_value("trips")
+        .unwrap()
+        .unwrap()
+        .as_number()
+        .unwrap();
+    assert!(
+        (99_000.0..=101_000.0).contains(&trips),
+        "the loop ran {trips} times under a budget of 100_000"
+    );
     assert!(
         began.elapsed() < Duration::from_secs(60),
         "the loop ran for {:?}",

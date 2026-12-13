@@ -448,8 +448,9 @@ fn generate_function_stub(func: &WitFunction, interface_name: &str, fail_closed:
     // component's timers could never fire. These bodies delegate to the host
     // queue (`crate::host::*`); `pump_timers` is what actually drains them.
     // NOTE: registering them by hand in a SECOND `linker.instance(...)` call
-    // does NOT work — the second definition is silently discarded, so the
-    // generated body is the only place this can live.
+    // does NOT work either: wasmtime refuses a name it already holds
+    // (`map entry `…` defined twice`), so the generated body is the only place
+    // this can live.
     if matches!(
         interface_name,
         "platform-helpers" | "window-or-worker-global-scope" | "animation-frame-provider"

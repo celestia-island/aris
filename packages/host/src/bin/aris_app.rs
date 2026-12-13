@@ -100,11 +100,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
     // The guest's exported `start` built its DOM; the host's own machine is
-    // what the pumps honour, so move it to the running state here.
-    store
-        .data_mut()
-        .transition(aris_host::host::LifecycleState::Running)
-        .map_err(|e| anyhow::anyhow!("lifecycle: {e}"))?;
+    // what the pumps honour, so move it to the running state here — unless the
+    // component already did, by calling the `lifecycle.start` it imports. A
+    // component may do either, and a second move along an edge the machine does
+    // not have would fail the whole run.
+    if store.data().lifecycle == aris_host::host::LifecycleState::Idle {
+        store
+            .data_mut()
+            .transition(aris_host::host::LifecycleState::Running)
+            .map_err(|e| anyhow::anyhow!("lifecycle: {e}"))?;
+    }
     // Print the state the store is actually in, not a literal: a binary that
     // moved nothing must not be able to print "running" anyway.
     println!("[aris-app] lifecycle state: {:?}", store.data().lifecycle);
