@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use aris_host::{Capabilities, HostDomState, Limits};
-use aris_script::{ScriptError, ScriptLimits, ScriptRuntime};
+use aris_script::{DEFAULT_DEADLINE, ScriptError, ScriptLimits, ScriptRuntime};
 
 fn state() -> HostDomState {
     HostDomState::with_limits(64, 64, Capabilities::core_only(), Limits::default())
@@ -28,10 +28,22 @@ fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
 #[test]
 fn a_runaway_loop_stops_at_the_iteration_limit() {
     assert!(ScriptLimits::default().loop_iteration < u64::MAX);
-    // A budget is always present, and it is the one the doc names: five
-    // seconds. A default of no deadline at all, or of a minute, is not the
-    // budget this type promises.
-    assert_eq!(ScriptLimits::default().deadline, Duration::from_secs(5));
+    // A budget is always present, and it is the one the doc names in all three
+    // of its numbers. A default of no deadline at all, or of a minute, is not
+    // the budget this type promises.
+    assert_eq!(
+        ScriptLimits::default(),
+        ScriptLimits {
+            loop_iteration: 1_000_000,
+            recursion: 512,
+            deadline: DEFAULT_DEADLINE,
+        }
+    );
+    assert_eq!(DEFAULT_DEADLINE, Duration::from_secs(5));
+    // And the default constructor runs under it: a runtime built with `new`
+    // is a runtime built with the default limits, not with limits of its own.
+    let runtime = fresh_runtime();
+    assert_eq!(runtime.limits(), ScriptLimits::default());
     let mut runtime = constrained(ScriptLimits {
         loop_iteration: 100_000,
         ..ScriptLimits::default()

@@ -160,6 +160,20 @@ fn nothing_is_exported_before_a_module_is_loaded() {
     ));
 }
 
+/// An export that is there but is not a function is refused in its own words:
+/// the module did export it, and saying it did not would be false.
+#[test]
+fn a_non_function_start_export_is_refused_as_such() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load("export const onStart = 42;", "number.js")
+        .unwrap();
+    let error = runtime.start().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "script: the entry module's `onStart` is not a function"
+    );
+}
 /// The environment is server-style: the ECMAScript built-ins and `console`.
 #[test]
 fn the_environment_has_no_browser_globals() {

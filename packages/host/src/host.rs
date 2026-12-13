@@ -1925,8 +1925,10 @@ world_functions! {
 
 world_functions! {
     /// `lifecycle@0.2.0`. `start` moves the host machine to `Running`, so the pumps
-    /// begin honouring work. A component calls it from its own start function, on
-    /// either door; the host never moves the machine on a component's behalf.
+    /// begin honouring work. A component calls it from its own start function. The
+    /// fixture exports `lifecycle.start` and never calls the `start` it stands for, so
+    /// `aris_app` moves the machine itself after the guest's export returns; a script
+    /// component has no such host and calls this one.
     "lifecycle" => register_lifecycle / LIFECYCLE_FNS {
         ("start" fn lifecycle_start(state: &mut HostDomState,) -> (Result<(), String>,) {
             (state.transition(LifecycleState::Running),)
@@ -1946,7 +1948,8 @@ static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
     CSS_STYLE_DECLARATION_FNS,
 ];
 
-/// Every host function the world declares for real, in declaration order.
+/// Every host function the world declares for real, grouped by interface
+/// (`lifecycle` first). No door reads the order.
 pub fn world_table() -> impl Iterator<Item = &'static crate::world::WorldFn> {
     WORLD_TABLE.iter().copied().flatten()
 }

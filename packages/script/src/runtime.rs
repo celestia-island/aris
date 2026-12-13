@@ -58,14 +58,18 @@ pub struct ScriptLimits {
     pub deadline: Duration,
 }
 
+/// The deadline `ScriptLimits::default()` runs under. A constant, so that the
+/// implementation, its doc and the test that pins it read one number.
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(5);
+
 impl Default for ScriptLimits {
     /// One million iterations per call, the engine's own recursion limit of
-    /// 512, and five seconds per call.
+    /// 512, and `DEFAULT_DEADLINE` per call.
     fn default() -> Self {
         Self {
             loop_iteration: 1_000_000,
             recursion: 512,
-            deadline: Duration::from_secs(5),
+            deadline: DEFAULT_DEADLINE,
         }
     }
 }
@@ -118,8 +122,10 @@ pub enum ScriptError {
     /// The call outlived its wall-clock budget (`ScriptLimits::deadline`): a host
     /// function refused, or a job was dropped.
     Deadline,
-    /// No entry module is loaded, or it does not export the function called.
+    /// No entry module is loaded, or it does not export the name called.
     MissingExport(String),
+    /// The export by that name is not a function.
+    NotAFunction(String),
 }
 
 impl fmt::Display for ScriptError {
@@ -129,6 +135,9 @@ impl fmt::Display for ScriptError {
             ScriptError::Deadline => write!(f, "script: the call outlived its deadline"),
             ScriptError::MissingExport(name) => {
                 write!(f, "script: the entry module does not export `{name}`")
+            }
+            ScriptError::NotAFunction(name) => {
+                write!(f, "script: the entry module's `{name}` is not a function")
             }
         }
     }
@@ -227,8 +236,9 @@ impl ScriptRuntime {
 
     /// Call the entry module's export `name`: `Ok(None)` when nothing by that
     /// name is exported or it is not a function. The jobs the call queues
-    /// (promise callbacks, dynamic imports) run before it returns, as the
-    /// main loop drains after each export call on the wasm door.
+    /// (promise callbacks, dynamic imports) run before it returns. The wasm
+    /// door has no job queue: its guests resume through the timer and event
+    /// pumps, so this drain is the script door's own.
     pub fn call_export(
         &mut self,
         name: &str,
@@ -297,13 +307,18 @@ impl ScriptRuntime {
 
     /// Call the export the wasm door knows as `lifecycle.start`. The component
     /// moves the host machine to `Running` itself, by calling the `start` it imports
-    /// from `@celestia-island/tairitsu-world/lifecycle`, as a wasm component does; the host
-    /// never moves the machine on a component's behalf.
+    /// from `@celestia-island/tairitsu-world/lifecycle`. `aris_app` does it for a wasm
+    /// guest after the guest's export returns, because the fixture never calls the
+    /// `start` it exports the like of; a script component has no such host.
     pub fn start(&mut self) -> Result<(), ScriptError> {
-        match self.call_export(START_EXPORT, &[])? {
-            Some(_) => Ok(()),
-            None => Err(ScriptError::MissingExport(START_EXPORT.to_owned())),
+        let Some(export) = self.export_value(START_EXPORT)? else {
+            return Err(ScriptError::MissingExport(START_EXPORT.to_owned()));
+        };
+        if export.as_function().is_none() {
+            return Err(ScriptError::NotAFunction(START_EXPORT.to_owned()));
         }
+        self.call_export(START_EXPORT, &[])?;
+        Ok(())
     }
 
     /// Read the host state. The guard borrows the runtime, so the borrow

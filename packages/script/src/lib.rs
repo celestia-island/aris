@@ -33,4 +33,4 @@ mod runtime;
 mod value;
 
 pub use loader::WORLD_PREFIX;
-pub use runtime::{START_EXPORT, ScriptError, ScriptLimits, ScriptRuntime};
+pub use runtime::{DEFAULT_DEADLINE, START_EXPORT, ScriptError, ScriptLimits, ScriptRuntime};
