@@ -1,8 +1,9 @@
-// What the stub generator must not emit. `build.rs` reads this file at build
-// time and the tests in `src/world.rs` include it: one source, so the tests compare
-// against what the generator really reads instead of parsing its script.
+// What the stub generator must not emit, from one source: `build.rs` includes this
+// file at build time, and under test it is the crate's `skip_table` module, so the
+// tests compare against the constants the generator really reads.
 //
-// Not a module of the crate: both readers `include!` it.
+// The comments are plain, not doc comments: an included file cannot open with
+// inner docs in the middle of `build.rs`.
 
 /// Interfaces the generator leaves alone entirely.
 pub const MANUAL_INTERFACES: &[&str] = &[
@@ -41,14 +42,17 @@ pub const MANUAL_INTERFACES: &[&str] = &[
 /// `world_functions!` in `src/host.rs` declares them, and wasmtime refuses a
 /// second definition of one import.
 pub const MANUAL_FUNCTIONS: &[(&str, &[&str])] = &[
-    ("document", &["create-element", "create-text-node", "get-body"]),
-    ("node", &["append-child", "set-text-content", "get-text-content"]),
+    (
+        "document",
+        &["create-element", "create-text-node", "get-body"],
+    ),
+    (
+        "node",
+        &["append-child", "set-text-content", "get-text-content"],
+    ),
     ("element", &["set-attribute"]),
     ("parent-node", &["query-selector"]),
-    (
-        "non-element-parent-node",
-        &["get-element-by-id"],
-    ),
+    ("non-element-parent-node", &["get-element-by-id"]),
     ("css-style-declaration", &["set-property"]),
     (
         "event-target",

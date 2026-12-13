@@ -1609,9 +1609,9 @@ pub fn build_linker(
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // Stubs first (they cover every interface whose capability is declared
-    // in `capabilities` — deny-by-default), then the manual implementations
-    // override them.
+    // The stubs cover every interface whose capability is declared in
+    // `capabilities` (deny-by-default) and skip every name the host declares
+    // (`skip_table.rs`), so nothing is defined twice.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     let clock_start = std::time::Instant::now();
@@ -1761,9 +1761,9 @@ mod tests {
 
 /// Register the core DOM operations the fixture component actually calls.
 ///
-/// These override the generated stubs (registration order matters: stubs
-/// first, real handlers second — wasmtime uses the last registration for a
-/// name). Each function is declared once in the `world_functions!` blocks
+/// The stub generator must not emit these names (`skip_table.rs`): wasmtime
+/// refuses a second definition of one import, so nothing here overrides a
+/// stub. Each function is declared once in the `world_functions!` blocks
 /// below; this only puts the wasm door in place.
 fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> anyhow::Result<()> {
     register_document(linker)?;

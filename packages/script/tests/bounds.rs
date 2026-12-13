@@ -236,3 +236,123 @@ export function onStart() {
         assert!(state.dom.find_by_tag(tag).is_some(), "no {tag} element");
     }
 }
+
+/// A load that runs out of its budget leaves no entry module behind,
+/// whatever the module evaluated before the deadline: the host is told the
+/// load failed and must not be able to run it.
+#[test]
+fn a_load_that_runs_out_of_its_budget_leaves_no_entry() {
+    let mut runtime = constrained(ScriptLimits {
+        deadline: Duration::from_millis(50),
+        ..ScriptLimits::default()
+    });
+    let error = runtime
+        .load(
+            "const spin = () => Promise.resolve().then(spin); spin();\nexport const ready = \"yes\";\nexport function onStart() {}",
+            "storm-at-load.js",
+        )
+        .unwrap_err();
+    assert!(matches!(error, ScriptError::Deadline), "{error}");
+    assert!(matches!(
+        runtime.start(),
+        Err(ScriptError::MissingExport(_))
+    ));
+    assert!(runtime.export_value("ready").is_err());
+}
+
+/// A deadline too far ahead for the clock to represent is no deadline: it
+/// never panics and never expires.
+#[test]
+fn a_deadline_too_far_ahead_never_expires() {
+    let mut runtime = constrained(ScriptLimits {
+        deadline: Duration::MAX,
+        ..ScriptLimits::default()
+    });
+    runtime
+        .load(
+            "export function onStart() { return Promise.resolve(1); }",
+            "far.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+}
+
+/// What a script gets back is the script's own value: an absent result and a
+/// void call are `undefined`, never `null`.
+#[test]
+fn an_absent_result_arrives_as_undefined() {
+    let mut runtime = fresh_runtime();
+    // The selector text below contains a hash, so the literal is an r## string:
+    // an r# string would close at it.
+    runtime
+        .load(
+            r##"
+import { createElement, getBody } from "@celestia-island/tairitsu-world/document";
+import { appendChild } from "@celestia-island/tairitsu-world/node";
+import { setAttribute } from "@celestia-island/tairitsu-world/element";
+import { querySelector } from "@celestia-island/tairitsu-world/parent-node";
+export let findings = "";
+export function onStart() {
+    const body = getBody();
+    const heading = createElement("h1", undefined);
+    appendChild(body, heading);
+    const voidResult = setAttribute(heading, "id", "title");
+    const absent = querySelector(body, "#nowhere");
+    findings = [
+        String(voidResult === undefined),
+        String(absent === undefined),
+        String(absent === null),
+    ].join(" ");
+}
+"##,
+            "absent.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+    assert_eq!(text_of(&mut runtime, "findings"), "true true false");
+}
+/// The recursion limit is the engine's, and it is set from the budget: a
+/// call nested deeper than it argues with the engine, not with the host.
+#[test]
+fn a_recursion_deeper_than_the_budget_is_refused() {
+    let mut runtime = constrained(ScriptLimits {
+        recursion: 8,
+        ..ScriptLimits::default()
+    });
+    assert_eq!(runtime.limits().recursion, 8);
+    runtime
+        .load(
+            "export function onStart() { const down = (n) => (n === 0 ? 0 : 1 + down(n - 1)); return down(200); }",
+            "deep.js",
+        )
+        .unwrap();
+    let error = runtime.start().unwrap_err();
+    assert!(
+        error.to_string().contains("recursive"),
+        "the depth was not refused by the engine: {error}"
+    );
+}
+
+/// A budget tightened after the load reaches the engine at once: the very
+/// next call runs under it.
+#[test]
+fn a_budget_tightened_after_the_load_takes_effect_on_the_next_call() {
+    // The runtime is built with a budget the loop cannot reach, so the only
+    // thing that can stop it is the one set_limits puts to the engine.
+    let mut runtime = constrained(ScriptLimits {
+        loop_iteration: u64::MAX / 2,
+        ..ScriptLimits::default()
+    });
+    runtime
+        .load(
+            "export function onStart() { for (let i = 0; ; i++) {} }",
+            "loop.js",
+        )
+        .unwrap();
+    runtime.set_limits(ScriptLimits {
+        loop_iteration: 1_000,
+        ..ScriptLimits::default()
+    });
+    let error = runtime.start().unwrap_err();
+    assert!(error.to_string().contains("iteration loops"), "{error}");
+}

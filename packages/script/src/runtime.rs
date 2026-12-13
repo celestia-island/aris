@@ -34,14 +34,27 @@ pub const START_EXPORT: &str = "onStart";
 pub struct ScriptLimits {
     /// Loop iterations one function call may run before the engine throws.
     /// The engine counts per call, so nested calls each get this budget.
+    /// `u64::MAX` is the engine's own no-limit: it brings back a loop that
+    /// never returns, and the deadline does not catch it, because a loop
+    /// calls no host function and queues no job.
     pub loop_iteration: u64,
     /// Function calls one thread of execution may nest before the engine
     /// throws.
     pub recursion: usize,
-    /// Wall-clock budget for one load or one export call. It is checked when
-    /// the script calls a host function and when it queues a job, so
-    /// straight-line work between two checks is bounded by the iteration
-    /// limit, not by the clock. A promise nothing can settle reaches it too.
+    /// Wall-clock budget for one load or one export call, checked when the
+    /// script calls a host function, when it queues a job, and while a scope
+    /// waits for a promise. A promise nothing can settle reaches it too.
+    ///
+    /// It is **not** a bound on compute. The engine has no interrupt hook, so
+    /// work that neither calls a host function nor queues a job runs to
+    /// completion first: a loop inside a built-in (`Array.from` over a huge
+    /// length), or recursion whose frames each get their own iteration
+    /// budget. A single loop in one frame stops at `loop_iteration`; work
+    /// spread over many frames does not. Bounding that needs the runtime on
+    /// its own thread with a hard timeout; the engine's context is not `Send`.
+    ///
+    /// A deadline too far ahead for the clock to represent never expires;
+    /// `Duration::MAX` is that.
     pub deadline: Duration,
 }
 
@@ -167,7 +180,7 @@ impl ScriptRuntime {
         self.limits
     }
 
-    /// Run under ${F}limits${F} from the next call on. The iteration and recursion
+    /// Run under `limits` from the next call on. The iteration and recursion
     /// limits reach the engine at once; the deadline is read when a scope opens.
     pub fn set_limits(&mut self, limits: ScriptLimits) {
         apply_engine_limits(&mut self.context, &limits);
@@ -181,7 +194,7 @@ impl ScriptRuntime {
         self.clock.refused.set(false);
         self.clock
             .deadline
-            .set(Some(Instant::now() + self.limits.deadline));
+            .set(Instant::now().checked_add(self.limits.deadline));
         let outcome = work(self);
         self.clock.deadline.set(None);
         if self.clock.refused.get() {
@@ -195,17 +208,21 @@ impl ScriptRuntime {
     /// failed load leaves no entry module behind.
     pub fn load(&mut self, source: &str, name: &str) -> Result<(), ScriptError> {
         self.entry = None;
-        self.within_deadline(|runtime| runtime.load_module(source, name))?
+        // The module is installed only once the scope confirms that nothing
+        // refused: a load that ran out of its budget leaves no entry behind,
+        // whatever the module managed to evaluate before it did.
+        let module = self.within_deadline(|runtime| runtime.load_module(source, name))??;
+        self.entry = Some(module);
+        Ok(())
     }
 
-    fn load_module(&mut self, source: &str, name: &str) -> Result<(), ScriptError> {
+    fn load_module(&mut self, source: &str, name: &str) -> Result<Module, ScriptError> {
         let parse = Source::from_bytes(source.as_bytes()).with_path(Path::new(name));
         let module = Module::parse(parse, None, &mut self.context).map_err(ScriptError::Engine)?;
         let settled = module.load_link_evaluate(&mut self.context);
         self.settle(&settled)?;
         self.context.run_jobs().map_err(ScriptError::Engine)?;
-        self.entry = Some(module);
-        Ok(())
+        Ok(module)
     }
 
     /// Call the entry module's export `name`: `Ok(None)` when nothing by that
@@ -238,10 +255,13 @@ impl ScriptRuntime {
         Ok(Some(returned))
     }
 
-    /// Wait for ${F}promise${F} to settle under the running scope's deadline: the
+    /// Wait for `promise` to settle under the running scope's deadline: the
     /// jobs it needs run here, and a promise nothing can settle reaches the
     /// deadline instead of spinning on the CPU. A rejection is the error of
     /// the call that waited.
+    ///
+    /// The engine's `await_blocking` is the same loop without the clock, so a
+    /// promise nothing can settle would spin there for ever.
     fn settle(&mut self, promise: &JsPromise) -> Result<JsValue, ScriptError> {
         loop {
             match promise.state() {
@@ -286,14 +306,14 @@ impl ScriptRuntime {
         }
     }
 
-    /// Read the host state. Drop the guard before calling into the script: a
-    /// host function borrows the state too.
+    /// Read the host state. The guard borrows the runtime, so the borrow
+    /// checker already refuses a call into the script while it is held.
     pub fn state(&self) -> Ref<'_, HostDomState> {
         self.host.borrow()
     }
 
-    /// Change the host state. Drop the guard before calling into the script: a
-    /// host function borrows the state too.
+    /// Change the host state. The guard borrows the runtime, so the borrow
+    /// checker already refuses a call into the script while it is held.
     pub fn state_mut(&self) -> RefMut<'_, HostDomState> {
         self.host.borrow_mut()
     }

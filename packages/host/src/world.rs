@@ -37,11 +37,11 @@ pub enum HostVal {
 }
 
 impl std::fmt::Display for HostVal {
-    /// The value as the script guest spells it; a handle is a `bigint`.
+    /// The value as the script guest spells it: a handle is a `bigint`, an absent value
+    /// `undefined`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HostVal::None => write!(f, "none"),
-            HostVal::Unit | HostVal::OptStr(None) | HostVal::OptU64(None) => {
+            HostVal::None | HostVal::Unit | HostVal::OptStr(None) | HostVal::OptU64(None) => {
                 write!(f, "undefined")
             }
             HostVal::Bool(flag) => write!(f, "{flag}"),
@@ -285,7 +285,7 @@ mod tests {
         }
     }
 
-    include!("../skip_table.rs");
+    use crate::skip_table::{MANUAL_FUNCTIONS, MANUAL_INTERFACES};
 
     /// The names must be unique on that side: a name listed twice still passes a
     /// set comparison, yet wasmtime refuses the second registration.
@@ -296,8 +296,7 @@ mod tests {
         assert_eq!(
             sorted.len(),
             names.len(),
-            "'{side} lists a name twice: {:?}'",
-            names
+            "{side} lists a name twice: {names:?}"
         );
     }
 
@@ -321,6 +320,18 @@ mod tests {
             .collect();
         assert_unique(&skipped, "the stub generator's skip table");
         assert_unique(&declared, "the world_functions! declarations");
+        let mut interfaces: Vec<(String, String)> = MANUAL_INTERFACES
+            .iter()
+            .map(|name| ((*name).to_owned(), String::new()))
+            .collect();
+        interfaces.sort();
+        let listed = interfaces.len();
+        interfaces.dedup();
+        assert_eq!(
+            listed,
+            interfaces.len(),
+            "the whole-interface skip list names an interface twice"
+        );
 
         // An interface the generator stubs function by function declares exactly
         // what it skips; one it leaves alone declares what it likes.
@@ -333,10 +344,11 @@ mod tests {
         assert_eq!(partial, skipped);
     }
     /// `lifecycle.start` is declared like every other function: a script component
-    /// moves the host machine to `Running` itself, as a wasm component does, and
-    /// the second call is refused with the machine's own words.
+    /// moves the host machine to `Running` itself, and the second call is
+    /// refused with the machine's own words. The declared body is the one the
+    /// wasm door binds too, though the fixture never calls it there.
     #[test]
-    fn lifecycle_start_moves_the_machine_as_on_the_wasm_door() {
+    fn the_declared_lifecycle_start_moves_the_machine() {
         let mut state = state();
         assert_eq!(state.lifecycle, LifecycleState::Idle);
         assert_eq!(
@@ -495,6 +507,27 @@ mod tests {
         )
         .unwrap();
 
+        // A propagation is cancelled by the call that runs inside it, and by
+        // nothing else: the same body the wasm door binds.
+        via_door.dispatching_propagation = Some(7);
+        call(
+            &mut via_door,
+            "event-target",
+            "stop-propagation",
+            &[HostVal::U64(1)],
+        )
+        .unwrap();
+        assert!(via_door.cancelled_propagations.contains(&7));
+        via_door.dispatching_propagation = None;
+        call(
+            &mut via_door,
+            "event-target",
+            "stop-propagation",
+            &[HostVal::U64(1)],
+        )
+        .unwrap();
+        assert_eq!(via_door.cancelled_propagations.len(), 1);
+
         // The same tree, built through the methods the bodies call.
         let mut oracle = state();
         let oracle_heading = oracle.dom.create_element("h1");
@@ -568,6 +601,15 @@ mod tests {
         assert_eq!(
             <u64 as FromHostVal>::from_host_val(&HostVal::OptU64(Some(3))),
             Err("expected a bigint handle, got 3n".to_owned())
+        );
+        // An absent value reads as the script spells it, not as a Rust variant.
+        assert_eq!(
+            <u64 as FromHostVal>::from_host_val(&HostVal::None),
+            Err("expected a bigint handle, got undefined".to_owned())
+        );
+        assert_eq!(
+            <String as FromHostVal>::from_host_val(&HostVal::OptStr(None)),
+            Err("expected a string, got undefined".to_owned())
         );
     }
 }

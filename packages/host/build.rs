@@ -7,7 +7,7 @@
 
 use std::{collections::HashSet, fs::File, io::Write, path::Path};
 
-include!("skip_table.rs");
+include!("src/skip_table.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=wit/browser-full.wit");
@@ -48,8 +48,8 @@ fn main() {
     // Capability mapping (P5, slice 1): interfaces listed here are gated —
     // their registration carries a guard and returns early when the host
     // does not declare the capability. Everything NOT listed is registered
-    // unconditionally (556 of the 558 generated interfaces today: 576 in browser-full.wit minus 18 manual). Keyed by the WIT
-    // interface name.
+    // unconditionally (557 of the 576 interfaces in browser-full.wit; the other
+    // 19 are in MANUAL_INTERFACES). Keyed by the WIT interface name.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
@@ -226,7 +226,7 @@ fn generate_stubs(
 
     // Generate the top-level registration function. The 2 fetch-pair interfaces in
     // `capability_of` are gated (their registration takes the capability
-    // set and returns early when undeclared); the other 556 are registered
+    // set and returns early when undeclared); the other 555 are registered
     // unconditionally. This is NOT a general deny-by-default:
     // request/response/headers and web-socket remain linkable today.
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
