@@ -28,8 +28,13 @@ fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
 #[test]
 fn a_runaway_loop_stops_at_the_iteration_limit() {
     assert!(ScriptLimits::default().loop_iteration < u64::MAX);
-    // A budget is always present: the deadline too, not just the counter.
-    assert!(ScriptLimits::default().deadline < Duration::MAX);
+    // A budget is always present, and it is one a clock can represent and a
+    // host can outlive: not the largest duration, which is no deadline at all.
+    let default_deadline = ScriptLimits::default().deadline;
+    assert!(
+        default_deadline > Duration::ZERO && default_deadline <= Duration::from_secs(60),
+        "{default_deadline:?}"
+    );
     let mut runtime = constrained(ScriptLimits {
         loop_iteration: 100_000,
         ..ScriptLimits::default()
@@ -367,9 +372,11 @@ fn a_budget_tightened_after_the_load_takes_effect_on_the_next_call() {
     assert!(error.to_string().contains("iteration loops"), "{error}");
 }
 
-/// `null` is none, not the string `"null"`: the text node keeps what it had.
+/// `null` and `undefined` are none, not the strings `"null"` and `"undefined"`:
+/// the text node keeps what it had. They are the two branches of one
+/// `if` in the codec, and this pins both.
 #[test]
-fn null_is_not_the_string_null() {
+fn none_is_not_the_string_null_or_undefined() {
     let mut runtime = fresh_runtime();
     runtime
         .load(
@@ -382,14 +389,17 @@ export function onStart() {
     const text = createTextNode("first");
     appendChild(getBody(), heading);
     appendChild(heading, text);
-    // null is none: the call writes nothing, and the node keeps its text.
+    // Each call writes nothing: the node keeps its text through both.
     setTextContent(text, null);
-    kept = getTextContent(heading);
+    const afterNull = getTextContent(heading);
+    setTextContent(text, undefined);
+    const afterUndefined = getTextContent(heading);
+    kept = [afterNull, afterUndefined].join(" ");
 }
 "##,
-            "null-none.js",
+            "none-not-strings.js",
         )
         .unwrap();
     runtime.start().unwrap();
-    assert_eq!(text_of(&mut runtime, "kept"), "first");
+    assert_eq!(text_of(&mut runtime, "kept"), "first first");
 }

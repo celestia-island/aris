@@ -7,7 +7,9 @@ use aris_host::{
 };
 use aris_render::RenderConfig;
 use aris_script::{START_EXPORT, ScriptError, ScriptRuntime, WORLD_PREFIX};
-
+use std::io::Read;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 /// The component under test: it moves the host machine to `Running` itself and
 /// builds on `onStart`, importing only world interfaces.
 ///
@@ -357,8 +359,39 @@ fn the_console_switch_is_what_lets_a_line_out() {
         if let Some(value) = setting {
             command.env("ARIS_SCRIPT_CONSOLE", value);
         }
-        let output = command.output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The child runs a script under the default budget. A child that hangs
+        // is the regression this test exists for, so it is not waited on for
+        // ever: two minutes is well past that budget and far past a startup.
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        });
+        let give_up = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the probe child did not finish within 120 s with {setting:?}");
+                }
+            }
+        };
+        let stderr = reader.join().unwrap();
+        assert!(
+            status.success(),
+            "the probe child failed with {setting:?}; its stderr was:\n{stderr}"
+        );
         let found = stderr
             .lines()
             .any(|line| line.contains("[script log]") && line.contains("probe line"));
