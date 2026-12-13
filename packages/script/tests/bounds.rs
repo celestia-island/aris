@@ -28,6 +28,8 @@ fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
 #[test]
 fn a_runaway_loop_stops_at_the_iteration_limit() {
     assert!(ScriptLimits::default().loop_iteration < u64::MAX);
+    // A budget is always present: the deadline too, not just the counter.
+    assert!(ScriptLimits::default().deadline < Duration::MAX);
     let mut runtime = constrained(ScriptLimits {
         loop_iteration: 100_000,
         ..ScriptLimits::default()
@@ -363,4 +365,31 @@ fn a_budget_tightened_after_the_load_takes_effect_on_the_next_call() {
     });
     let error = runtime.start().unwrap_err();
     assert!(error.to_string().contains("iteration loops"), "{error}");
+}
+
+/// `null` is none, not the string `"null"`: the text node keeps what it had.
+#[test]
+fn null_is_not_the_string_null() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r##"
+import { createElement, createTextNode, getBody } from "@celestia-island/tairitsu-world/document";
+import { appendChild, setTextContent, getTextContent } from "@celestia-island/tairitsu-world/node";
+export let kept = "";
+export function onStart() {
+    const heading = createElement("h1", undefined);
+    const text = createTextNode("first");
+    appendChild(getBody(), heading);
+    appendChild(heading, text);
+    // null is none: the call writes nothing, and the node keeps its text.
+    setTextContent(text, null);
+    kept = getTextContent(heading);
+}
+"##,
+            "null-none.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+    assert_eq!(text_of(&mut runtime, "kept"), "first");
 }

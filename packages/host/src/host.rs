@@ -5291,29 +5291,9 @@ mod capability_inventory_tests {
     /// The WIT source the generator reads.
     const WIT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/wit/browser-full.wit"));
 
-    /// Interfaces hand-registered (real providers or bindgen-trait hosts) —
-    /// mirrored from build.rs's `manual_interfaces` (the generator skips
-    /// them; drift between the two lists reds the count asserts below).
-    const MANUAL: [&str; 18] = [
-        "lifecycle",
-        "web-socket-callbacks",
-        "timer-callbacks",
-        "animation-callbacks",
-        "resize-observer-callbacks",
-        "mutation-observer-callbacks",
-        "media-query-list-callbacks",
-        "scroll-callbacks",
-        "window-resize-callbacks",
-        "video-frame-callbacks",
-        "event-callbacks",
-        "promise-callbacks",
-        "geolocation-callbacks",
-        "idb-callbacks",
-        "file-reader-callbacks",
-        "performance",
-        "crypto",
-        "storage",
-    ];
+    /// Interfaces the generator leaves alone, read from the one list it reads:
+    /// a name added there lands here without a second copy to keep in step.
+    const MANUAL: &[&str] = crate::skip_table::MANUAL_INTERFACES;
 
     /// Interfaces whose generated registration is capability-gated (registered
     /// only when declared, bodies fail closed).
@@ -5357,9 +5337,9 @@ mod capability_inventory_tests {
         let (manual, gated, scaffold) = classified();
         let total = wit_interfaces().len();
         assert_eq!(total, 576, "the WIT interface count is pinned");
-        assert_eq!(manual.len(), 18, "manual-registered interfaces");
+        assert_eq!(manual.len(), 19, "interfaces the generator leaves alone");
         assert_eq!(gated.len(), 2, "capability-gated fail-closed interfaces");
-        assert_eq!(scaffold.len(), 556, "scaffold-default interfaces");
+        assert_eq!(scaffold.len(), 555, "scaffold-default interfaces");
         assert_eq!(manual.len() + gated.len() + scaffold.len(), total);
         for name in &gated {
             assert!(

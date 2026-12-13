@@ -232,6 +232,7 @@ export function onStart() {
     for (const attempt of [
         () => setAttribute(5, "id", "x"),
         () => createElement("h1"),
+        () => createElement("h1", undefined, "extra"),
         () => createElement("h1", 1n),
         () => setAttribute(-1n, "id", "x"),
     ]) {
@@ -253,6 +254,7 @@ export function onStart() {
         text_of(&mut runtime, "refusals"),
         "expected a bigint handle, a string, a boolean or undefined, got 5\n\
          document.create-element takes 2 argument(s), got 1\n\
+         document.create-element takes 2 argument(s), got 3\n\
          expected a string, got 1n\n\
          handle out of range: -1"
     );
@@ -324,4 +326,42 @@ export function onStart() {
         .unwrap();
     idle.start().unwrap();
     assert_eq!(idle.state().lifecycle, LifecycleState::Idle);
+}
+
+/// The switch that lets a component's console reach the host's stderr only
+/// works one way: unset writes nothing, set writes the line. Seeing stderr
+/// takes another process, so the test runs itself.
+#[test]
+fn the_console_switch_is_what_lets_a_line_out() {
+    const PROBE: &str = "ARIS_SCRIPT_CONSOLE_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let mut runtime = fresh_runtime();
+        runtime
+            .load(
+                "export function onStart() { console.log(\"probe line\"); }",
+                "probe.js",
+            )
+            .unwrap();
+        runtime.start().unwrap();
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for (setting, written) in [(None, false), (Some("1"), true)] {
+        let mut command = std::process::Command::new(&exe);
+        command
+            .arg("the_console_switch_is_what_lets_a_line_out")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(PROBE, "1")
+            .env_remove("ARIS_SCRIPT_CONSOLE");
+        if let Some(value) = setting {
+            command.env("ARIS_SCRIPT_CONSOLE", value);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let found = stderr
+            .lines()
+            .any(|line| line.contains("[script log]") && line.contains("probe line"));
+        assert_eq!(found, written, "with {setting:?} the stderr was:\n{stderr}");
+    }
 }
