@@ -329,7 +329,11 @@ fn apply_engine_limits(context: &mut Context, limits: &ScriptLimits) {
 
 /// `console` with the four levels that write a line. It is the one
 /// addition to the ECMAScript built-ins: a server-style environment has it,
-/// a browser's `window` it does not have.
+/// a browser's `window` it does not have. A line is written only when
+/// `ARIS_SCRIPT_CONSOLE` is set in the environment, the same switch the wasm
+/// door's call trace uses (`ARIS_HOST_CALLS`); an embedder that wants the output
+/// sets it. There is no sink to route: a component's console is a debugging aid,
+/// not a channel to the host.
 fn install_console(context: &mut Context) -> JsResult<()> {
     const LEVELS: [(&str, &str); 4] = [
         ("log", "log"),
@@ -345,7 +349,9 @@ fn install_console(context: &mut Context) -> JsResult<()> {
                 .map(|argument| argument.display().to_string())
                 .collect::<Vec<_>>()
                 .join(" ");
-            eprintln!("[script {level}] {line}");
+            if std::env::var_os("ARIS_SCRIPT_CONSOLE").is_some() {
+                eprintln!("[script {level}] {line}");
+            }
             Ok(JsValue::undefined())
         })
         .to_js_function(context.realm());

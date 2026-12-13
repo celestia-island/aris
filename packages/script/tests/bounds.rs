@@ -291,6 +291,7 @@ import { createElement, getBody } from "@celestia-island/tairitsu-world/document
 import { appendChild } from "@celestia-island/tairitsu-world/node";
 import { setAttribute } from "@celestia-island/tairitsu-world/element";
 import { querySelector } from "@celestia-island/tairitsu-world/parent-node";
+import { getTextContent } from "@celestia-island/tairitsu-world/node";
 export let findings = "";
 export function onStart() {
     const body = getBody();
@@ -298,10 +299,14 @@ export function onStart() {
     appendChild(body, heading);
     const voidResult = setAttribute(heading, "id", "title");
     const absent = querySelector(body, "#nowhere");
+    // A handle the host does not know: the string option comes back absent.
+    const unknownText = getTextContent(999n);
     findings = [
         String(voidResult === undefined),
         String(absent === undefined),
         String(absent === null),
+        String(unknownText === undefined),
+        String(unknownText === null),
     ].join(" ");
 }
 "##,
@@ -309,7 +314,10 @@ export function onStart() {
         )
         .unwrap();
     runtime.start().unwrap();
-    assert_eq!(text_of(&mut runtime, "findings"), "true true false");
+    assert_eq!(
+        text_of(&mut runtime, "findings"),
+        "true true false true false"
+    );
 }
 /// The recursion limit is the engine's, and it is set from the budget: a
 /// call nested deeper than it argues with the engine, not with the host.
