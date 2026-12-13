@@ -28,13 +28,10 @@ fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
 #[test]
 fn a_runaway_loop_stops_at_the_iteration_limit() {
     assert!(ScriptLimits::default().loop_iteration < u64::MAX);
-    // A budget is always present, and it is one a clock can represent and a
-    // host can outlive: not the largest duration, which is no deadline at all.
-    let default_deadline = ScriptLimits::default().deadline;
-    assert!(
-        default_deadline > Duration::ZERO && default_deadline <= Duration::from_secs(60),
-        "{default_deadline:?}"
-    );
+    // A budget is always present, and it is the one the doc names: five
+    // seconds. A default of no deadline at all, or of a minute, is not the
+    // budget this type promises.
+    assert_eq!(ScriptLimits::default().deadline, Duration::from_secs(5));
     let mut runtime = constrained(ScriptLimits {
         loop_iteration: 100_000,
         ..ScriptLimits::default()
@@ -326,6 +323,7 @@ export function onStart() {
         "true true false true false"
     );
 }
+
 /// The recursion limit is the engine's, and it is set from the budget: a
 /// call nested deeper than it argues with the engine, not with the host.
 #[test]

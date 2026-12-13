@@ -10,6 +10,7 @@ use aris_script::{START_EXPORT, ScriptError, ScriptRuntime, WORLD_PREFIX};
 use std::io::Read;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+
 /// The component under test: it moves the host machine to `Running` itself and
 /// builds on `onStart`, importing only world interfaces.
 ///

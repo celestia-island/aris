@@ -343,6 +343,7 @@ mod tests {
         partial.sort();
         assert_eq!(partial, skipped);
     }
+
     /// `lifecycle.start` is declared like every other function: a script component
     /// moves the host machine to `Running` itself, and the second call is
     /// refused with the machine's own words. The declared body is the one the
@@ -362,6 +363,7 @@ mod tests {
             "cannot move from Running to Running; the lifecycle has no such edge"
         );
     }
+
     /// The script door reaches the bodies the wasm door binds: for the same
     /// calls it hands out the same handles, leaves the same tree and paints
     /// the same pixels as the `HostDom` methods those bodies call.
