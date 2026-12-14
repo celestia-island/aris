@@ -3003,8 +3003,8 @@ mod p7_wiring_tests {
 
     /// The other end of the same probe, for the one registration the stubs do
     /// not provide: `build_linker` must register `lifecycle`, and a component
-    /// that imports it instantiates. The fixture cannot show this, because it
-    /// exports `lifecycle.start` and never calls the import.
+    /// that imports it instantiates. The fixture cannot show this: it exports
+    /// `lifecycle.start` and imports no `lifecycle`.
     const LIFECYCLE_IMPORTING_COMPONENT: &str = r#"
 (component
   (import "tairitsu-browser:full/lifecycle@0.2.0" (instance $i

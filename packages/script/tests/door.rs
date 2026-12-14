@@ -175,9 +175,10 @@ fn a_non_function_start_export_is_refused_as_such() {
     );
 }
 
-/// A boolean argument crosses as one: the script's `true` is the host's `true`, read
-/// back off the listener it registered. It is the one declared parameter of that
-/// type, and the codec's arm for it had no test for nine rounds.
+/// A boolean argument crosses as one, both ways: the script's `true` and `false` are the
+/// host's, read back off the listeners they registered; and anything else is
+/// refused by name, leaving no listener behind. It is the one declared parameter
+/// of that type, and neither arm of the codec had a test for ten rounds.
 #[test]
 fn a_boolean_argument_crosses_as_itself() {
     let mut runtime = fresh_runtime();
@@ -187,13 +188,22 @@ fn a_boolean_argument_crosses_as_itself() {
 import { createElement, getBody } from "@celestia-island/tairitsu-world/document";
 import { appendChild } from "@celestia-island/tairitsu-world/node";
 import { addEventListener } from "@celestia-island/tairitsu-world/event-target";
-export let verdict = "";
+export let refusals = "";
 export function onStart() {
     const heading = createElement("h1", undefined);
     appendChild(getBody(), heading);
-    const bubble = addEventListener(heading, "click", false);
-    const capture = addEventListener(heading, "click", true);
-    verdict = String(bubble) + " " + String(capture);
+    addEventListener(heading, "click", false);
+    addEventListener(heading, "click", true);
+    const lines = [];
+    for (const bad of [undefined, null, "true", 1n]) {
+        try {
+            addEventListener(heading, "click", bad);
+            lines.push("accepted");
+        } catch (error) {
+            lines.push(error.message);
+        }
+    }
+    refusals = lines.join("\n");
 }
 "##,
             "boolean.js",
@@ -207,11 +217,25 @@ export function onStart() {
         .map(|listener| listener.id)
         .collect();
     ids.sort();
-    assert_eq!(ids, vec![1, 2], "one listener per call");
-    let state = runtime.state();
-    assert!(!state.listeners[&1].capture, "false arrived as false");
-    assert!(state.listeners[&2].capture, "true arrived as true");
+    assert_eq!(
+        ids,
+        vec![1, 2],
+        "one listener per accepted call, and none per refused one"
+    );
+    {
+        let state = runtime.state();
+        assert!(!state.listeners[&1].capture, "false arrived as false");
+        assert!(state.listeners[&2].capture, "true arrived as true");
+    }
+    assert_eq!(
+        text_of(&mut runtime, "refusals"),
+        "expected a boolean, got undefined\n\
+         expected a boolean, got undefined\n\
+         expected a boolean, got \"true\"\n\
+         expected a boolean, got 1n"
+    );
 }
+
 /// The environment is server-style: the ECMAScript built-ins and `console`.: the ECMAScript built-ins and `console`.
 #[test]
 fn the_environment_has_no_browser_globals() {
