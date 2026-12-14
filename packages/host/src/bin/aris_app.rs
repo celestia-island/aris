@@ -102,9 +102,10 @@ fn main() -> anyhow::Result<()> {
     // The guest's exported `start` built its DOM; the host's own machine is
     // what the pumps honour, so move it to the running state here — unless the
     // component already did, by calling the `lifecycle.start` it imports. A
-    // component may do either, and a second move along an edge the machine does
-    // not have would fail the whole run.
-    if store.data().lifecycle == aris_host::host::LifecycleState::Idle {
+    // component may do either; a second move from `Running` is not an edge, and
+    // would fail the whole run. Only `Running` is left alone: a machine that
+    // stopped may be started again, and that is an edge too.
+    if store.data().lifecycle != aris_host::host::LifecycleState::Running {
         store
             .data_mut()
             .transition(aris_host::host::LifecycleState::Running)

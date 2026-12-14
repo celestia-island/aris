@@ -323,7 +323,9 @@ impl ScriptRuntime {
     /// moves the host machine to `Running` itself, by calling the `start` it imports
     /// from `@celestia-island/tairitsu-world/lifecycle`. `aris_app` does it for a wasm
     /// guest after the guest's export returns, because the fixture never calls the
-    /// `start` it stands for; a script component has no such host.
+    /// `start` it stands for. A script component has no such host, and needs none: it
+    /// calls the `start` it imports from inside `onStart`, which is what this method
+    /// runs.
     pub fn start(&mut self) -> Result<(), ScriptError> {
         let Some(export) = self.export_value(START_EXPORT)? else {
             return Err(ScriptError::MissingExport(START_EXPORT.to_owned()));

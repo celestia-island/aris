@@ -1927,8 +1927,8 @@ world_functions! {
     /// `lifecycle@0.2.0`. `start` moves the host machine to `Running`, so the pumps
     /// begin honouring work. A component calls it from its own start function. The
     /// fixture exports `lifecycle.start` and never calls the `start` it stands for, so
-    /// `aris_app` moves the machine itself after the guest's export returns; a script
-    /// component has no such host and calls this one.
+    /// `aris_app` moves the machine itself after the guest's export returns, unless
+    /// the component already has; a script component calls this one from its `onStart`.
     "lifecycle" => register_lifecycle / LIFECYCLE_FNS {
         ("start" fn lifecycle_start(state: &mut HostDomState,) -> (Result<(), String>,) {
             (state.transition(LifecycleState::Running),)
@@ -3000,6 +3000,33 @@ mod p7_wiring_tests {
   ))
 )
 "#;
+
+    /// The other end of the same probe, for the one registration the stubs do
+    /// not provide: `build_linker` must register `lifecycle`, and a component
+    /// that imports it instantiates. The fixture cannot show this, because it
+    /// exports `lifecycle.start` and never calls the import.
+    const LIFECYCLE_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/lifecycle@0.2.0" (instance $i
+    (export "start" (func (result (result (error string)))))
+  ))
+)
+"#;
+
+    #[test]
+    fn a_component_importing_lifecycle_instantiates() -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, m.required_capabilities())?;
+        let component =
+            wasmtime::component::Component::new(&engine, LIFECYCLE_IMPORTING_COMPONENT)?;
+        linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("lifecycle must be registered: {e}"))?;
+        Ok(())
+    }
 
     #[test]
     fn deny_by_default_rejects_a_crypto_importing_component()

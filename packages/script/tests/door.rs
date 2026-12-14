@@ -174,7 +174,45 @@ fn a_non_function_start_export_is_refused_as_such() {
         "script: the entry module's `onStart` is not a function"
     );
 }
-/// The environment is server-style: the ECMAScript built-ins and `console`.
+
+/// A boolean argument crosses as one: the script's `true` is the host's `true`, read
+/// back off the listener it registered. It is the one declared parameter of that
+/// type, and the codec's arm for it had no test for nine rounds.
+#[test]
+fn a_boolean_argument_crosses_as_itself() {
+    let mut runtime = fresh_runtime();
+    runtime
+        .load(
+            r##"
+import { createElement, getBody } from "@celestia-island/tairitsu-world/document";
+import { appendChild } from "@celestia-island/tairitsu-world/node";
+import { addEventListener } from "@celestia-island/tairitsu-world/event-target";
+export let verdict = "";
+export function onStart() {
+    const heading = createElement("h1", undefined);
+    appendChild(getBody(), heading);
+    const bubble = addEventListener(heading, "click", false);
+    const capture = addEventListener(heading, "click", true);
+    verdict = String(bubble) + " " + String(capture);
+}
+"##,
+            "boolean.js",
+        )
+        .unwrap();
+    runtime.start().unwrap();
+    let mut ids: Vec<u64> = runtime
+        .state()
+        .listeners
+        .values()
+        .map(|listener| listener.id)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 2], "one listener per call");
+    let state = runtime.state();
+    assert!(!state.listeners[&1].capture, "false arrived as false");
+    assert!(state.listeners[&2].capture, "true arrived as true");
+}
+/// The environment is server-style: the ECMAScript built-ins and `console`.: the ECMAScript built-ins and `console`.
 #[test]
 fn the_environment_has_no_browser_globals() {
     let mut runtime = fresh_runtime();
