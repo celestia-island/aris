@@ -112,7 +112,11 @@ export function onStart() {
         deadline: Duration::from_millis(1),
         ..ScriptLimits::default()
     });
-    assert!(matches!(runtime.start(), Err(ScriptError::Deadline)));
+    // The variant and its sentence: a load, like a call, can outlive the budget.
+    assert_eq!(
+        runtime.start().unwrap_err().to_string(),
+        "script: the load or call outlived its deadline"
+    );
     assert_eq!(
         text_of(&mut runtime, "refusal"),
         "the call outlived its deadline"
