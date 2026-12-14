@@ -1609,10 +1609,10 @@ pub fn build_linker(
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // The stubs are generated for every interface but the ones `skip_table.rs` leaves
-    // alone (the host provides some, the guest owns the rest), so nothing is defined
-    // twice; only the two fetch interfaces are guarded by a capability, and the rest
-    // register outright.
+    // The stubs cover every interface `skip_table.rs` does not declare wholly
+    // (the host provides some, the guest owns the rest), and skip every name it does
+    // declare, so nothing is defined twice; only the two fetch interfaces are guarded
+    // by a capability, and the rest register outright.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     let clock_start = std::time::Instant::now();

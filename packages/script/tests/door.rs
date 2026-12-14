@@ -296,7 +296,8 @@ fn imports_resolve_only_to_declared_world_interfaces() {
 }
 
 /// Arguments are read strictly: a number is not a handle, a missing argument
-/// is a wrong count, and each refusal names the function.
+/// is a wrong count. A wrong count names the function; the other refusals name
+/// what was expected and what arrived.
 #[test]
 fn refused_arguments_are_thrown_by_name() {
     let mut runtime = fresh_runtime();
