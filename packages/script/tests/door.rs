@@ -236,7 +236,7 @@ export function onStart() {
     );
 }
 
-/// The environment is server-style: the ECMAScript built-ins and `console`.: the ECMAScript built-ins and `console`.
+/// The environment is server-style: the ECMAScript built-ins and `console`.
 #[test]
 fn the_environment_has_no_browser_globals() {
     let mut runtime = fresh_runtime();
