@@ -1609,9 +1609,9 @@ pub fn build_linker(
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // The stubs cover every interface whose capability is declared in
-    // `capabilities` (deny-by-default) and skip every name the host declares
-    // (`skip_table.rs`), so nothing is defined twice.
+    // The stubs are generated for every interface but the ones the host declares
+    // (`skip_table.rs`), so nothing is defined twice; only the two fetch
+    // interfaces are guarded by a capability, and the rest register outright.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     let clock_start = std::time::Instant::now();
@@ -1838,13 +1838,14 @@ world_functions! {
 }
 
 world_functions! {
-    /// `parent-node@0.2.0`: the selector lookup the fixture reaches for.
+    /// `parent-node@0.2.0`: the selector lookup. The fixture imports it and never
+    /// calls it; the script door's parity test is what reaches for it.
     "parent-node" => register_parent_node / PARENT_NODE_FNS {
         ("query-selector" fn query_selector(
             state: &mut HostDomState, _self: u64, selector: String,
         ) -> (Option<u64>,) {
             host_trace(&format!("[call] query-selector({selector:?})"));
-            // The two forms the fixture uses: an id and a tag name.
+            // The two forms a caller uses: an id and a tag name.
             let found = if let Some(id) = selector.strip_prefix('#') {
                 state.dom.find_by_id(id)
             } else {

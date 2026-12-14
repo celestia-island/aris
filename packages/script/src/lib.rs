@@ -25,8 +25,9 @@
 //!   `@celestia-island/tairitsu-world/lifecycle`, exactly as a wasm component does.
 //! - Every load and every export call runs under `ScriptLimits`: an iteration limit per
 //!   call, a recursion limit, and a wall-clock deadline checked at host calls, at job
-//!   queues, and while a scope waits for a promise. The wasm door bounds its guests with `aris_host::Limits`; this door bounds
-//!   its scripts here. Memory is not bounded on this door: the engine has no heap limit.
+//!   queues, and while a scope waits for a promise. The wasm door bounds its guests with
+//!   `aris_host::Limits`; this door bounds its scripts here. Memory is not bounded on this
+//!   door: the engine has no heap limit.
 
 mod loader;
 mod runtime;
