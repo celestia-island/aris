@@ -418,7 +418,7 @@ fn the_console_switch_is_what_lets_a_line_out() {
         let mut runtime = fresh_runtime();
         runtime
             .load(
-                "export function onStart() { console.log(\"probe line\"); }",
+                "export function onStart() { console.log(\"probe line\"); console.warn(\"warn line\"); }",
                 "probe.js",
             )
             .unwrap();
@@ -473,7 +473,14 @@ fn the_console_switch_is_what_lets_a_line_out() {
         let found = stderr
             .lines()
             .any(|line| line.contains("[script log]") && line.contains("probe line"));
+        let warned = stderr
+            .lines()
+            .any(|line| line.contains("[script warning]") && line.contains("warn line"));
         assert_eq!(found, written, "with {setting:?} the stderr was:\n{stderr}");
+        assert_eq!(
+            warned, written,
+            "with {setting:?} the stderr was:\n{stderr}"
+        );
     }
 }
 

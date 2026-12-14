@@ -128,16 +128,19 @@ export function onStart() {
 /// is usable afterwards.
 #[test]
 fn a_microtask_storm_ends_at_the_deadline() {
-    let mut runtime = constrained(ScriptLimits {
-        deadline: Duration::from_millis(200),
-        ..ScriptLimits::default()
-    });
+    // The storm is queued by the call, so the load runs under the default
+    // budget and only the call is tightened.
+    let mut runtime = fresh_runtime();
     runtime
         .load(
             "export function onStart() { const spin = () => Promise.resolve().then(spin); spin(); }",
             "storm.js",
         )
         .unwrap();
+    runtime.set_limits(ScriptLimits {
+        deadline: Duration::from_millis(200),
+        ..ScriptLimits::default()
+    });
     let began = Instant::now();
     assert!(matches!(runtime.start(), Err(ScriptError::Deadline)));
     assert!(
