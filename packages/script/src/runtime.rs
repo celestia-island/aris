@@ -119,9 +119,9 @@ pub enum ScriptError {
     /// The engine refused: a parse, link or evaluation error, a rejected
     /// promise, a limit.
     Engine(JsError),
-    /// The call outlived its wall-clock budget (`ScriptLimits::deadline`): a host
-    /// function refused, a job was dropped, or a promise nothing can settle ran
-    /// out the wait.
+    /// A load or a call outlived its wall-clock budget (`ScriptLimits::deadline`):
+    /// a host function refused, a job was dropped, or a promise nothing can
+    /// settle ran out the wait.
     Deadline,
     /// No entry module is loaded, or it does not export the name called.
     MissingExport(String),
@@ -133,7 +133,7 @@ impl fmt::Display for ScriptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ScriptError::Engine(error) => write!(f, "script: {error}"),
-            ScriptError::Deadline => write!(f, "script: the call outlived its deadline"),
+            ScriptError::Deadline => write!(f, "script: the load or call outlived its deadline"),
             ScriptError::MissingExport(name) => {
                 write!(f, "script: the entry module does not export `{name}`")
             }
