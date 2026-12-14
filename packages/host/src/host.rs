@@ -1609,9 +1609,10 @@ pub fn build_linker(
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // The stubs are generated for every interface but the ones the host declares
-    // (`skip_table.rs`), so nothing is defined twice; only the two fetch
-    // interfaces are guarded by a capability, and the rest register outright.
+    // The stubs are generated for every interface but the ones `skip_table.rs` leaves
+    // alone (the host provides some, the guest owns the rest), so nothing is defined
+    // twice; only the two fetch interfaces are guarded by a capability, and the rest
+    // register outright.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     let clock_start = std::time::Instant::now();
@@ -1759,7 +1760,9 @@ mod tests {
     }
 }
 
-/// Register the core DOM operations the fixture component actually calls.
+/// Register the core DOM operations of the seven interfaces the fixture imports. It
+/// calls nine of their fourteen functions and leaves the rest to the script door's
+/// tests.
 ///
 /// The stub generator must not emit these names (`skip_table.rs`): wasmtime
 /// refuses a second definition of one import, so nothing here overrides a
@@ -1839,7 +1842,7 @@ world_functions! {
 
 world_functions! {
     /// `parent-node@0.2.0`: the selector lookup. The fixture imports it and never
-    /// calls it; the script door's parity test is what reaches for it.
+    /// calls it; the script door's parity test and its absent-result test reach for it.
     "parent-node" => register_parent_node / PARENT_NODE_FNS {
         ("query-selector" fn query_selector(
             state: &mut HostDomState, _self: u64, selector: String,
