@@ -187,16 +187,20 @@ export function onStart() {
     runtime.start().unwrap();
     assert_eq!(text_of(&mut runtime, "reached"), "2");
 
-    let mut stuck = constrained(ScriptLimits {
-        deadline: Duration::from_millis(100),
-        ..ScriptLimits::default()
-    });
+    // Load under the default budget, then tighten it for the call alone: the
+    // load is itself a job, and a hundred milliseconds does not cover it on a
+    // loaded machine.
+    let mut stuck = fresh_runtime();
     stuck
         .load(
             "export function onStart() { return new Promise(() => {}); }",
             "stuck.js",
         )
         .unwrap();
+    stuck.set_limits(ScriptLimits {
+        deadline: Duration::from_millis(100),
+        ..ScriptLimits::default()
+    });
     let began = Instant::now();
     assert!(matches!(stuck.start(), Err(ScriptError::Deadline)));
     assert!(

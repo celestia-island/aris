@@ -1760,9 +1760,9 @@ mod tests {
     }
 }
 
-/// Register the core DOM operations of the seven interfaces the fixture imports. It
-/// calls nine of their fourteen functions and leaves the rest to the script door's
-/// tests.
+/// Register the core DOM operations of seven of the interfaces the fixture imports.
+/// It calls nine of their fourteen functions and leaves the rest to the script
+/// door's tests.
 ///
 /// The stub generator must not emit these names (`skip_table.rs`): wasmtime
 /// refuses a second definition of one import, so nothing here overrides a
