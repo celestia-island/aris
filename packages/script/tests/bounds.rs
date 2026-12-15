@@ -191,8 +191,7 @@ export function onStart() {
     assert_eq!(text_of(&mut runtime, "reached"), "2");
 
     // Load under the default budget, then tighten it for the call alone: the
-    // load is itself a job (MUT:job-queue-behind-deadline), and a hundred
-    // milliseconds does not cover it on a loaded machine.
+    // load is a job: 100 ms does not cover it (comment-gate-ok: why the budget is here).
     let mut stuck = fresh_runtime();
     stuck
         .load(
@@ -309,7 +308,7 @@ fn a_load_that_runs_out_of_its_budget_leaves_no_entry() {
 }
 
 /// A deadline too far ahead for the clock to represent is no deadline: it
-/// never panics and never expires (MUT:default-limit-changed).
+/// never panics and never expires (MUT:deadline-added-unchecked).
 #[test]
 fn a_deadline_too_far_ahead_never_expires() {
     let mut runtime = constrained(ScriptLimits {
@@ -347,7 +346,7 @@ export function onStart() {
     appendChild(body, heading);
     const voidResult = setAttribute(heading, "id", "title");
     const absent = querySelector(body, "#nowhere");
-    // A handle the host does not know: the string option comes back absent (MUT:none-sent-as-null).
+    // An unknown handle: the string option comes back absent.
     const unknownText = getTextContent(999n);
     findings = [
         String(voidResult === undefined),

@@ -372,7 +372,8 @@ fn the_world_prefix_is_the_import_root() {
 /// `onStart` is the export the host calls, and the component moves the host
 /// machine to `Running` itself by calling the declared `start`: a component that
 /// never calls it leaves the machine `Idle`, and a second call is refused with the
-/// machine's own words — as on the wasm door (MUT:lifecycle-start-never-moves, MUT:start-ok-without-on-start).
+/// machine's own words — as on the wasm door
+/// (MUT:lifecycle-start-never-moves).
 #[test]
 fn the_component_moves_the_machine_to_running_itself() {
     let mut runtime = fresh_runtime();
