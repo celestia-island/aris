@@ -24,13 +24,13 @@ fn text_of(runtime: &mut ScriptRuntime, name: &str) -> String {
 }
 
 /// A budget is always present, and a runaway loop stops at the iteration
-/// limit instead of taking the host down with it.
+/// limit instead of taking the host down with it (MUT:iteration-limit-not-applied).
 #[test]
 fn a_runaway_loop_stops_at_the_iteration_limit() {
     assert!(ScriptLimits::default().loop_iteration < u64::MAX);
     // A budget is always present, and it is the one the doc names in all three
-    // of its numbers. A default of no deadline at all, or of a minute, is not
-    // the budget this type promises.
+    // of its numbers (MUT:default-limit-changed). A default of no deadline at
+    // all, or of a minute, is not the budget this type promises.
     assert_eq!(
         ScriptLimits::default(),
         ScriptLimits {
@@ -125,7 +125,7 @@ export function onStart() {
 
 /// A storm of microtasks is not a loop the engine can count: each job is
 /// cheap and there is always another. The deadline ends it, and the runtime
-/// is usable afterwards.
+/// is usable afterwards (MUT:job-queue-behind-deadline).
 #[test]
 fn a_microtask_storm_ends_at_the_deadline() {
     // The storm is queued by the call, so the load runs under the default
@@ -152,7 +152,7 @@ fn a_microtask_storm_ends_at_the_deadline() {
 }
 
 /// An export that returned a promise has not finished: its rejection is the
-/// call's error, like a sync throw, and never a silent success.
+/// call's error, like a sync throw, and never a silent success (MUT:promise-returned-unsettled).
 #[test]
 fn an_async_export_reports_its_rejection() {
     let mut runtime = fresh_runtime();
@@ -172,7 +172,7 @@ export async function onStart() {
 }
 
 /// What an export awaits runs inside the call, up to the deadline: a
-/// promise nothing can settle reaches the deadline and never hangs.
+/// promise nothing can settle reaches the deadline and never hangs (MUT:wait-no-deadline).
 #[test]
 fn an_awaiting_export_finishes_or_reaches_the_deadline() {
     let mut runtime = fresh_runtime();
@@ -192,7 +192,8 @@ export function onStart() {
 
     // Load under the default budget, then tighten it for the call alone: the
     // load is itself a job, and a hundred milliseconds does not cover it on a
-    // loaded machine.
+    // loaded machine (comment-gate-ok: this says why the budget is set here,
+    // not what the test proves; that claim is anchored on its doc above).
     let mut stuck = fresh_runtime();
     stuck
         .load(
@@ -309,7 +310,7 @@ fn a_load_that_runs_out_of_its_budget_leaves_no_entry() {
 }
 
 /// A deadline too far ahead for the clock to represent is no deadline: it
-/// never panics and never expires.
+/// never panics and never expires (MUT:default-limit-changed).
 #[test]
 fn a_deadline_too_far_ahead_never_expires() {
     let mut runtime = constrained(ScriptLimits {
@@ -326,7 +327,7 @@ fn a_deadline_too_far_ahead_never_expires() {
 }
 
 /// What a script gets back is the script's own value: an absent result and a
-/// void call are `undefined`, never `null`.
+/// void call are `undefined`, never `null` (MUT:none-sent-as-null).
 #[test]
 fn an_absent_result_arrives_as_undefined() {
     let mut runtime = fresh_runtime();
@@ -347,7 +348,7 @@ export function onStart() {
     appendChild(body, heading);
     const voidResult = setAttribute(heading, "id", "title");
     const absent = querySelector(body, "#nowhere");
-    // A handle the host does not know: the string option comes back absent.
+    // A handle the host does not know: the string option comes back absent (MUT:none-sent-as-null).
     const unknownText = getTextContent(999n);
     findings = [
         String(voidResult === undefined),
