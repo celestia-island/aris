@@ -9,9 +9,12 @@
 //! from the typed closure wasmtime binds, the script door calls it through the
 //! value codec. One body, one trace line, one argument order.
 //!
-//! Every declared function is on both doors. The rest of the world is either
-//! hand-registered on the wasm door only (`register_real_clock_random`, the storage
-//! area) or a generated stub (`stubs.rs`), and absent from the table.
+//! Every declared function is on both doors, save those declared with the
+//! `script` arm: those are on the script door alone, and the wasm door keeps
+//! its hand-written closures for them (the storage area today). The rest of the
+//! world is either hand-registered on the wasm door only
+//! (`register_real_clock_random`: the clock and the random provider) or a
+//! generated stub (`stubs.rs`), and absent from the table.
 
 use crate::host::HostDomState;
 

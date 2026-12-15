@@ -83,4 +83,9 @@ pub const CAPABILITY_OF: &[(&str, &str)] = &[
     // need the one capability.
     ("storage", "storage"),
     ("window-local-storage", "storage"),
+    // The real clock and random providers. The generator never emits them
+    // (they are manual interfaces), so these rows gate the script door alone;
+    // the wasm door gates them where it registers them by hand.
+    ("performance", "clock"),
+    ("crypto", "random"),
 ];

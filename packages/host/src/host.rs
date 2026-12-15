@@ -1963,9 +1963,9 @@ world_functions! {
     }
 }
 
-/// The same sentence the wasm door traps with when a stub interface is reached:
-/// the script door throws it, so a guest that declares nothing but still reaches
-/// one of these hears the same words on both doors.
+/// The sentence the wasm door traps with when a stub interface is reached, with
+/// the interface and function appended so a script guest can tell which call
+/// was refused. The wasm trap does not carry that suffix.
 fn browser_only(interface: &str, function: &str) -> String {
     let _ = crate::stubs::stub_error(interface, function);
     format!("Browser-only operation not available in aris-host: {interface}#{function}")
@@ -5435,8 +5435,17 @@ mod capability_inventory_tests {
     const MANUAL: &[&str] = crate::skip_table::MANUAL_INTERFACES;
 
     /// Interfaces whose generated registration is capability-gated (registered
-    /// only when declared, bodies fail closed).
-    const GATED: [&str; 2] = ["fetch-event", "fetch-later-result"];
+    /// only when declared, bodies fail closed): the capability table minus the
+    /// interfaces the host provides itself, which the generator never emits.
+    /// Read from the one table both doors read, so a name added there is gated
+    /// here without a second copy.
+    fn gated() -> Vec<&'static str> {
+        crate::skip_table::CAPABILITY_OF
+            .iter()
+            .map(|(interface, _)| *interface)
+            .filter(|interface| !MANUAL.contains(interface))
+            .collect()
+    }
 
     /// Every `interface` declaration in browser-full.wit.
     fn wit_interfaces() -> Vec<String> {
@@ -5451,19 +5460,20 @@ mod capability_inventory_tests {
 
     fn classified() -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
         let mut manual = BTreeSet::new();
-        let mut gated = BTreeSet::new();
+        let mut gated_set = BTreeSet::new();
         let mut scaffold = BTreeSet::new();
+        let gated = gated();
         for name in wit_interfaces() {
             let n: &str = &name;
             if MANUAL.contains(&n) {
                 manual.insert(name);
-            } else if GATED.contains(&n) {
-                gated.insert(name);
+            } else if gated.contains(&n) {
+                gated_set.insert(name);
             } else {
                 scaffold.insert(name);
             }
         }
-        (manual, gated, scaffold)
+        (manual, gated_set, scaffold)
     }
 
     /// The three-way classification is exhaustive and disjoint: every WIT
@@ -5532,7 +5542,7 @@ mod capability_inventory_tests {
     fn the_fixture_imports_none_of_the_gated_or_provider_interfaces() {
         let fixture_bytes = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
         let fixture: &[u8] = fixture_bytes;
-        for iface in GATED {
+        for iface in gated() {
             assert!(
                 !fixture.windows(iface.len()).any(|w| w == iface.as_bytes()),
                 "the fixture unexpectedly references {iface}"
