@@ -191,9 +191,8 @@ export function onStart() {
     assert_eq!(text_of(&mut runtime, "reached"), "2");
 
     // Load under the default budget, then tighten it for the call alone: the
-    // load is itself a job, and a hundred milliseconds does not cover it on a
-    // loaded machine (comment-gate-ok: this says why the budget is set here,
-    // not what the test proves; that claim is anchored on its doc above).
+    // load is itself a job (MUT:job-queue-behind-deadline), and a hundred
+    // milliseconds does not cover it on a loaded machine.
     let mut stuck = fresh_runtime();
     stuck
         .load(
