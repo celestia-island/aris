@@ -169,8 +169,12 @@ impl ScriptRuntime {
             inner: Rc::new(SimpleJobExecutor::new()),
             clock: clock.clone(),
         });
+        // The loader carries the capability set: it answers at resolution,
+        // where the wasm door answers at instantiation.
+        let capabilities = host.borrow().capabilities;
+        let loader = WorldLoader::new(capabilities);
         let mut context = Context::builder()
-            .module_loader(Rc::new(WorldLoader::default()))
+            .module_loader(Rc::new(loader))
             .job_executor(jobs)
             .build()?;
         apply_engine_limits(&mut context, &limits);

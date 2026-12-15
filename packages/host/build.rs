@@ -57,11 +57,12 @@ fn main() {
     // vendored WIT file.
     // P0-6: performance/crypto moved to manual_interfaces (they are REAL
     // providers now, hand-registered in register_real_clock_random), so
-    // only the fetch pair remains gated here.
+    // only the fetch pair remains gated here — and the list is the shared
+    // one in `src/skip_table.rs`, which the script door reads too, so the
+    // two doors cannot disagree about which interface needs which
+    // capability.
     let capability_of: std::collections::HashMap<&'static str, &'static str> =
-        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
-            .into_iter()
-            .collect();
+        CAPABILITY_OF.iter().copied().collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code

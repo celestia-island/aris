@@ -64,3 +64,23 @@ pub const MANUAL_FUNCTIONS: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+/// Which capability an interface needs, for the interfaces a guest reaches
+/// only when it declares one.
+///
+/// `build.rs` reads this through `include!`, so the generated stubs guard
+/// exactly the interfaces listed here; the script door reads the same table
+/// when it resolves an import, so an undeclared capability fails at
+/// resolution the way an unregistered instance fails instantiation on the
+/// wasm door. One list, both doors: a name added here is gated on both, and
+/// the two cannot drift apart by hand.
+pub const CAPABILITY_OF: &[(&str, &str)] = &[
+    // The fetch pair are stubs that fail closed; the capability decides
+    // whether a guest may import them at all.
+    ("fetch-later-result", "fetch"),
+    ("fetch-event", "fetch"),
+    // The persistent area. Both interfaces reach the same map, so both
+    // need the one capability.
+    ("storage", "storage"),
+    ("window-local-storage", "storage"),
+];

@@ -400,6 +400,29 @@ impl Capabilities {
         }
     }
 
+    /// Whether this set grants `interface`, read from the one table both
+    /// doors use (`skip_table.rs`). An interface absent from the table needs
+    /// no capability; one in it needs the named flag.
+    ///
+    /// The script door asks this at resolution: an import of an interface
+    /// this answers `false` for never becomes a module, the way the wasm
+    /// door never registers the instance and fails instantiation.
+    pub fn serves(&self, interface: &str) -> bool {
+        let Some((_, capability)) = crate::skip_table::CAPABILITY_OF
+            .iter()
+            .find(|(name, _)| *name == interface)
+        else {
+            return true;
+        };
+        match *capability {
+            "fetch" => self.fetch,
+            "clock" => self.clock,
+            "random" => self.random,
+            "storage" => self.storage,
+            _ => false,
+        }
+    }
+
     /// Core surface + fetch.
     pub fn with_fetch() -> Self {
         Self {
@@ -1940,6 +1963,86 @@ world_functions! {
     }
 }
 
+/// The same sentence the wasm door traps with when a stub interface is reached:
+/// the script door throws it, so a guest that declares nothing but still reaches
+/// one of these hears the same words on both doors.
+fn browser_only(interface: &str, function: &str) -> String {
+    let _ = crate::stubs::stub_error(interface, function);
+    format!("Browser-only operation not available in aris-host: {interface}#{function}")
+}
+
+world_functions! {
+    /// `storage@0.2.0`. The persistent area the host already serves on the wasm
+    /// door. Every operation dereferences the handle it was minted with: an
+    /// unknown handle fails closed rather than answering from another host's
+    /// area. The script door reaches these only when the app declares the
+    /// `storage` capability — the gate is in the loader, at resolution, so an
+    /// undeclared capability never yields a module to call.
+    script "storage" => STORAGE_FNS {
+        ("get-length" fn storage_get_length(
+            state: &mut HostDomState, self_: u64,
+        ) -> (Result<u32, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "get-length (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().len()),)
+        })
+        ("key" fn storage_key(
+            state: &mut HostDomState, self_: u64, index: u32,
+        ) -> (Result<Option<String>, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "key (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().key(index)),)
+        })
+        ("get-item" fn storage_get_item(
+            state: &mut HostDomState, self_: u64, key: String,
+        ) -> (Result<Option<String>, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "get-item (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().get_item(&key)),)
+        })
+        ("set-item" fn storage_set_item(
+            state: &mut HostDomState, self_: u64, key: String, value: String,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "set-item (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().set_item(key, value),)
+        })
+        ("remove-item" fn storage_remove_item(
+            state: &mut HostDomState, self_: u64, key: String,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "remove-item (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().remove_item(&key),)
+        })
+        ("clear" fn storage_clear(
+            state: &mut HostDomState, self_: u64,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "clear (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().clear(),)
+        })
+    }
+}
+
+world_functions! {
+    /// `window-local-storage@0.2.0`. The getter hands out the SAME area's
+    /// handle, so a guest reaching `localStorage` through either interface
+    /// writes one map.
+    script "window-local-storage" => WINDOW_LOCAL_STORAGE_FNS {
+        ("get-local-storage" fn window_local_storage_get(
+            state: &mut HostDomState, _self: u64,
+        ) -> (u64,) {
+            (state.window_local_storage_handle,)
+        })
+    }
+}
+
 /// Every function the `world_functions!` blocks declare, by interface.
 static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
     LIFECYCLE_FNS,
@@ -1950,6 +2053,8 @@ static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
     EVENT_TARGET_FNS,
     NON_ELEMENT_PARENT_NODE_FNS,
     CSS_STYLE_DECLARATION_FNS,
+    STORAGE_FNS,
+    WINDOW_LOCAL_STORAGE_FNS,
 ];
 
 /// Every host function the world declares for real, grouped by interface
