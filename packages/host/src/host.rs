@@ -4941,6 +4941,31 @@ mod real_storage_tests {
         Ok(())
     }
 
+    /// The storage handle guard is written twice, once per door, and the two
+    /// are not shared code. This pins the count: every one of the six
+    /// operations refuses a foreign handle on the wasm door as well as on the
+    /// script door, so deleting the wasm closures' guards, which no guest in
+    /// this tree exercises, cannot pass in silence (MUT:wasm-storage-guard-dropped).
+    #[test]
+    fn every_storage_operation_guards_its_handle_on_both_doors() {
+        let source = include_str!("host.rs");
+        for operation in [
+            "get-length",
+            "key",
+            "get-item",
+            "set-item",
+            "remove-item",
+            "clear",
+        ] {
+            let refusal = format!("{operation} (unknown storage handle)");
+            let written = source.matches(&refusal).count();
+            assert_eq!(
+                written, 2,
+                "\"{refusal}\" must be written once per door, got {written}",
+            );
+        }
+    }
+
     /// The positive arm: a manifest declaring `storage` admits a component
     /// that imports the storage interface (mirrors the crypto probe's
     /// `a_random_capability_manifest_admits_the_crypto_component`).

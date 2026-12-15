@@ -383,20 +383,19 @@ mod tests {
         // cannot notice a row that was deleted, and every one of these is a
         // door that would otherwise open under the empty set
         // (MUT:capability-table-row-dropped).
-        let mut names: Vec<&str> = CAPABILITY_OF
-            .iter()
-            .map(|(interface, _)| *interface)
-            .collect();
-        names.sort_unstable();
+        // Pinned as pairs: the walk below declares whatever capability a row
+        // names, so a row rewritten to name another one would still pass it.
+        let mut rows: Vec<(&str, &str)> = CAPABILITY_OF.to_vec();
+        rows.sort_unstable();
         assert_eq!(
-            names,
+            rows,
             [
-                "crypto",
-                "fetch-event",
-                "fetch-later-result",
-                "performance",
-                "storage",
-                "window-local-storage",
+                ("crypto", "random"),
+                ("fetch-event", "fetch"),
+                ("fetch-later-result", "fetch"),
+                ("performance", "clock"),
+                ("storage", "storage"),
+                ("window-local-storage", "storage"),
             ]
         );
         for (interface, capability) in CAPABILITY_OF {
@@ -436,6 +435,32 @@ mod tests {
             assert!(
                 !Capabilities::core_only().serves(interface),
                 "{interface} must be withheld under the empty set"
+            );
+        }
+        // Every interface on the script door is either one of the eight core
+        // interfaces or a row of the table. A gated interface added to the
+        // door without a row would resolve under the empty set, and the
+        // loader calls it without asking `serves` again
+        // (MUT:capability-table-row-dropped).
+        let core = [
+            "lifecycle",
+            "document",
+            "node",
+            "element",
+            "parent-node",
+            "event-target",
+            "non-element-parent-node",
+            "css-style-declaration",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for function in world_table() {
+            seen.insert(function.interface);
+        }
+        for interface in seen {
+            assert!(
+                core.contains(&interface)
+                    || CAPABILITY_OF.iter().any(|(name, _)| *name == interface),
+                "{interface} is on the script door but is neither core nor gated",
             );
         }
     }

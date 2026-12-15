@@ -49,8 +49,10 @@ fn main() {
     // their registration carries a guard and returns early when the host
     // does not declare the capability. Everything NOT listed is registered
     // unconditionally. Of the 576 interfaces in browser-full.wit, 19 are in
-    // MANUAL_INTERFACES and the generator emits the other 557: these gated
-    // ones behind a guard, and 555 outright. Keyed by the WIT interface name.
+    // MANUAL_INTERFACES and the generator emits the other 557: the two it
+    // gates behind a guard, and 555 outright. The table in `src/skip_table.rs`
+    // names six interfaces; the four that are manual interfaces never reach
+    // this generator, and the script door gates them where it resolves them.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
