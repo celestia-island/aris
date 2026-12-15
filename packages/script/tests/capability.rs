@@ -42,10 +42,10 @@ export function onStart() {
 }
 "##;
 
-/// The negative arm: no storage declaration, so the import never resolves.
+/// The negative arm: no storage declaration, so the import never resolves (MUT:resolution-gate-dropped).
 ///
 /// Two things must hold at once: the load reports the refusal, and the DOM
-/// shows no work, because the module was never evaluated. A gate that refused
+/// shows no work, because the module was never evaluated (MUT:resolution-gate-dropped). A gate that refused
 /// only at call time would leave the tree half-built.
 #[test]
 fn an_undeclared_capability_fails_the_import_before_any_dom_work() {
