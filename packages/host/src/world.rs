@@ -379,6 +379,26 @@ mod tests {
     #[test]
     fn the_capability_table_is_the_one_both_doors_read() {
         use crate::skip_table::CAPABILITY_OF;
+        // The rows are pinned by name, not only walked: a walk over the table
+        // cannot notice a row that was deleted, and every one of these is a
+        // door that would otherwise open under the empty set
+        // (MUT:capability-table-row-dropped).
+        let mut names: Vec<&str> = CAPABILITY_OF
+            .iter()
+            .map(|(interface, _)| *interface)
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "crypto",
+                "fetch-event",
+                "fetch-later-result",
+                "performance",
+                "storage",
+                "window-local-storage",
+            ]
+        );
         for (interface, capability) in CAPABILITY_OF {
             assert!(matches!(
                 *capability,
@@ -403,6 +423,21 @@ mod tests {
         }
         // An interface the table does not name needs no capability.
         assert!(Capabilities::core_only().serves("document"));
+        // And every gated one is withheld by name under the empty set: the
+        // closure a deleted row would open.
+        for interface in [
+            "fetch-event",
+            "fetch-later-result",
+            "storage",
+            "window-local-storage",
+            "performance",
+            "crypto",
+        ] {
+            assert!(
+                !Capabilities::core_only().serves(interface),
+                "{interface} must be withheld under the empty set"
+            );
+        }
     }
     /// The names must be unique on that side: a name listed twice still passes a
     /// set comparison, yet wasmtime refuses the second registration.

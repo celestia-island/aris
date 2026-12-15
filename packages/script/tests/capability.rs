@@ -178,6 +178,83 @@ export let findings = "";"##,
     );
 }
 
+/// Every one of the six storage operations refuses a handle the host did not
+/// mint, and refuses it by name. The guard is per operation, so a test that
+/// exercised one of them would leave the other five free to answer from
+/// another host's area (MUT:storage-body-broken).
+#[test]
+fn every_storage_operation_refuses_a_foreign_handle() {
+    let mut runtime = runtime_with_storage();
+    runtime
+        .load(
+            r##"import { getLength, key, getItem, setItem, removeItem, clear } from "@celestia-island/tairitsu-world/storage";
+export function onStart() {
+  const refusals = [];
+  for (const call of [
+    () => getLength(999n),
+    () => key(999n, 0n),
+    () => getItem(999n, "k"),
+    () => setItem(999n, "k", "v"),
+    () => removeItem(999n, "k"),
+    () => clear(999n),
+  ]) {
+    try {
+      call();
+      refusals.push("accepted");
+    } catch (error) {
+      refusals.push(error.message);
+    }
+  }
+  findings = refusals.join(" | ");
+}
+export let findings = "";"##,
+            "foreign.js",
+        )
+        .expect("the import resolves");
+    runtime.start().unwrap();
+    let refused = text_of(&mut runtime, "findings");
+    let count = refused.matches("unknown storage handle").count();
+    assert_eq!(
+        count, 6,
+        "all six operations must refuse a foreign handle by name: {refused}"
+    );
+}
+
+/// `remove-item` and `clear` reach the same area: a key written through the
+/// script door is gone after a removal, and everything is gone after a clear
+/// (MUT:storage-body-broken).
+#[test]
+fn removal_and_clear_reach_the_area() {
+    let mut runtime = runtime_with_storage();
+    runtime
+        .load(
+            r##"import { getLength, getItem, setItem, removeItem, clear } from "@celestia-island/tairitsu-world/storage";
+import { getLocalStorage } from "@celestia-island/tairitsu-world/window-local-storage";
+export function onStart() {
+  const handle = getLocalStorage(0n);
+  setItem(handle, "a", "1");
+  setItem(handle, "b", "2");
+  const afterTwo = getLength(handle);
+  removeItem(handle, "a");
+  const goneAfterRemove = getItem(handle, "a") === undefined;
+  const afterRemove = getLength(handle);
+  clear(handle);
+  const afterClear = getLength(handle);
+  findings = [
+    String(afterTwo === 2n),
+    String(goneAfterRemove),
+    String(afterRemove === 1n),
+    String(afterClear === 0n),
+  ].join(" ");
+}
+export let findings = "";"##,
+            "removal.js",
+        )
+        .expect("the import resolves");
+    runtime.start().unwrap();
+    assert_eq!(text_of(&mut runtime, "findings"), "true true true true");
+}
+
 /// The gate runs before the cache: a refused specifier is never cached, so a
 /// second import of it is refused again rather than served from a module the
 /// first refusal should have kept out (MUT:resolution-gate-dropped).

@@ -68,12 +68,14 @@ pub const MANUAL_FUNCTIONS: &[(&str, &[&str])] = &[
 /// Which capability an interface needs, for the interfaces a guest reaches
 /// only when it declares one.
 ///
-/// `build.rs` reads this through `include!`, so the generated stubs guard
-/// exactly the interfaces listed here; the script door reads the same table
-/// when it resolves an import, so an undeclared capability fails at
-/// resolution the way an unregistered instance fails instantiation on the
-/// wasm door. One list, both doors: a name added here is gated on both, and
-/// the two cannot drift apart by hand.
+/// Two readers. The script door reads it when it resolves an import, so an
+/// undeclared capability fails at resolution the way an unregistered instance
+/// fails instantiation on the wasm door. `build.rs` reads it through
+/// `include!` for the stubs it generates, which is every interface here that
+/// is not in `MANUAL_INTERFACES`: a row for a manual interface gates the
+/// script door alone, because the generator never emits that interface and the
+/// wasm door gates it where it registers it by hand. The rows are pinned by
+/// name in `world.rs`, so a deleted one reds a test rather than opening a door.
 pub const CAPABILITY_OF: &[(&str, &str)] = &[
     // The fetch pair are stubs that fail closed; the capability decides
     // whether a guest may import them at all.
