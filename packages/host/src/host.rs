@@ -3,6 +3,8 @@ use blitz_dom::{
 };
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::world::world_functions;
+
 /// Emit a per-call trace line only when `ARIS_HOST_CALLS` is set: the trace
 /// answers "which function does the component reach next" without flooding
 /// every run.
@@ -1272,14 +1274,6 @@ impl HostDomState {
     }
 }
 
-impl crate::bindings::tairitsu_browser::full::lifecycle::Host for HostDomState {
-    /// The WIT `lifecycle::start`. It moves the host machine to `Running`
-    /// so the pumps begin honouring work.
-    fn start(&mut self) -> Result<(), String> {
-        self.transition(LifecycleState::Running)
-    }
-}
-
 // ===== Real clock and random providers (P0-6) =====
 // The two gated interfaces whose silent defaults were dangerous now serve
 // real values when declared: a monotonic clock anchored at host creation,
@@ -1613,13 +1607,12 @@ pub fn build_linker(
     engine: &wasmtime::Engine,
     capabilities: Capabilities,
 ) -> anyhow::Result<wasmtime::component::Linker<HostDomState>> {
-    use wasmtime::component::HasSelf;
-
     let mut linker = wasmtime::component::Linker::new(engine);
 
-    // Stubs first (they cover every interface whose capability is declared
-    // in `capabilities` — deny-by-default), then the manual implementations
-    // override them.
+    // The stubs cover every interface `skip_table.rs` does not declare wholly
+    // (the host provides some, the guest owns the rest), and skip every name it does
+    // declare, so nothing is defined twice; only the two fetch interfaces are guarded
+    // by a capability, and the rest register outright.
     crate::stubs::register_all_auto_stubs(&mut linker, &capabilities)?;
     register_core_dom(&mut linker)?;
     let clock_start = std::time::Instant::now();
@@ -1628,10 +1621,7 @@ pub fn build_linker(
         .as_secs_f64()
         * 1000.0;
     register_real_clock_random(&mut linker, &capabilities, clock_start, clock_origin_ms)?;
-    crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-        HostDomState,
-        HasSelf<HostDomState>,
-    >(&mut linker, |state| state)?;
+    register_lifecycle(&mut linker)?;
 
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
@@ -1750,11 +1740,7 @@ mod tests {
         let component = wasmtime::component::Component::new(&engine, wasm.as_ref()).unwrap();
 
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)
-        .unwrap();
+        register_lifecycle(&mut linker).unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
@@ -1774,134 +1760,115 @@ mod tests {
     }
 }
 
-/// Register the core DOM operations the fixture component actually calls.
+/// Register the core DOM operations of seven of the interfaces the fixture imports.
+/// It calls nine of their fourteen functions and leaves the rest to the script
+/// door's tests.
 ///
-/// These override the generated stubs (registration order matters: stubs
-/// first, real handlers second — wasmtime uses the last registration for a
-/// name).
+/// The stub generator must not emit these names (`skip_table.rs`): wasmtime
+/// refuses a second definition of one import, so nothing here overrides a
+/// stub. Each function is declared once in the `world_functions!` blocks
+/// below; this only puts the wasm door in place.
 fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> anyhow::Result<()> {
-    // document@0.2.0
-    let mut document = linker.instance("tairitsu-browser:full/document@0.2.0")?;
-    document.func_wrap(
-        "create-element",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (local_name, _options): (String, Option<String>)|
-         -> Result<(u64,), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] document.create-element({local_name})"));
-            let h = caller.data_mut().dom.create_element(&local_name);
-            Ok((h,))
-        },
-    )?;
-    document.func_wrap(
-        "create-text-node",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (data,): (String,)|
-         -> Result<(u64,), wasmtime::Error> {
-            crate::host::host_trace(&format!(
-                "[call] document.create-text-node(len={})",
-                data.len()
-            ));
-            let h = caller.data_mut().dom.create_text_node(&data);
-            Ok((h,))
-        },
-    )?;
-    document.func_wrap(
-        "get-body",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (): ()|
-         -> Result<(Option<u64>,), wasmtime::Error> {
-            crate::host::host_trace("[call] document.get-body");
-            Ok((caller.data_mut().dom.body,))
-        },
-    )?;
-    drop(document);
+    register_document(linker)?;
+    register_node(linker)?;
+    register_element(linker)?;
+    register_parent_node(linker)?;
+    register_event_target(linker)?;
+    register_non_element_parent_node(linker)?;
+    register_css_style_declaration(linker)?;
+    Ok(())
+}
 
-    // node@0.2.0
-    let mut node = linker.instance("tairitsu-browser:full/node@0.2.0")?;
-    node.func_wrap(
-        "append-child",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_, child): (u64, u64)|
-         -> Result<(u64,), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] append-child({self_} <- {child})"));
-            Ok((caller
-                .data_mut()
-                .dom
-                .append_child(self_, child)
-                .unwrap_or(child),))
-        },
-    )?;
-    node.func_wrap(
-        "set-text-content",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_, value): (u64, Option<String>)|
-         -> Result<(), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] set-text-content({self_})"));
+// The core DOM operations, one block per interface. Each entry is the one
+// body both doors run; the argument order is the WIT one.
+world_functions! {
+    /// `document@0.2.0`: where a component creates its nodes.
+    "document" => register_document / DOCUMENT_FNS {
+        ("create-element" fn create_element(
+            state: &mut HostDomState, local_name: String, _options: Option<String>,
+        ) -> (u64,) {
+            host_trace(&format!("[call] document.create-element({local_name})"));
+            (state.dom.create_element(&local_name),)
+        })
+        ("create-text-node" fn create_text_node(state: &mut HostDomState, data: String,) -> (u64,) {
+            host_trace(&format!("[call] document.create-text-node(len={})", data.len()));
+            (state.dom.create_text_node(&data),)
+        })
+        ("get-body" fn get_body(state: &mut HostDomState,) -> (Option<u64>,) {
+            host_trace("[call] document.get-body");
+            (state.dom.body,)
+        })
+    }
+}
+
+world_functions! {
+    /// `node@0.2.0`: tree structure and text.
+    "node" => register_node / NODE_FNS {
+        // The appended child comes back as it went in, also when the host
+        // knows neither handle: a guest that builds before it attaches must
+        // not lose the ids it minted.
+        ("append-child" fn append_child(state: &mut HostDomState, self_: u64, child: u64,) -> (u64,) {
+            host_trace(&format!("[call] append-child({self_} <- {child})"));
+            (state.dom.append_child(self_, child).unwrap_or(child),)
+        })
+        ("set-text-content" fn set_text_content(
+            state: &mut HostDomState, self_: u64, value: Option<String>,
+        ) -> () {
+            host_trace(&format!("[call] set-text-content({self_})"));
             if let Some(text) = value {
-                caller.data_mut().dom.set_text_content(self_, &text);
+                state.dom.set_text_content(self_, &text);
             }
-            Ok(())
-        },
-    )?;
-    node.func_wrap(
-        "get-text-content",
-        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_,): (u64,)|
-         -> Result<(Option<String>,), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] get-text-content({self_})"));
-            Ok((caller.data().dom.text_content(self_),))
-        },
-    )?;
-    drop(node);
+        })
+        ("get-text-content" fn get_text_content(
+            state: &mut HostDomState, self_: u64,
+        ) -> (Option<String>,) {
+            host_trace(&format!("[call] get-text-content({self_})"));
+            (state.dom.text_content(self_),)
+        })
+    }
+}
 
-    // element@0.2.0
-    let mut element = linker.instance("tairitsu-browser:full/element@0.2.0")?;
-    element.func_wrap(
-        "set-attribute",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_, name, value): (u64, String, String)|
-         -> Result<(), wasmtime::Error> {
-            crate::host::host_trace(&format!(
-                "[call] element.set-attribute({self_} {name}={value})"
-            ));
-            caller.data_mut().dom.set_attribute(self_, &name, &value);
-            Ok(())
-        },
-    )?;
-    drop(element);
+world_functions! {
+    /// `element@0.2.0`.
+    "element" => register_element / ELEMENT_FNS {
+        ("set-attribute" fn set_attribute(
+            state: &mut HostDomState, self_: u64, name: String, value: String,
+        ) -> () {
+            host_trace(&format!("[call] element.set-attribute({self_} {name}={value})"));
+            state.dom.set_attribute(self_, &name, &value);
+        })
+    }
+}
 
-    // parent-node@0.2.0 — query-selector is this interface's function the
-    // fixture imports (append-child lives on `node`, the id lookup on
-    // `non-element-parent-node`).
-    let mut parent = linker.instance("tairitsu-browser:full/parent-node@0.2.0")?;
-    parent.func_wrap(
-        "query-selector",
-        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_self, selector): (u64, String)|
-         -> Result<(Option<u64>,), wasmtime::Error> {
-            crate::host::host_trace(&format!("[call] query-selector({selector:?})"));
+world_functions! {
+    /// `parent-node@0.2.0`: the selector lookup. The fixture imports it and never
+    /// calls it; the script door's parity test and its absent-result test reach for it.
+    "parent-node" => register_parent_node / PARENT_NODE_FNS {
+        ("query-selector" fn query_selector(
+            state: &mut HostDomState, _self: u64, selector: String,
+        ) -> (Option<u64>,) {
+            host_trace(&format!("[call] query-selector({selector:?})"));
+            // The two forms a caller uses: an id and a tag name.
             let found = if let Some(id) = selector.strip_prefix('#') {
-                caller.data().dom.find_by_id(id)
+                state.dom.find_by_id(id)
             } else {
-                caller.data().dom.find_by_tag(&selector)
+                state.dom.find_by_tag(&selector)
             };
-            Ok((found,))
-        },
-    )?;
-    drop(parent);
+            (found,)
+        })
+    }
+}
 
-    // event-target@0.2.0 — registration functions succeed with a fake
-    // listener id that never fires: correct semantics for a static render.
-    let mut event_target = linker.instance("tairitsu-browser:full/event-target@0.2.0")?;
-    event_target.func_wrap(
-        "add-event-listener",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (target, event_type, use_capture): (u64, String, bool)|
-         -> Result<(Result<u64, String>,), wasmtime::Error> {
+world_functions! {
+    /// `event-target@0.2.0`. Listener registration feeds the event pump;
+    /// `prevent-default` has nothing to prevent until default actions exist.
+    "event-target" => register_event_target / EVENT_TARGET_FNS {
+        ("add-event-listener" fn add_event_listener(
+            state: &mut HostDomState, target: u64, event_type: String, use_capture: bool,
+        ) -> (Result<u64, String>,) {
             host_trace(&format!(
                 "[call] event-target.add-event-listener({event_type} on {target})"
             ));
-            let state = caller.data_mut();
             let id = state.next_listener_id;
             state.next_listener_id += 1;
             state.listeners.insert(
@@ -1913,74 +1880,87 @@ fn register_core_dom(linker: &mut wasmtime::component::Linker<HostDomState>) -> 
                     capture: use_capture,
                 },
             );
-            Ok((Ok(id),))
-        },
-    )?;
-    event_target.func_wrap(
-        "remove-event-listener",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_target, listener): (u64, u64)|
-         -> Result<(Result<(), String>,), wasmtime::Error> {
-            caller.data_mut().listeners.remove(&listener);
-            Ok((Ok(()),))
-        },
-    )?;
-    event_target.func_wrap(
-        "prevent-default",
-        |_caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_event,): (u64,)|
-         -> Result<(), wasmtime::Error> { Ok(()) },
-    )?;
-    event_target.func_wrap(
-        "stop-propagation",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_event,): (u64,)|
-         -> Result<(), wasmtime::Error> {
+            (Ok(id),)
+        })
+        ("remove-event-listener" fn remove_event_listener(
+            state: &mut HostDomState, _target: u64, listener: u64,
+        ) -> (Result<(), String>,) {
+            state.listeners.remove(&listener);
+            (Ok(()),)
+        })
+        ("prevent-default" fn prevent_default(state: &mut HostDomState, _event: u64,) -> () {})
+        ("stop-propagation" fn stop_propagation(state: &mut HostDomState, _event: u64,) -> () {
             // The host mints no per-event handles yet, so the WIT
-            // `event: u64` argument is accepted and ignored: the call
-            // cancels the propagation currently being dispatched, which is
-            // the one the caller is running inside.
-            if let Some(propagation) = caller.data().dispatching_propagation {
-                caller.data_mut().stop_propagation(propagation);
+            // `event` argument is accepted and ignored: the call cancels
+            // the propagation currently being dispatched, which is the
+            // one the caller is running inside.
+            if let Some(propagation) = state.dispatching_propagation {
+                state.stop_propagation(propagation);
             }
-            Ok(())
-        },
-    )?;
-    drop(event_target);
+        })
+    }
+}
 
-    // non-element-parent-node@0.2.0 — the fixture's #app lookup goes
-    // through here (getElementById is a method on the document; its handle
-    // arrives as `self`, which the global host tree does not need).
-    let mut nepn = linker.instance("tairitsu-browser:full/non-element-parent-node@0.2.0")?;
-    nepn.func_wrap(
-        "get-element-by-id",
-        |caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (_self, element_id): (u64, String)|
-         -> Result<(Option<u64>,), wasmtime::Error> {
-            Ok((caller.data().dom.find_by_id(&element_id),))
-        },
-    )?;
-    drop(nepn);
+world_functions! {
+    /// `non-element-parent-node@0.2.0`: the id lookup. The document arrives
+    /// as `self`, which the host tree does not need.
+    "non-element-parent-node" => register_non_element_parent_node / NON_ELEMENT_PARENT_NODE_FNS {
+        ("get-element-by-id" fn get_element_by_id(
+            state: &mut HostDomState, _self: u64, element_id: String,
+        ) -> (Option<u64>,) {
+            (state.dom.find_by_id(&element_id),)
+        })
+    }
+}
 
-    // css-style-declaration@0.2.0 — the declaration handle doubles as the
-    // element handle (tairitsu-ssr's contract); set-property edits the
-    // element's inline style attribute.
-    let mut css = linker.instance("tairitsu-browser:full/css-style-declaration@0.2.0")?;
-    css.func_wrap(
-        "set-property",
-        |mut caller: wasmtime::StoreContextMut<'_, HostDomState>,
-         (self_, property, value, _priority): (u64, String, String, Option<String>)|
-         -> Result<(), wasmtime::Error> {
-            caller
-                .data_mut()
-                .dom
-                .set_style_property(self_, &property, &value);
-            Ok(())
-        },
-    )?;
-    drop(css);
+world_functions! {
+    /// `css-style-declaration@0.2.0`. The declaration handle doubles as the
+    /// element handle (tairitsu-ssr's contract); `set-property` edits the
+    /// element's inline style attribute.
+    "css-style-declaration" => register_css_style_declaration / CSS_STYLE_DECLARATION_FNS {
+        ("set-property" fn set_property(
+            state: &mut HostDomState, self_: u64, property: String, value: String,
+            _priority: Option<String>,
+        ) -> () {
+            state.dom.set_style_property(self_, &property, &value);
+        })
+    }
+}
 
-    Ok(())
+world_functions! {
+    /// `lifecycle@0.2.0`. `start` moves the host machine to `Running`, so the pumps
+    /// begin honouring work. A component calls it from its own start function. The
+    /// fixture exports `lifecycle.start` and never calls the `start` it stands for, so
+    /// `aris_app` moves the machine itself after the guest's export returns, unless
+    /// the component already has; a script component calls this one from its `onStart`.
+    "lifecycle" => register_lifecycle / LIFECYCLE_FNS {
+        ("start" fn lifecycle_start(state: &mut HostDomState,) -> (Result<(), String>,) {
+            (state.transition(LifecycleState::Running),)
+        })
+    }
+}
+
+/// Every function the `world_functions!` blocks declare, by interface.
+static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
+    LIFECYCLE_FNS,
+    DOCUMENT_FNS,
+    NODE_FNS,
+    ELEMENT_FNS,
+    PARENT_NODE_FNS,
+    EVENT_TARGET_FNS,
+    NON_ELEMENT_PARENT_NODE_FNS,
+    CSS_STYLE_DECLARATION_FNS,
+];
+
+/// Every host function the world declares for real, grouped by interface
+/// (`lifecycle` first). No door reads the order.
+pub fn world_table() -> impl Iterator<Item = &'static crate::world::WorldFn> {
+    WORLD_TABLE.iter().copied().flatten()
+}
+
+/// The declared function `interface`.`name`, if the host implements it.
+pub fn world_function(interface: &str, name: &str) -> Option<&'static crate::world::WorldFn> {
+    world_table().find(|function| function.interface == interface && function.name == name)
 }
 
 #[cfg(test)]
@@ -1998,11 +1978,7 @@ mod run_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only()).unwrap();
         register_core_dom(&mut linker).unwrap();
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)
-        .unwrap();
+        register_lifecycle(&mut linker).unwrap();
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only()).unwrap();
@@ -2159,10 +2135,7 @@ mod pixel_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2389,10 +2362,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2481,10 +2451,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2556,10 +2523,7 @@ mod p4_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -2658,10 +2622,7 @@ mod async_flag_tests {
         let mut linker = wasmtime::component::Linker::<HostDomState>::new(&engine);
         crate::stubs::register_all_auto_stubs(&mut linker, &Capabilities::core_only())?;
         register_core_dom(&mut linker)?;
-        crate::bindings::tairitsu_browser::full::lifecycle::add_to_linker::<
-            HostDomState,
-            wasmtime::component::HasSelf<HostDomState>,
-        >(&mut linker, |state| state)?;
+        register_lifecycle(&mut linker)?;
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
 
         let host = HostDomState::new(1280, 800, Capabilities::core_only())?;
@@ -3043,6 +3004,33 @@ mod p7_wiring_tests {
   ))
 )
 "#;
+
+    /// The other end of the same probe, for the one registration the stubs do
+    /// not provide: `build_linker` must register `lifecycle`, and a component
+    /// that imports it instantiates. The fixture cannot show this: it exports
+    /// `lifecycle.start` and imports no `lifecycle`.
+    const LIFECYCLE_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/lifecycle@0.2.0" (instance $i
+    (export "start" (func (result (result (error string)))))
+  ))
+)
+"#;
+
+    #[test]
+    fn a_component_importing_lifecycle_instantiates() -> Result<(), Box<dyn std::error::Error>> {
+        let m = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let linker = build_linker(&engine, m.required_capabilities())?;
+        let component =
+            wasmtime::component::Component::new(&engine, LIFECYCLE_IMPORTING_COMPONENT)?;
+        linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("lifecycle must be registered: {e}"))?;
+        Ok(())
+    }
 
     #[test]
     fn deny_by_default_rejects_a_crypto_importing_component()
@@ -5337,29 +5325,9 @@ mod capability_inventory_tests {
     /// The WIT source the generator reads.
     const WIT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/wit/browser-full.wit"));
 
-    /// Interfaces hand-registered (real providers or bindgen-trait hosts) —
-    /// mirrored from build.rs's `manual_interfaces` (the generator skips
-    /// them; drift between the two lists reds the count asserts below).
-    const MANUAL: [&str; 18] = [
-        "lifecycle",
-        "web-socket-callbacks",
-        "timer-callbacks",
-        "animation-callbacks",
-        "resize-observer-callbacks",
-        "mutation-observer-callbacks",
-        "media-query-list-callbacks",
-        "scroll-callbacks",
-        "window-resize-callbacks",
-        "video-frame-callbacks",
-        "event-callbacks",
-        "promise-callbacks",
-        "geolocation-callbacks",
-        "idb-callbacks",
-        "file-reader-callbacks",
-        "performance",
-        "crypto",
-        "storage",
-    ];
+    /// Interfaces the generator leaves alone, read from the one list it reads:
+    /// a name added there lands here without a second copy to keep in step.
+    const MANUAL: &[&str] = crate::skip_table::MANUAL_INTERFACES;
 
     /// Interfaces whose generated registration is capability-gated (registered
     /// only when declared, bodies fail closed).
@@ -5403,9 +5371,9 @@ mod capability_inventory_tests {
         let (manual, gated, scaffold) = classified();
         let total = wit_interfaces().len();
         assert_eq!(total, 576, "the WIT interface count is pinned");
-        assert_eq!(manual.len(), 18, "manual-registered interfaces");
+        assert_eq!(manual.len(), 19, "interfaces the generator leaves alone");
         assert_eq!(gated.len(), 2, "capability-gated fail-closed interfaces");
-        assert_eq!(scaffold.len(), 556, "scaffold-default interfaces");
+        assert_eq!(scaffold.len(), 555, "scaffold-default interfaces");
         assert_eq!(manual.len() + gated.len() + scaffold.len(), total);
         for name in &gated {
             assert!(

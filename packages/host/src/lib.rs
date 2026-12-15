@@ -24,6 +24,12 @@ pub mod bindings {
 
 pub mod limits;
 pub mod manifest;
+pub mod world;
+
+/// What the stub generator must not emit. A module only under test; `build.rs`
+/// includes the same file at build time.
+#[cfg(test)]
+mod skip_table;
 pub use host::{
     Capabilities, HostDomState, host_dom, host_dom_mut, load_component, start_app_from_manifest,
 };
@@ -35,6 +41,7 @@ pub use limits::Limits;
 /// re-export rather than declaring a `wasmtime` of your own, so the types
 /// are the same ones.
 pub use wasmtime;
+pub use world::{HostVal, WorldFn};
 
 #[cfg(test)]
 mod limits_tests;

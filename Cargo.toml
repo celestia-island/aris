@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 
-# Engine workspace: the rendering engine, its optional script bridge and the
-# WASM component loader. The gateway-box firmware (aris-core supervisor + kei
+# Engine workspace: the rendering engine, its optional script bridge, the WASM
+# component loader, the native component host, the script door and the app CLI.
+# The gateway-box firmware (aris-core supervisor + kei
 # Linux-ABI compat layer) lives in a second, independent workspace under
 # firmware/ — see firmware/Cargo.toml for why the two are separated.
 default-members = ["packages/render"]
@@ -12,6 +13,7 @@ members = [
     "packages/js",
     "packages/wasm",
     "packages/host",
+    "packages/script",
     "packages/cli",
 ]
 
