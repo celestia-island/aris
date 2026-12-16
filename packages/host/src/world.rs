@@ -379,12 +379,11 @@ mod tests {
     #[test]
     fn the_capability_table_is_the_one_both_doors_read() {
         use crate::skip_table::CAPABILITY_OF;
-        // The rows are pinned by name, not only walked: a walk over the table
-        // cannot notice a row that was deleted, and every one of these is a
-        // door that would otherwise open under the empty set
+        // The rows are pinned as pairs, not only walked: a walk over the table
+        // cannot notice a row that was deleted, nor one rewritten to name
+        // another capability, because it declares whatever the row says. Every
+        // one of these is a door that would otherwise open under the empty set
         // (MUT:capability-table-row-dropped).
-        // Pinned as pairs: the walk below declares whatever capability a row
-        // names, so a row rewritten to name another one would still pass it.
         let mut rows: Vec<(&str, &str)> = CAPABILITY_OF.to_vec();
         rows.sort_unstable();
         assert_eq!(
@@ -419,26 +418,30 @@ mod tests {
                 declared.serves(interface),
                 "{interface} must be served once declared"
             );
-            // And by that capability alone: declaring any other one leaves the
-            // row withheld, so an arm widened with an `||` is caught here
-            // (MUT:serves-arm-widened).
-            for other in ["fetch", "clock", "random", "storage"] {
-                if other == *capability {
-                    continue;
-                }
-                let mut wrong = Capabilities::core_only();
-                match other {
-                    "fetch" => wrong.fetch = true,
-                    "clock" => wrong.clock = true,
-                    "random" => wrong.random = true,
-                    "storage" => wrong.storage = true,
-                    _ => unreachable!(),
-                }
-                assert!(
-                    !wrong.serves(interface),
-                    "{interface} must stay withheld under {other} alone"
-                );
+            // And by that capability alone: declaring every other flag this
+            // type has, with the row's own left off, leaves the row withheld —
+            // so an arm widened with an `||` is caught here however it is
+            // widened (MUT:serves-arm-widened).
+            let mut all_but_this = Capabilities {
+                fetch: true,
+                clock: true,
+                random: true,
+                stdio: true,
+                env: true,
+                storage: true,
+                preopen: true,
+            };
+            match *capability {
+                "fetch" => all_but_this.fetch = false,
+                "clock" => all_but_this.clock = false,
+                "random" => all_but_this.random = false,
+                "storage" => all_but_this.storage = false,
+                _ => unreachable!(),
             }
+            assert!(
+                !all_but_this.serves(interface),
+                "{interface} must stay withheld when only its own capability is missing"
+            );
         }
         // An interface the table does not name needs no capability.
         assert!(Capabilities::core_only().serves("document"));

@@ -350,11 +350,13 @@ pub struct KeyboardEventData {
 /// fails instantiation with "matching implementation was not found" —
 /// naming the interface, aligned with tairitsu's capability semantics.
 ///
-/// Deny-by-default in the gated slice: the four interfaces in the
-/// generator's map (the fetch pair, `performance` for clock, `crypto` for
-/// random) carry the guard, so a component importing one fails
-/// instantiation naming the interface. Scope note (slice 2): only those
-/// four are gated — the other ~557 stub interfaces (including
+/// Deny-by-default in the gated slice: `skip_table::CAPABILITY_OF` names six
+/// interfaces, of which the generator emits the fetch pair (its guard is
+/// generated) and the other four are registered by hand here
+/// (`performance` for clock, `crypto` for random, the storage pair for
+/// storage). A component importing any of them fails instantiation naming
+/// the interface when the capability is undeclared. Scope note (slice 2):
+/// only those six are gated — the other ~555 stub interfaces (including
 /// request/response/headers and web-socket) remain un-gated until their
 /// capabilities are wired; the empty set therefore does NOT yet mean
 /// "core DOM only". Note also: gating withholds the LINKER surface; a
@@ -384,8 +386,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// No optional capability declared. Only the four gated interfaces are
-    /// withheld — the ~557 other stub interfaces remain registered (call
+    /// No optional capability declared. The six gated interfaces are
+    /// withheld — the ~555 other stub interfaces remain registered (call
     /// results are defaults; only `result<>` stubs error). See the type
     /// doc for why the empty set is not yet "core DOM only".
     pub fn core_only() -> Self {
@@ -3111,6 +3113,15 @@ mod p7_wiring_tests {
 )
 "#;
 
+    /// The clock provider's import: `now` is the one function the
+    /// `performance` interface needs for the positive arm below.
+    const PERFORMANCE_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/performance@0.2.0" (instance $i
+    (export "now" (func (result float64)))
+  ))
+)
+"#;
     /// The other end of the same probe, for the one registration the stubs do
     /// not provide: `build_linker` must register `lifecycle`, and a component
     /// that imports it instantiates. The fixture cannot show this: it exports
@@ -3314,6 +3325,39 @@ mod p7_wiring_tests {
         let linker = build_linker(&engine, caps)?;
         let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
         // The positive arm: with random declared, instantiation succeeds.
+        linker.instantiate_pre(&component)?;
+        Ok(())
+    }
+
+    /// The clock's positive arm, the one the round-5 closing lane found
+    /// missing: declaring `clock` admits a component importing `performance`.
+    /// Without it the wasm gate could be wired to the wrong flag and every
+    /// test would still pass, because the deny-by-default probes only run
+    /// under the empty set, where both flags are false.
+    #[test]
+    fn a_clock_capability_manifest_admits_the_performance_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let denied = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let component =
+            wasmtime::component::Component::new(&engine, PERFORMANCE_IMPORTING_COMPONENT)?;
+        let denied_linker = build_linker(&engine, denied.required_capabilities())?;
+        let err = denied_linker
+            .instantiate_pre(&component)
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("a performance importer must be refused under the empty set")?;
+        assert!(
+            err.contains("performance"),
+            "the refusal must name the interface: {err}"
+        );
+        let declared = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"clock\"]\n",
+        )?;
+        assert!(declared.required_capabilities().clock);
+        let linker = build_linker(&engine, declared.required_capabilities())?;
         linker.instantiate_pre(&component)?;
         Ok(())
     }
@@ -4947,22 +4991,44 @@ mod real_storage_tests {
     /// operations refuses a foreign handle on the wasm door as well as on the
     /// script door, so deleting the wasm closures' guards, which no guest in
     /// this tree exercises, cannot pass in silence (MUT:wasm-storage-guard-dropped).
+    /// The generator reads its capability list from the one table, and does
+    /// not keep a copy: a hand-written list would let the two doors drift
+    /// apart again, which is the thing this slice exists to prevent
+    /// (MUT:capability-table-row-dropped).
+    #[test]
+    fn the_generator_reads_the_capability_table_instead_of_a_copy() {
+        let build = include_str!("../build.rs");
+        assert!(
+            build.contains("CAPABILITY_OF.iter().copied().collect()"),
+            "build.rs must build its map from CAPABILITY_OF"
+        );
+        // And it must not name a gated interface itself: a literal list
+        // is the second copy this slice removed.
+        for interface in ["fetch-later-result", "fetch-event"] {
+            assert!(
+                !build.contains(interface),
+                "{interface} must be named by the table, not by build.rs"
+            );
+        }
+    }
     #[test]
     fn every_storage_operation_guards_its_handle_on_both_doors() {
+        // Counted by the guard LINE, not by the refusal string: a comment that
+        // repeats the message would keep a string count at two while a real
+        // guard was gone (MUT:wasm-storage-guard-dropped). The two doors write
+        // the test the same way, so each must appear six times.
         let source = include_str!("host.rs");
-        for operation in [
-            "get-length",
-            "key",
-            "get-item",
-            "set-item",
-            "remove-item",
-            "clear",
+        for guard in [
+            "if _self != caller.data().storage_handle {",
+            "if self_ != state.storage_handle {",
         ] {
-            let refusal = format!("{operation} (unknown storage handle)");
-            let written = source.matches(&refusal).count();
+            let written = source
+                .lines()
+                .filter(|line| line.trim_start().starts_with(guard))
+                .count();
             assert_eq!(
-                written, 2,
-                "\"{refusal}\" must be written once per door, got {written}",
+                written, 6,
+                "the guard `{guard}` must appear once per storage operation, got {written}",
             );
         }
     }

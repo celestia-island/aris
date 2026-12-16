@@ -233,7 +233,7 @@ fn generate_stubs(
     // (their registration takes the capability set and returns early when
     // undeclared); the other 555 are registered unconditionally. The four
     // other rows of the table are manual interfaces and never reach this
-    // generator. This is NOT a general deny-by-default:
+    // generator, so the empty capability set still admits the 555 outright:
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
         "pub fn register_all_auto_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {\n",

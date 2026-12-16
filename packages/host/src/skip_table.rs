@@ -1,6 +1,6 @@
 // What the stub generator must not emit, from one source: `build.rs` includes this
-// file at build time, and under test it is the crate's `skip_table` module, so the
-// tests compare against the constants the generator really reads.
+// file at build time, and it is also the crate's own `skip_table` module, so the
+// tests, the script door and the generator all read one set of constants.
 //
 // The comments are plain, not doc comments: an included file cannot open with
 // inner docs in the middle of `build.rs`.
