@@ -21,12 +21,26 @@ pub const WORLD_PREFIX: &str = "@celestia-island/tairitsu-world/";
 
 /// Resolves `@celestia-island/tairitsu-world/<interface>` to the functions the host
 /// declares for that interface, one module per specifier.
-#[derive(Default)]
+///
+/// The capability check lives here, at resolution, because that is where the
+/// wasm door checks it too: a guest that does not declare `storage` never
+/// gets the instance registered and fails instantiation. Here it never gets
+/// a module, so nothing downstream can call the interface — the failure lands
+/// before the guest's own code runs, not on the first call.
 pub(crate) struct WorldLoader {
     modules: RefCell<HashMap<String, Module>>,
+    capabilities: aris_host::Capabilities,
 }
 
 impl WorldLoader {
+    /// A loader over the capabilities `state` was built with.
+    pub(crate) fn new(capabilities: aris_host::Capabilities) -> Self {
+        Self {
+            modules: RefCell::new(HashMap::new()),
+            capabilities,
+        }
+    }
+
     fn load(&self, request: &ModuleRequest, context: &RefCell<&mut Context>) -> JsResult<Module> {
         let specifier = request.specifier().to_std_string_escaped();
         if let Some(module) = self.modules.borrow().get(&specifier) {
@@ -37,6 +51,18 @@ impl WorldLoader {
                 "only `{WORLD_PREFIX}<interface>` imports resolve here, not `{specifier}`"
             ))
         })?;
+        // The capability gate, at resolution: an interface the host does not
+        // serve never becomes a module. The guest cannot call what it cannot
+        // import, so an undeclared capability is a load error naming the
+        // interface — the script door's answer to the wasm door's unknown
+        // import at instantiation.
+        if !self.capabilities.serves(interface) {
+            return Err(JsNativeError::typ()
+                .with_message(format!(
+                    "this host serves no `{interface}` interface: the app declares no capability for it"
+                ))
+                .into());
+        }
         let exports: Vec<(JsString, NativeFunction)> = world_table()
             .filter(|function| function.interface == interface)
             .map(|function| {

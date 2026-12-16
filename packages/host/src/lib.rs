@@ -26,10 +26,13 @@ pub mod limits;
 pub mod manifest;
 pub mod world;
 
-/// What the stub generator must not emit. A module only under test; `build.rs`
-/// includes the same file at build time.
-#[cfg(test)]
-mod skip_table;
+/// What the stub generator must not emit, and which capability each gated
+/// interface needs. `build.rs` includes the same file at build time, and the
+/// generated stubs guard the rows the generator emits, which are the rows
+/// that are not manual interfaces; the library reads the same table at
+/// resolution (`Capabilities::serves`) for every row, so both doors consult
+/// one list and each applies it where it registers.
+pub mod skip_table;
 pub use host::{
     Capabilities, HostDomState, host_dom, host_dom_mut, load_component, start_app_from_manifest,
 };

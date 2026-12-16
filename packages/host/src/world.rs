@@ -9,9 +9,12 @@
 //! from the typed closure wasmtime binds, the script door calls it through the
 //! value codec. One body, one trace line, one argument order.
 //!
-//! Every declared function is on both doors. The rest of the world is either
-//! hand-registered on the wasm door only (`register_real_clock_random`, the storage
-//! area) or a generated stub (`stubs.rs`), and absent from the table.
+//! Every declared function is on both doors, save those declared with the
+//! `script` arm: those are on the script door alone, and the wasm door keeps
+//! its hand-written closures for them (the storage area today). The rest of the
+//! world is either hand-registered on the wasm door only
+//! (`register_real_clock_random`: the clock and the random provider) or a
+//! generated stub (`stubs.rs`), and absent from the table.
 
 use crate::host::HostDomState;
 
@@ -142,6 +145,36 @@ impl IntoHostVal for (Result<(), String>,) {
     }
 }
 
+/// A WIT `u32`: the same `bigint` a `u64` is, refused when it does not fit.
+impl FromHostVal for u32 {
+    fn from_host_val(value: &HostVal) -> Result<Self, String> {
+        match value {
+            HostVal::U64(number) => {
+                u32::try_from(*number).map_err(|_| format!("a u32, got {number}"))
+            }
+            other => Err(mismatch("a u32", other)),
+        }
+    }
+}
+
+impl IntoHostVal for (u32,) {
+    fn into_host_val(self) -> Result<HostVal, String> {
+        Ok(HostVal::U64(u64::from(self.0)))
+    }
+}
+
+impl IntoHostVal for (Result<u32, String>,) {
+    fn into_host_val(self) -> Result<HostVal, String> {
+        self.0.map(|number| HostVal::U64(u64::from(number)))
+    }
+}
+
+impl IntoHostVal for (Result<Option<String>, String>,) {
+    fn into_host_val(self) -> Result<HostVal, String> {
+        self.0.map(HostVal::OptStr)
+    }
+}
+
 /// One declared host function, as the script door sees it.
 pub struct WorldFn {
     /// The WIT interface, in kebab case (`"document"`).
@@ -195,6 +228,22 @@ macro_rules! world_functions {
             $( $crate::world::world_functions!(@wasm instance, $item); )*
             Ok(())
         }
+        $(#[$meta])*
+        pub(crate) static $entries: &[$crate::world::WorldFn] = &[
+            $( $crate::world::world_functions!(@door $interface, $item), )*
+        ];
+    };
+    // The script door alone: the `fn` of each entry and the table, and no
+    // wasm registration. For an interface whose WIT shape the wasm arm cannot
+    // express (a bare `u32` where the script door answers `Err` on a bad
+    // handle), the wasm door keeps its hand-written closures and this arm
+    // keeps the body shared with the script door.
+    (
+        $(#[$meta:meta])*
+        script $interface:literal => $entries:ident {
+        $( $item:tt )*
+    }) => {
+        $( $crate::world::world_functions!(@body $item); )*
         $(#[$meta])*
         pub(crate) static $entries: &[$crate::world::WorldFn] = &[
             $( $crate::world::world_functions!(@door $interface, $item), )*
@@ -287,6 +336,157 @@ mod tests {
 
     use crate::skip_table::{MANUAL_FUNCTIONS, MANUAL_INTERFACES};
 
+    /// A WIT `u32` crosses as the `bigint` a `u64` does, and is
+    /// refused by name when it does not fit.
+    #[test]
+    fn a_u32_crosses_as_a_bigint_and_refuses_what_does_not_fit() {
+        assert_eq!(u32::from_host_val(&HostVal::U64(7)).unwrap(), 7);
+        assert!(u32::from_host_val(&HostVal::U64(u64::from(u32::MAX) + 1)).is_err());
+        assert!(u32::from_host_val(&HostVal::Str("7".into())).is_err());
+        assert_eq!(
+            <(u32,) as IntoHostVal>::into_host_val((u32::MAX,)).unwrap(),
+            HostVal::U64(u64::from(u32::MAX))
+        );
+    }
+
+    /// The two result shapes storage answers with: a WIT-level error comes back
+    /// as `Err`, a present option as its value, an absent one as `undefined`.
+    #[test]
+    fn the_storage_result_shapes_cross() {
+        assert_eq!(
+            <(Result<u32, String>,) as IntoHostVal>::into_host_val((Ok(3),)).unwrap(),
+            HostVal::U64(3)
+        );
+        assert!(
+            <(Result<u32, String>,) as IntoHostVal>::into_host_val((Err("no".into()),)).is_err()
+        );
+        assert_eq!(
+            <(Result<Option<String>, String>,) as IntoHostVal>::into_host_val((Ok(None),)).unwrap(),
+            HostVal::OptStr(None)
+        );
+        assert_eq!(
+            <(Result<Option<String>, String>,) as IntoHostVal>::into_host_val((Ok(Some(
+                "v".into()
+            )),))
+            .unwrap(),
+            HostVal::OptStr(Some("v".into()))
+        );
+    }
+
+    /// The one table both doors read: every gated interface names a capability
+    /// the host knows, `serves` answers by it, and the storage pair shares
+    /// one flag.
+    #[test]
+    fn the_capability_table_is_the_one_both_doors_read() {
+        use crate::skip_table::CAPABILITY_OF;
+        // The rows are pinned as pairs, not only walked: a walk over the table
+        // cannot notice a row that was deleted, nor one rewritten to name
+        // another capability, because it declares whatever the row says. Every
+        // one of these is a door that would otherwise open under the empty set
+        // (MUT:capability-table-row-dropped).
+        let mut rows: Vec<(&str, &str)> = CAPABILITY_OF.to_vec();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [
+                ("crypto", "random"),
+                ("fetch-event", "fetch"),
+                ("fetch-later-result", "fetch"),
+                ("performance", "clock"),
+                ("storage", "storage"),
+                ("window-local-storage", "storage"),
+            ]
+        );
+        for (interface, capability) in CAPABILITY_OF {
+            assert!(matches!(
+                *capability,
+                "fetch" | "clock" | "random" | "storage"
+            ));
+            let mut declared = Capabilities::core_only();
+            assert!(
+                !declared.serves(interface),
+                "{interface} must be withheld under the empty set"
+            );
+            match *capability {
+                "fetch" => declared.fetch = true,
+                "clock" => declared.clock = true,
+                "random" => declared.random = true,
+                "storage" => declared.storage = true,
+                _ => unreachable!(),
+            }
+            assert!(
+                declared.serves(interface),
+                "{interface} must be served once declared"
+            );
+            // And by that capability alone: declaring every other flag this
+            // type has, with the row's own left off, leaves the row withheld —
+            // so an arm widened with an `||` is caught here however it is
+            // widened (MUT:serves-arm-widened).
+            let mut all_but_this = Capabilities {
+                fetch: true,
+                clock: true,
+                random: true,
+                stdio: true,
+                env: true,
+                storage: true,
+                preopen: true,
+            };
+            match *capability {
+                "fetch" => all_but_this.fetch = false,
+                "clock" => all_but_this.clock = false,
+                "random" => all_but_this.random = false,
+                "storage" => all_but_this.storage = false,
+                _ => unreachable!(),
+            }
+            assert!(
+                !all_but_this.serves(interface),
+                "{interface} must stay withheld when only its own capability is missing"
+            );
+        }
+        // An interface the table does not name needs no capability.
+        assert!(Capabilities::core_only().serves("document"));
+        // And every gated one is withheld by name under the empty set: the
+        // closure a deleted row would open.
+        for interface in [
+            "fetch-event",
+            "fetch-later-result",
+            "storage",
+            "window-local-storage",
+            "performance",
+            "crypto",
+        ] {
+            assert!(
+                !Capabilities::core_only().serves(interface),
+                "{interface} must be withheld under the empty set"
+            );
+        }
+        // Every interface on the script door is either one of the eight core
+        // interfaces or a row of the table. A gated interface added to the
+        // door without a row would resolve under the empty set, and the
+        // loader calls it without asking `serves` again
+        // (MUT:capability-table-row-dropped).
+        let core = [
+            "lifecycle",
+            "document",
+            "node",
+            "element",
+            "parent-node",
+            "event-target",
+            "non-element-parent-node",
+            "css-style-declaration",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for function in world_table() {
+            seen.insert(function.interface);
+        }
+        for interface in seen {
+            assert!(
+                core.contains(&interface)
+                    || CAPABILITY_OF.iter().any(|(name, _)| *name == interface),
+                "{interface} is on the script door but is neither core nor gated",
+            );
+        }
+    }
     /// The names must be unique on that side: a name listed twice still passes a
     /// set comparison, yet wasmtime refuses the second registration.
     fn assert_unique(names: &[(String, String)], side: &str) {

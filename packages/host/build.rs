@@ -49,19 +49,22 @@ fn main() {
     // their registration carries a guard and returns early when the host
     // does not declare the capability. Everything NOT listed is registered
     // unconditionally. Of the 576 interfaces in browser-full.wit, 19 are in
-    // MANUAL_INTERFACES and the generator emits the other 557: these gated
-    // ones behind a guard, and 555 outright. Keyed by the WIT interface name.
+    // MANUAL_INTERFACES and the generator emits the other 557: the two it
+    // gates behind a guard, and 555 outright. The table in `src/skip_table.rs`
+    // names six interfaces; the four that are manual interfaces never reach
+    // this generator, and the script door gates them where it resolves them.
     // Only interfaces the generator's input (browser-full.wit) actually
     // declares — fetch-api/async-fetch live in wit/fetch.wit which this
     // parser does not read, and fetch-later/fetch-callbacks exist in no
     // vendored WIT file.
     // P0-6: performance/crypto moved to manual_interfaces (they are REAL
     // providers now, hand-registered in register_real_clock_random), so
-    // only the fetch pair remains gated here.
+    // only the fetch pair remains gated here — and the list is the shared
+    // one in `src/skip_table.rs`, which the script door reads too, so the
+    // two doors cannot disagree about which interface needs which
+    // capability.
     let capability_of: std::collections::HashMap<&'static str, &'static str> =
-        [("fetch-later-result", "fetch"), ("fetch-event", "fetch")]
-            .into_iter()
-            .collect();
+        CAPABILITY_OF.iter().copied().collect();
     let interfaces = parse_wit_interfaces(&wit_content, &manual_interfaces);
 
     // Generate the stub code
@@ -225,11 +228,12 @@ fn generate_stubs(
         ));
     }
 
-    // Generate the top-level registration function. The 2 fetch-pair interfaces in
-    // `capability_of` are gated (their registration takes the capability
-    // set and returns early when undeclared); the other 555 are registered
-    // unconditionally. This is NOT a general deny-by-default:
-    // request/response/headers and web-socket remain linkable today.
+    // Generate the top-level registration function. Of the 557 interfaces the
+    // generator emits, the two fetch-pair rows of `capability_of` are gated
+    // (their registration takes the capability set and returns early when
+    // undeclared); the other 555 are registered unconditionally. The four
+    // other rows of the table are manual interfaces and never reach this
+    // generator, so the empty capability set still admits the 555 outright:
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
         "pub fn register_all_auto_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {\n",

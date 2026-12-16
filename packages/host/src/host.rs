@@ -350,11 +350,13 @@ pub struct KeyboardEventData {
 /// fails instantiation with "matching implementation was not found" —
 /// naming the interface, aligned with tairitsu's capability semantics.
 ///
-/// Deny-by-default in the gated slice: the four interfaces in the
-/// generator's map (the fetch pair, `performance` for clock, `crypto` for
-/// random) carry the guard, so a component importing one fails
-/// instantiation naming the interface. Scope note (slice 2): only those
-/// four are gated — the other ~557 stub interfaces (including
+/// Deny-by-default in the gated slice: `skip_table::CAPABILITY_OF` names six
+/// interfaces, of which the generator emits the fetch pair (its guard is
+/// generated) and the other four are registered by hand here
+/// (`performance` for clock, `crypto` for random, the storage pair for
+/// storage). A component importing any of them fails instantiation naming
+/// the interface when the capability is undeclared. Scope note (slice 2):
+/// only those six are gated — the other ~555 stub interfaces (including
 /// request/response/headers and web-socket) remain un-gated until their
 /// capabilities are wired; the empty set therefore does NOT yet mean
 /// "core DOM only". Note also: gating withholds the LINKER surface; a
@@ -384,8 +386,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// No optional capability declared. Only the four gated interfaces are
-    /// withheld — the ~557 other stub interfaces remain registered (call
+    /// No optional capability declared. The six gated interfaces are
+    /// withheld — the ~555 other stub interfaces remain registered (call
     /// results are defaults; only `result<>` stubs error). See the type
     /// doc for why the empty set is not yet "core DOM only".
     pub fn core_only() -> Self {
@@ -397,6 +399,29 @@ impl Capabilities {
             stdio: false,
             env: false,
             preopen: false,
+        }
+    }
+
+    /// Whether this set grants `interface`, read from the one table both
+    /// doors use (`skip_table.rs`). An interface absent from the table needs
+    /// no capability; one in it needs the named flag.
+    ///
+    /// The script door asks this at resolution: an import of an interface
+    /// this answers `false` for never becomes a module, the way the wasm
+    /// door never registers the instance and fails instantiation.
+    pub fn serves(&self, interface: &str) -> bool {
+        let Some((_, capability)) = crate::skip_table::CAPABILITY_OF
+            .iter()
+            .find(|(name, _)| *name == interface)
+        else {
+            return true;
+        };
+        match *capability {
+            "fetch" => self.fetch,
+            "clock" => self.clock,
+            "random" => self.random,
+            "storage" => self.storage,
+            _ => false,
         }
     }
 
@@ -1940,6 +1965,87 @@ world_functions! {
     }
 }
 
+/// The sentence the wasm door traps with when a stub interface is reached, with
+/// the interface and function appended so a script guest can tell which call
+/// was refused. The wasm trap does not carry that suffix. This is not a stub
+/// hit and must not be counted as one: a real provider refusing a foreign
+/// handle is a refusal, not an interface left to implement.
+fn browser_only(interface: &str, function: &str) -> String {
+    format!("Browser-only operation not available in aris-host: {interface}#{function}")
+}
+
+world_functions! {
+    /// `storage@0.2.0`. The persistent area the host already serves on the wasm
+    /// door. Every operation dereferences the handle it was minted with: an
+    /// unknown handle fails closed rather than answering from another host's
+    /// area. The script door reaches these only when the app declares the
+    /// `storage` capability — the gate is in the loader, at resolution, so an
+    /// undeclared capability never yields a module to call.
+    script "storage" => STORAGE_FNS {
+        ("get-length" fn storage_get_length(
+            state: &mut HostDomState, self_: u64,
+        ) -> (Result<u32, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "get-length (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().len()),)
+        })
+        ("key" fn storage_key(
+            state: &mut HostDomState, self_: u64, index: u32,
+        ) -> (Result<Option<String>, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "key (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().key(index)),)
+        })
+        ("get-item" fn storage_get_item(
+            state: &mut HostDomState, self_: u64, key: String,
+        ) -> (Result<Option<String>, String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "get-item (unknown storage handle)")),);
+            }
+            (Ok(state.storage.borrow_mut().get_item(&key)),)
+        })
+        ("set-item" fn storage_set_item(
+            state: &mut HostDomState, self_: u64, key: String, value: String,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "set-item (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().set_item(key, value),)
+        })
+        ("remove-item" fn storage_remove_item(
+            state: &mut HostDomState, self_: u64, key: String,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "remove-item (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().remove_item(&key),)
+        })
+        ("clear" fn storage_clear(
+            state: &mut HostDomState, self_: u64,
+        ) -> (Result<(), String>,) {
+            if self_ != state.storage_handle {
+                return (Err(browser_only("storage", "clear (unknown storage handle)")),);
+            }
+            (state.storage.borrow_mut().clear(),)
+        })
+    }
+}
+
+world_functions! {
+    /// `window-local-storage@0.2.0`. The getter hands out the SAME area's
+    /// handle, so a guest reaching `localStorage` through either interface
+    /// writes one map.
+    script "window-local-storage" => WINDOW_LOCAL_STORAGE_FNS {
+        ("get-local-storage" fn window_local_storage_get(
+            state: &mut HostDomState, _self: u64,
+        ) -> (u64,) {
+            (state.window_local_storage_handle,)
+        })
+    }
+}
+
 /// Every function the `world_functions!` blocks declare, by interface.
 static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
     LIFECYCLE_FNS,
@@ -1950,6 +2056,8 @@ static WORLD_TABLE: &[&[crate::world::WorldFn]] = &[
     EVENT_TARGET_FNS,
     NON_ELEMENT_PARENT_NODE_FNS,
     CSS_STYLE_DECLARATION_FNS,
+    STORAGE_FNS,
+    WINDOW_LOCAL_STORAGE_FNS,
 ];
 
 /// Every host function the world declares for real, grouped by interface
@@ -3005,6 +3113,15 @@ mod p7_wiring_tests {
 )
 "#;
 
+    /// The clock provider's import: `now` is the one function the
+    /// `performance` interface needs for the positive arm below.
+    const PERFORMANCE_IMPORTING_COMPONENT: &str = r#"
+(component
+  (import "tairitsu-browser:full/performance@0.2.0" (instance $i
+    (export "now" (func (result float64)))
+  ))
+)
+"#;
     /// The other end of the same probe, for the one registration the stubs do
     /// not provide: `build_linker` must register `lifecycle`, and a component
     /// that imports it instantiates. The fixture cannot show this: it exports
@@ -3208,6 +3325,39 @@ mod p7_wiring_tests {
         let linker = build_linker(&engine, caps)?;
         let component = wasmtime::component::Component::new(&engine, CRYPTO_IMPORTING_COMPONENT)?;
         // The positive arm: with random declared, instantiation succeeds.
+        linker.instantiate_pre(&component)?;
+        Ok(())
+    }
+
+    /// The clock's positive arm, the one the round-5 closing lane found
+    /// missing: declaring `clock` admits a component importing `performance`.
+    /// Without it the wasm gate could be wired to the wrong flag and every
+    /// test would still pass, because the deny-by-default probes only run
+    /// under the empty set, where both flags are false.
+    #[test]
+    fn a_clock_capability_manifest_admits_the_performance_component()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let denied = AppManifest::parse("name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\n")?;
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        let engine = wasmtime::Engine::new(&config)?;
+        let component =
+            wasmtime::component::Component::new(&engine, PERFORMANCE_IMPORTING_COMPONENT)?;
+        let denied_linker = build_linker(&engine, denied.required_capabilities())?;
+        let err = denied_linker
+            .instantiate_pre(&component)
+            .err()
+            .map(|e| e.to_string())
+            .ok_or("a performance importer must be refused under the empty set")?;
+        assert!(
+            err.contains("performance"),
+            "the refusal must name the interface: {err}"
+        );
+        let declared = AppManifest::parse(
+            "name = \"a\"\nversion = \"1\"\nentry = \"a.wasm\"\ncapabilities = [\"clock\"]\n",
+        )?;
+        assert!(declared.required_capabilities().clock);
+        let linker = build_linker(&engine, declared.required_capabilities())?;
         linker.instantiate_pre(&component)?;
         Ok(())
     }
@@ -4836,6 +4986,104 @@ mod real_storage_tests {
         Ok(())
     }
 
+    /// Strip string literals and comments from Rust source, so a count of a
+    /// code shape cannot be satisfied by text inside a comment or a message.
+    /// Only enough of the lexer for that: strings, chars, line and block
+    /// comments.
+    fn strip_comments_and_strings(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut rest = source;
+        while let Some(c) = rest.chars().next() {
+            let after = &rest[c.len_utf8()..];
+            if c == '"' {
+                out.push('S');
+                rest = after;
+                while let Some(c) = rest.chars().next() {
+                    rest = &rest[c.len_utf8()..];
+                    if c == '\u{005C}' {
+                        if let Some(c) = rest.chars().next() {
+                            rest = &rest[c.len_utf8()..];
+                        }
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            } else if rest.starts_with("/*") {
+                rest = &rest[2..];
+                let mut depth = 1;
+                while depth > 0 {
+                    if rest.starts_with("/*") {
+                        depth += 1;
+                        rest = &rest[2..];
+                    } else if rest.starts_with("*/") {
+                        depth -= 1;
+                        rest = &rest[2..];
+                    } else if let Some(c) = rest.chars().next() {
+                        rest = &rest[c.len_utf8()..];
+                    } else {
+                        break;
+                    }
+                }
+                out.push(' ');
+            } else if rest.starts_with("//") {
+                let end = rest.find(char::from(10)).unwrap_or(rest.len());
+                rest = &rest[end..];
+            } else {
+                out.push(c);
+                rest = after;
+            }
+        }
+        out
+    }
+
+    /// The storage handle guard is written twice, once per door, and the two
+    /// are not shared code. This pins the count: every one of the six
+    /// operations refuses a foreign handle on the wasm door as well as on the
+    /// script door, so deleting the wasm closures' guards, which no guest in
+    /// this tree exercises, cannot pass in silence (MUT:wasm-storage-guard-dropped).
+    /// The generator reads its capability list from the one table, and does
+    /// not keep a copy: a hand-written list would let the two doors drift
+    /// apart again, which is the thing this slice exists to prevent
+    /// (MUT:capability-table-row-dropped).
+    #[test]
+    fn the_generator_reads_the_capability_table_instead_of_a_copy() {
+        let build = include_str!("../build.rs");
+        assert!(
+            build.contains("CAPABILITY_OF.iter().copied().collect()"),
+            "build.rs must build its map from CAPABILITY_OF"
+        );
+        // And it must not name a gated interface itself: a literal list
+        // is the second copy this slice removed.
+        for interface in ["fetch-later-result", "fetch-event"] {
+            assert!(
+                !build.contains(interface),
+                "{interface} must be named by the table, not by build.rs"
+            );
+        }
+    }
+    #[test]
+    fn every_storage_operation_guards_its_handle_on_both_doors() {
+        // Counted in code, not in text: the source is stripped of string
+        // literals and comments first, so a guard named from a comment or a
+        // decoy message cannot satisfy the count while a real guard is gone
+        // (MUT:wasm-storage-guard-dropped). Each of the two doors writes its
+        // guard six times, once per storage operation.
+        let source = strip_comments_and_strings(include_str!("host.rs"));
+        for guard in [
+            "if _self != caller.data().storage_handle {",
+            "if self_ != state.storage_handle {",
+        ] {
+            let written = source
+                .lines()
+                .filter(|line| line.trim_start().starts_with(guard))
+                .count();
+            assert_eq!(
+                written, 6,
+                "the guard `{guard}` must appear once per storage operation, got {written}",
+            );
+        }
+    }
+
     /// The positive arm: a manifest declaring `storage` admits a component
     /// that imports the storage interface (mirrors the crypto probe's
     /// `a_random_capability_manifest_admits_the_crypto_component`).
@@ -5330,8 +5578,17 @@ mod capability_inventory_tests {
     const MANUAL: &[&str] = crate::skip_table::MANUAL_INTERFACES;
 
     /// Interfaces whose generated registration is capability-gated (registered
-    /// only when declared, bodies fail closed).
-    const GATED: [&str; 2] = ["fetch-event", "fetch-later-result"];
+    /// only when declared, bodies fail closed): the capability table minus the
+    /// interfaces the host provides itself, which the generator never emits.
+    /// Read from the one table both doors read, so a name added there is gated
+    /// here without a second copy.
+    fn gated() -> Vec<&'static str> {
+        crate::skip_table::CAPABILITY_OF
+            .iter()
+            .map(|(interface, _)| *interface)
+            .filter(|interface| !MANUAL.contains(interface))
+            .collect()
+    }
 
     /// Every `interface` declaration in browser-full.wit.
     fn wit_interfaces() -> Vec<String> {
@@ -5346,19 +5603,20 @@ mod capability_inventory_tests {
 
     fn classified() -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
         let mut manual = BTreeSet::new();
-        let mut gated = BTreeSet::new();
+        let mut gated_set = BTreeSet::new();
         let mut scaffold = BTreeSet::new();
+        let gated = gated();
         for name in wit_interfaces() {
             let n: &str = &name;
             if MANUAL.contains(&n) {
                 manual.insert(name);
-            } else if GATED.contains(&n) {
-                gated.insert(name);
+            } else if gated.contains(&n) {
+                gated_set.insert(name);
             } else {
                 scaffold.insert(name);
             }
         }
-        (manual, gated, scaffold)
+        (manual, gated_set, scaffold)
     }
 
     /// The three-way classification is exhaustive and disjoint: every WIT
@@ -5427,7 +5685,7 @@ mod capability_inventory_tests {
     fn the_fixture_imports_none_of_the_gated_or_provider_interfaces() {
         let fixture_bytes = include_bytes!("../../../tests/fixtures/tairitsu_website.wasm");
         let fixture: &[u8] = fixture_bytes;
-        for iface in GATED {
+        for iface in gated() {
             assert!(
                 !fixture.windows(iface.len()).any(|w| w == iface.as_bytes()),
                 "the fixture unexpectedly references {iface}"

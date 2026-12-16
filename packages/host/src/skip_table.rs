@@ -1,6 +1,6 @@
 // What the stub generator must not emit, from one source: `build.rs` includes this
-// file at build time, and under test it is the crate's `skip_table` module, so the
-// tests compare against the constants the generator really reads.
+// file at build time, and it is also the crate's own `skip_table` module, so the
+// tests, the script door and the generator all read one set of constants.
 //
 // The comments are plain, not doc comments: an included file cannot open with
 // inner docs in the middle of `build.rs`.
@@ -63,4 +63,32 @@ pub const MANUAL_FUNCTIONS: &[(&str, &[&str])] = &[
             "stop-propagation",
         ],
     ),
+];
+
+/// Which capability an interface needs, for the interfaces a guest reaches
+/// only when it declares one.
+///
+/// Two readers. The script door reads it when it resolves an import, so an
+/// undeclared capability fails at resolution the way an unregistered instance
+/// fails instantiation on the wasm door. `build.rs` reads it through
+/// `include!` for the stubs it generates, which is every interface here that
+/// is not in `MANUAL_INTERFACES`: a row for a manual interface gates the
+/// script door alone, because the generator never emits that interface and the
+/// wasm door gates it where it registers it by hand. The rows are pinned as
+/// pairs in `world.rs`, so a deleted or rewritten one reds a test rather
+/// than opening a door.
+pub const CAPABILITY_OF: &[(&str, &str)] = &[
+    // The fetch pair are stubs that fail closed; the capability decides
+    // whether a guest may import them at all.
+    ("fetch-later-result", "fetch"),
+    ("fetch-event", "fetch"),
+    // The persistent area. Both interfaces reach the same map, so both
+    // need the one capability.
+    ("storage", "storage"),
+    ("window-local-storage", "storage"),
+    // The real clock and random providers. The generator never emits them
+    // (they are manual interfaces), so these rows gate the script door alone;
+    // the wasm door gates them where it registers them by hand.
+    ("performance", "clock"),
+    ("crypto", "random"),
 ];
