@@ -4986,6 +4986,56 @@ mod real_storage_tests {
         Ok(())
     }
 
+    /// Strip string literals and comments from Rust source, so a count of a
+    /// code shape cannot be satisfied by text inside a comment or a message.
+    /// Only enough of the lexer for that: strings, chars, line and block
+    /// comments.
+    fn strip_comments_and_strings(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut rest = source;
+        while let Some(c) = rest.chars().next() {
+            let after = &rest[c.len_utf8()..];
+            if c == '"' {
+                out.push('S');
+                rest = after;
+                while let Some(c) = rest.chars().next() {
+                    rest = &rest[c.len_utf8()..];
+                    if c == '\u{005C}' {
+                        if let Some(c) = rest.chars().next() {
+                            rest = &rest[c.len_utf8()..];
+                        }
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            } else if rest.starts_with("/*") {
+                rest = &rest[2..];
+                let mut depth = 1;
+                while depth > 0 {
+                    if rest.starts_with("/*") {
+                        depth += 1;
+                        rest = &rest[2..];
+                    } else if rest.starts_with("*/") {
+                        depth -= 1;
+                        rest = &rest[2..];
+                    } else if let Some(c) = rest.chars().next() {
+                        rest = &rest[c.len_utf8()..];
+                    } else {
+                        break;
+                    }
+                }
+                out.push(' ');
+            } else if rest.starts_with("//") {
+                let end = rest.find(char::from(10)).unwrap_or(rest.len());
+                rest = &rest[end..];
+            } else {
+                out.push(c);
+                rest = after;
+            }
+        }
+        out
+    }
+
     /// The storage handle guard is written twice, once per door, and the two
     /// are not shared code. This pins the count: every one of the six
     /// operations refuses a foreign handle on the wasm door as well as on the
@@ -5013,11 +5063,12 @@ mod real_storage_tests {
     }
     #[test]
     fn every_storage_operation_guards_its_handle_on_both_doors() {
-        // Counted by the guard LINE, not by the refusal string: a comment that
-        // repeats the message would keep a string count at two while a real
-        // guard was gone (MUT:wasm-storage-guard-dropped). The two doors write
-        // the test the same way, so each must appear six times.
-        let source = include_str!("host.rs");
+        // Counted in code, not in text: the source is stripped of string
+        // literals and comments first, so a guard named from a comment or a
+        // decoy message cannot satisfy the count while a real guard is gone
+        // (MUT:wasm-storage-guard-dropped). Each of the two doors writes its
+        // guard six times, once per storage operation.
+        let source = strip_comments_and_strings(include_str!("host.rs"));
         for guard in [
             "if _self != caller.data().storage_handle {",
             "if self_ != state.storage_handle {",
