@@ -419,6 +419,26 @@ mod tests {
                 declared.serves(interface),
                 "{interface} must be served once declared"
             );
+            // And by that capability alone: declaring any other one leaves the
+            // row withheld, so an arm widened with an `||` is caught here
+            // (MUT:serves-arm-widened).
+            for other in ["fetch", "clock", "random", "storage"] {
+                if other == *capability {
+                    continue;
+                }
+                let mut wrong = Capabilities::core_only();
+                match other {
+                    "fetch" => wrong.fetch = true,
+                    "clock" => wrong.clock = true,
+                    "random" => wrong.random = true,
+                    "storage" => wrong.storage = true,
+                    _ => unreachable!(),
+                }
+                assert!(
+                    !wrong.serves(interface),
+                    "{interface} must stay withheld under {other} alone"
+                );
+            }
         }
         // An interface the table does not name needs no capability.
         assert!(Capabilities::core_only().serves("document"));

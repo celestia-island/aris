@@ -228,11 +228,12 @@ fn generate_stubs(
         ));
     }
 
-    // Generate the top-level registration function. The 2 fetch-pair interfaces in
-    // `capability_of` are gated (their registration takes the capability
-    // set and returns early when undeclared); the other 555 are registered
-    // unconditionally. This is NOT a general deny-by-default:
-    // request/response/headers and web-socket remain linkable today.
+    // Generate the top-level registration function. Of the 557 interfaces the
+    // generator emits, the two fetch-pair rows of `capability_of` are gated
+    // (their registration takes the capability set and returns early when
+    // undeclared); the other 555 are registered unconditionally. The four
+    // other rows of the table are manual interfaces and never reach this
+    // generator. This is NOT a general deny-by-default:
     code.push_str("\n/// Register all auto-generated stub implementations with the linker.\n");
     code.push_str(
         "pub fn register_all_auto_stubs(\n        linker: &mut Linker<HostDomState>,\n        capabilities: &crate::host::Capabilities,\n    ) -> Result<()> {\n",

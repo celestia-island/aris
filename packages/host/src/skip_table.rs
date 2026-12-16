@@ -74,8 +74,9 @@ pub const MANUAL_FUNCTIONS: &[(&str, &[&str])] = &[
 /// `include!` for the stubs it generates, which is every interface here that
 /// is not in `MANUAL_INTERFACES`: a row for a manual interface gates the
 /// script door alone, because the generator never emits that interface and the
-/// wasm door gates it where it registers it by hand. The rows are pinned by
-/// name in `world.rs`, so a deleted one reds a test rather than opening a door.
+/// wasm door gates it where it registers it by hand. The rows are pinned as
+/// pairs in `world.rs`, so a deleted or rewritten one reds a test rather
+/// than opening a door.
 pub const CAPABILITY_OF: &[(&str, &str)] = &[
     // The fetch pair are stubs that fail closed; the capability decides
     // whether a guest may import them at all.

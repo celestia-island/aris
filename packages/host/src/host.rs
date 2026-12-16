@@ -1965,9 +1965,10 @@ world_functions! {
 
 /// The sentence the wasm door traps with when a stub interface is reached, with
 /// the interface and function appended so a script guest can tell which call
-/// was refused. The wasm trap does not carry that suffix.
+/// was refused. The wasm trap does not carry that suffix. This is not a stub
+/// hit and must not be counted as one: a real provider refusing a foreign
+/// handle is a refusal, not an interface left to implement.
 fn browser_only(interface: &str, function: &str) -> String {
-    let _ = crate::stubs::stub_error(interface, function);
     format!("Browser-only operation not available in aris-host: {interface}#{function}")
 }
 
