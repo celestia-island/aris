@@ -28,4 +28,4 @@ aris-render = { path = "../render" }
 # Local development override stays:
 #   [patch.crates-io]
 #   tairitsu-ssr = { path = "<celestia>/tairitsu/packages/ssr" }
-tairitsu-ssr = "0.6"
+tairitsu-ssr = "^0.6"

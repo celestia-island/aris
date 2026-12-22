@@ -27,13 +27,13 @@ authors = ["langyo <langyo.china@gmail.com>"]
 license-file = "../LICENSE"
 
 [workspace.dependencies]
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
+anyhow = "^1"
+serde = { version = "^1", features = ["derive"] }
 
-tracing = { version = "0.1", features = ["log"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "^0.1", features = ["log"] }
+tracing-subscriber = { version = "^0.3", features = ["env-filter"] }
 
-tokio = { version = "1", features = [
+tokio = { version = "^1", features = [
     "rt",
     "rt-multi-thread",
     "macros",
@@ -47,17 +47,17 @@ tokio = { version = "1", features = [
 ] }
 
 # OTA subsystem: download, verify, apply.
-sha2 = "0.10"
-hex = "0.4"
-reqwest = { version = "0.13", default-features = false, features = [
+sha2 = "^0.10"
+hex = "^0.4"
+reqwest = { version = "^0.13", default-features = false, features = [
     "json",
     "rustls",
     "stream",
 ] }
-futures-util = "0.3"
+futures-util = "^0.3"
 
 # Dev / test
-tempfile = "3"
+tempfile = "^3"
 
 # ── Build profiles (dev / release copied from the engine workspace) ─
 

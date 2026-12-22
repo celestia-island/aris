@@ -9,4 +9,4 @@ description = "Boa JS engine integration for aris HMI"
 
 [dependencies]
 tracing.workspace = true
-boa_engine = "0.22"
+boa_engine = "^0.22"
