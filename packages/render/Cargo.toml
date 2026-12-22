@@ -12,8 +12,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true }
-libc = "0.2"
-memmap2 = "0.9"
+libc = "^0.2"
+memmap2 = "^0.9"
 # blitz-dom: system-fonts is enabled via the "desktop" feature (see below).
 # Without it, blitz-dom creates an empty font collection. On musl/kei, the
 # fontconfig dependency can't cross-compile, so we only enable it on desktop.
@@ -23,58 +23,58 @@ blitz-dom = { version = "=0.3.0-beta.5", default-features = false, optional = tr
 blitz-paint = { version = "=0.3.0-beta.5", default-features = false, optional = true }
 blitz-traits = { version = "=0.3.0-beta.5", optional = true }
 blitz-html = { version = "=0.3.0-beta.5", optional = true }
-anyrender = { version = "0.15", optional = true }
-anyrender_vello_cpu = { version = "0.19", optional = true }
+anyrender = { version = "^0.15", optional = true }
+anyrender_vello_cpu = { version = "^0.19", optional = true }
 # kurbo + peniko for Canvas 2D vector geometry (must match anyrender's versions).
-kurbo = "0.13"
-peniko = "0.6"
+kurbo = "^0.13"
+peniko = "^0.6"
 # Font stack for text shaping and font collection (embedded font registration).
 # All font stack crates come from crates.io (no local forks).
-parley = { version = "0.13", default-features = false, features = [
+parley = { version = "^0.13", default-features = false, features = [
     "std",
 ], optional = true }
-fontique = { version = "0.13", default-features = false, features = [
+fontique = { version = "^0.13", default-features = false, features = [
     "std",
 ], optional = true }
 
 # Boa JS engine (optional)
 aris-js = { path = "../js", optional = true }
 # Direct Boa access for the minimal onclick DOM bridge (js feature).
-boa_engine = { version = "0.22", optional = true }
-boa_gc = { version = "0.22", optional = true }
+boa_engine = { version = "^0.22", optional = true }
+boa_gc = { version = "^0.22", optional = true }
 
 # Desktop windowing (optional)
-winit = { version = "0.30", optional = true }
-softbuffer = { version = "0.4", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
+winit = { version = "^0.30", optional = true }
+softbuffer = { version = "^0.4", optional = true }
+raw-window-handle = { version = "^0.6", optional = true }
 
 # Browser chrome: HTTP networking + URL parsing (only needed for the desktop
 # browser, not for the headless/fbdev kiosk renderer). Kept optional so musl
 # cross-compile and kei fbdev builds stay slim.
-url = { version = "2", optional = true }
-reqwest = { version = "0.13", default-features = false, features = [
+url = { version = "^2", optional = true }
+reqwest = { version = "^0.13", default-features = false, features = [
     "blocking",
     "rustls",
     "gzip",
     "cookies",
 ], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-bytes = { version = "1", optional = true }
-http = { version = "1", optional = true }
+rustls = { version = "^0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+bytes = { version = "^1", optional = true }
+http = { version = "^1", optional = true }
 # keyboard-types is a transitive dep of blitz-traits; we need it directly to
 # construct BlitzKeyEvent values when forwarding winit key events to blitz-dom.
-keyboard-types = { version = "0.8", optional = true }
+keyboard-types = { version = "^0.8", optional = true }
 # Session persistence (history save/load).
-serde_json = { version = "1", optional = true }
+serde_json = { version = "^1", optional = true }
 # Favicon image decoding.
-image = { version = "0.25", default-features = false, features = [
+image = { version = "^0.25", default-features = false, features = [
     "png",
     "jpeg",
     "ico",
 ], optional = true }
 
 # Dev-only: PNG encoding for the offscreen_chrome test binary.
-png = { version = "0.18", optional = true }
+png = { version = "^0.18", optional = true }
 
 [features]
 default = ["desktop", "render"]

@@ -9,7 +9,7 @@ description = "The script door of the browser world: a JS module is a component"
 
 [dependencies]
 aris-host = { path = "../host" }
-boa_engine = "0.22"
+boa_engine = "^0.22"
 
 [dev-dependencies]
 aris-render = { path = "../render", default-features = false, features = ["core", "render"] }
