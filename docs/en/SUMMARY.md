@@ -12,3 +12,4 @@
 - [Architecture Overview](./architecture/overview.md)
 - [Capability Surface](./architecture/capabilities.md)
 - [NanoPi R3S Hardware Reference](./hardware/nanopi-r3s-spec.md)
+- [Web Rendering Benchmark](./web-benchmark.md)
